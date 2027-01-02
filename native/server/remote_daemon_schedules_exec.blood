@@ -924,12 +924,14 @@ priv fn remote_sched_step_acp_line(
     if method_opt == .Some("session/update") {
         if acp_json_opt_field(doc, "params") is .Some(pc) {
             if acp_json_opt_field(pc, "update") is .Some(uc) {
-                let txt_opt: Option<str> = match acp_json_opt_field(uc, "content") {
-                    .Some(cc) => acp_json_opt_str(cc, "text"),
-                    .None => acp_json_opt_str(uc, "text"),
-                }
-                if txt_opt is .Some(txt) && !txt.is_empty() {
-                    remote_sched_append_bounded(mut job.acp_text_out, host_str_bytes(txt).view_of(), REMOTE_SCHED_MAX_OUTPUT_BYTES)
+                if acp_json_opt_str(uc, "sessionUpdate") == .Some("agent_message_chunk") {
+                    let txt_opt: Option<str> = match acp_json_opt_field(uc, "content") {
+                        .Some(cc) => acp_json_opt_str(cc, "text"),
+                        .None => acp_json_opt_str(uc, "text"),
+                    }
+                    if txt_opt is .Some(txt) && !txt.is_empty() {
+                        remote_sched_append_bounded(mut job.acp_text_out, host_str_bytes(txt).view_of(), REMOTE_SCHED_MAX_OUTPUT_BYTES)
+                    }
                 }
             }
         }

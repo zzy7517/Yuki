@@ -452,7 +452,7 @@ describe.skipIf(process.platform === "win32")(
       expect(opsHttpRes.status).toBe(200);
       const opsHttpJson = parseJsonRecord(await opsHttpRes.text());
       expect(opsHttpJson.protocolVersion).toBe(PROTOCOL_VERSION);
-      expect(arrayField(opsHttpJson, "ops")).toHaveLength(326);
+      expect(arrayField(opsHttpJson, "ops")).toHaveLength(325);
 
       await expect(WireTestClient.connect(wsUrl)).rejects.toThrow(/401/u);
       await expect(
@@ -482,7 +482,7 @@ describe.skipIf(process.platform === "win32")(
       const ops = arrayField(hello, "ops").map((entry) =>
         stringField(asRecord(entry, "op"), "name"),
       );
-      expect(ops).toHaveLength(326);
+      expect(ops).toHaveLength(325);
       expect(ops.filter((name) => !ALL_CANONICAL_OPS.has(name))).toEqual([]);
       expect(ops).toContain("agents.resolveRuntime");
       expect(ops).toContain("conversations.ensureGlobalLeader");

@@ -384,19 +384,58 @@ test "W13-08 R3: E2EE Wire-frame scope gate enforces read/client/admin limits an
             "{\"op\":\"call\",\"requestId\":\"r2\",\"target\":\"tasks\",\"action\":\"create\",\"args\":{}}",
             now + 10,
         )
-        assert read_write is .Some(msg) && msg.contains("\"code\":\"insufficient_scope\"") && msg.contains("\"requestId\":\"r2\"")
+        assert read_write is .Some(msg)
+            && msg.contains("\"type\":\"reply\"")
+            && msg.contains("\"error\":")
+            && msg.contains("\"code\":\"insufficient_scope\"")
+            && msg.contains("\"requestId\":\"r2\"")
         let read_admin = host_relay_check_wire_frame_scope(
             db, "dev_scope_read_1", .RelayE2ee,
             "{\"op\":\"call\",\"requestId\":\"r3\",\"target\":\"relay\",\"action\":\"revokeDevice\",\"args\":{\"deviceId\":\"x\"}}",
             now + 10,
         )
-        assert read_admin is .Some(msg) && msg.contains("\"code\":\"insufficient_scope\"")
+        assert read_admin is .Some(msg)
+            && msg.contains("\"error\":")
+            && msg.contains("\"code\":\"insufficient_scope\"")
         let read_sub_star = host_relay_check_wire_frame_scope(
             db, "dev_scope_read_1", .RelayE2ee,
             "{\"op\":\"subscribe\",\"target\":\"*\"}",
             now + 10,
         )
-        assert read_sub_star is .Some(msg) && msg.contains("\"code\":\"insufficient_scope\"")
+        assert read_sub_star is .Some(msg)
+            && msg.contains("\"type\":\"error\"")
+            && msg.contains("insufficient_scope")
+            && !msg.contains("\"code\":")
+
+        // `op == "native"` (`#48` #2/#6): valid kind allowed for owner/client, denied for `read`-only, invalid kind refused!
+        assert host_relay_check_wire_frame_scope(
+            db, "dev_scope_owner_1", .RelayE2ee,
+            "{\"op\":\"native\",\"kind\":\"menu\",\"action\":\"new-chat\"}",
+            now + 10,
+        ).is_none()
+        assert host_relay_check_wire_frame_scope(
+            db, "dev_scope_client_1", .RelayE2ee,
+            "{\"op\":\"native\",\"kind\":\"tray\",\"action\":\"show\"}",
+            now + 10,
+        ).is_none()
+        let read_native = host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "{\"op\":\"native\",\"kind\":\"update\",\"action\":\"check\"}",
+            now + 10,
+        )
+        assert read_native is .Some(msg)
+            && msg.contains("\"type\":\"error\"")
+            && msg.contains("insufficient_scope")
+            && !msg.contains("\"code\":")
+        let bad_native_kind = host_relay_check_wire_frame_scope(
+            db, "dev_scope_owner_1", .RelayE2ee,
+            "{\"op\":\"native\",\"kind\":\"bogus\",\"action\":\"x\"}",
+            now + 10,
+        )
+        assert bad_native_kind is .Some(msg)
+            && msg.contains("\"type\":\"error\"")
+            && msg.contains("invalid_frame")
+            && !msg.contains("\"code\":")
 
         // `client` device: task/workspace ops allowed, admin ops DENIED!
         assert host_relay_check_wire_frame_scope(
@@ -414,13 +453,13 @@ test "W13-08 R3: E2EE Wire-frame scope gate enforces read/client/admin limits an
             "{\"op\":\"call\",\"requestId\":\"c3\",\"target\":\"relay\",\"action\":\"revokeDevice\",\"args\":{\"deviceId\":\"x\"}}",
             now + 10,
         )
-        assert cli_revoke is .Some(msg) && msg.contains("\"code\":\"insufficient_scope\"")
+        assert cli_revoke is .Some(msg) && msg.contains("\"error\":") && msg.contains("\"code\":\"insufficient_scope\"")
         let cli_plugin = host_relay_check_wire_frame_scope(
             db, "dev_scope_client_1", .RelayE2ee,
             "{\"op\":\"call\",\"requestId\":\"c4\",\"target\":\"plugins\",\"action\":\"setEnabled\",\"args\":{}}",
             now + 10,
         )
-        assert cli_plugin is .Some(msg) && msg.contains("\"code\":\"insufficient_scope\"")
+        assert cli_plugin is .Some(msg) && msg.contains("\"error\":") && msg.contains("\"code\":\"insufficient_scope\"")
 
         // Even `*`-scoped remote E2EE device MUST be refused `local_only` on `relay.devbox` & `relay.devboxPair`!
         let rem_dbx = host_relay_check_wire_frame_scope(
@@ -428,7 +467,7 @@ test "W13-08 R3: E2EE Wire-frame scope gate enforces read/client/admin limits an
             "{\"op\":\"call\",\"requestId\":\"o1\",\"target\":\"relay\",\"action\":\"devboxPair\",\"args\":{\"hostId\":\"sh1\",\"updatedAt\":1}}",
             now + 10,
         )
-        assert rem_dbx is .Some(msg) && msg.contains("\"code\":\"local_only\"")
+        assert rem_dbx is .Some(msg) && msg.contains("\"error\":") && msg.contains("\"code\":\"local_only\"")
 
         // Revoked device is immediately refused by the frame gate!
         assert device_store_revoke(db, "dev_scope_client_1", now + 20)?
@@ -437,27 +476,40 @@ test "W13-08 R3: E2EE Wire-frame scope gate enforces read/client/admin limits an
             "{\"op\":\"call\",\"requestId\":\"c5\",\"target\":\"tasks\",\"action\":\"list\",\"args\":{}}",
             now + 25,
         )
-        assert rev_call is .Some(msg) && msg.contains("\"code\":\"device_revoked\"")
+        assert rev_call is .Some(msg)
+            && msg.contains("\"type\":\"error\"")
+            && msg.contains("device_revoked")
+            && !msg.contains("\"code\":")
 
-        // Verifier P0 regressions: malformed JSON, non-object JSON, and unknown Wire `op` MUST fail closed!
+        // Verifier P0 regressions: malformed JSON, non-object JSON, and unknown Wire `op` MUST fail closed
+        // using Wire-compliant `type:"error"` frames (NO non-protocol `"code"` field)!
         let bad_json = host_relay_check_wire_frame_scope(
             db, "dev_scope_read_1", .RelayE2ee,
             "NOT_JSON{{{",
             now + 30,
         )
-        assert bad_json is .Some(msg) && msg.contains("\"code\":\"invalid_frame\"")
+        assert bad_json is .Some(msg)
+            && msg.contains("\"type\":\"error\"")
+            && msg.contains("invalid_frame")
+            && !msg.contains("\"code\":")
         let non_obj = host_relay_check_wire_frame_scope(
             db, "dev_scope_read_1", .RelayE2ee,
             "[1,2,3]",
             now + 30,
         )
-        assert non_obj is .Some(msg) && msg.contains("\"code\":\"invalid_frame\"")
+        assert non_obj is .Some(msg)
+            && msg.contains("\"type\":\"error\"")
+            && msg.contains("invalid_frame")
+            && !msg.contains("\"code\":")
         let unknown_op = host_relay_check_wire_frame_scope(
             db, "dev_scope_read_1", .RelayE2ee,
             "{\"op\":\"admin_backdoor\",\"target\":\"relay\"}",
             now + 30,
         )
-        assert unknown_op is .Some(msg) && msg.contains("\"code\":\"unknown_op\"")
+        assert unknown_op is .Some(msg)
+            && msg.contains("\"type\":\"error\"")
+            && msg.contains("unknown_op")
+            && !msg.contains("\"code\":")
         // Canonical non-call ops (`hello`, `unsubscribe`, `ping`, `pong`) pass cleanly.
         assert host_relay_check_wire_frame_scope(
             db, "dev_scope_read_1", .RelayE2ee,
@@ -560,5 +612,281 @@ test "W13-08 Verifier P1 regression: auto-setup preserves pre-staged remote Devb
         assert nohome_dir == "/var/tmp/yuki-devbox-hosts/sh-nohome"
         assert !nohome_dir.contains("~")
         assert yuki_db_check_zero_legacy_device_settings(db)?
+    }
+}
+
+test "Audit #48/#35 domain relay/devbox regressions: configure clears live state, status error surfacing, pairing scope/connecting/ctl guards, devboxPair re-encode, and ticket TTL/cap/cleanup" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-audit48-dom")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_768_000_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "mac-host", .Some(tmp.path()), server_platform(), now)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, created_at)
+             VALUES
+               ('mach-a', 'ssh', 'box-a', 'online', 'SHA256:a', '/srv/a', 1000),
+               ('mach-b', 'ssh', 'box-b', 'online', 'SHA256:b', '/srv/b', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at, last_test_ok)
+             VALUES
+               ('sh-a', 'mach-a', 'Box A', 'a.internal', 22, 'manual', 1000, 7777, 1),
+               ('sh-b', 'mach-b', 'Box B', 'b.internal', 22, 'manual', 1000, 8888, 1);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+        let id = host_relay_load_or_create_identity(tmp.path())?
+
+        // 1. `#48` #7: `relay.status` surfaces `live.status`, `live.error`, and `live.managed_local`;
+        //    `relay.configure` disabling immediately clears `rt.relay_live` (never stale `connected: true`).
+        rt.relay_live = .Some(RelayLiveSnapshot {
+            connected: false,
+            relay_url: "wss://relay.err.test",
+            relay_host_id: id.relay_host_id.clone(),
+            host_x25519_pub_b64: id.x25519_pub_b64.clone(),
+            host_ed25519_pub_b64: id.ed25519_pub_b64.clone(),
+            relay_epoch: 2i64,
+            generation: 1i64,
+            reconnect_count: 1u64,
+            active_legs: 0u64,
+            active_devices: 0u64,
+            connected_since_ms: 0i64,
+            last_close_code: 4401u16,
+            updated_at_ms: now,
+            status: "error",
+            error: .Some("relay rejected join secret (4401)"),
+            managed_local: false,
+        })
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "status", "{}", owner, now) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"status\":\"error\"")
+                assert result_json.contains("\"error\":\"relay rejected join secret (4401)\"")
+            },
+            _ => assert false,
+        }
+        // Now mark connected and disable via `relay.configure` -> same-tick `relay.status` MUST be disabled!
+        rt.relay_live = .Some(RelayLiveSnapshot {
+            connected: true,
+            relay_url: "wss://relay.ok.test",
+            relay_host_id: id.relay_host_id.clone(),
+            host_x25519_pub_b64: id.x25519_pub_b64.clone(),
+            host_ed25519_pub_b64: id.ed25519_pub_b64.clone(),
+            relay_epoch: 2i64,
+            generation: 1i64,
+            reconnect_count: 0u64,
+            active_legs: 0u64,
+            active_devices: 0u64,
+            connected_since_ms: now,
+            last_close_code: 0u16,
+            updated_at_ms: now,
+            status: "connected",
+            error: .None,
+            managed_local: false,
+        })
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "configure", "{\"url\":null}", owner, now + 5) {
+            .Some(.Ok { .. }) => (),
+            _ => assert false,
+        }
+        assert rt.relay_live.is_none()
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "status", "{}", owner, now + 5) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"status\":\"disabled\"")
+                assert result_json.contains("\"configured\":false")
+            },
+            _ => assert false,
+        }
+
+        // 2. `#48` #9: `relay.config` with `status: "connecting"` MUST NOT be treated as connected for pairing;
+        //    invalid scope tokens fail closed with `bad_args` BEFORE writing DB or calling ctl;
+        //    a dead `relay-bridge.ctl` endpoint fails closed with `relay_not_connected` instead of emitting unconfirmed URI!
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":\"wss://relay.connecting.test\"}",
+            owner, now + 10,
+        ) {
+            .Some(.Ok { .. }) => (),
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "createPairingCode",
+            "{\"scopes\":[\"client\"]}",
+            owner, now + 11,
+        ) {
+            .Some(.Err { problem_code: .Some("relay_not_connected"), .. }) => (),
+            _ => assert false,
+        }
+        // Invalid scope token rejected even when `rt.relay_live` is connected, leaving zero DB invites!
+        rt.relay_live = .Some(RelayLiveSnapshot {
+            connected: true,
+            relay_url: "wss://relay.connecting.test",
+            relay_host_id: id.relay_host_id.clone(),
+            host_x25519_pub_b64: id.x25519_pub_b64.clone(),
+            host_ed25519_pub_b64: id.ed25519_pub_b64.clone(),
+            relay_epoch: 1i64,
+            generation: 1i64,
+            reconnect_count: 0u64,
+            active_legs: 0u64,
+            active_devices: 0u64,
+            connected_since_ms: now + 12,
+            last_close_code: 0u16,
+            updated_at_ms: now + 12,
+            status: "connected",
+            error: .None,
+            managed_local: false,
+        })
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "createPairingCode",
+            "{\"scopes\":[\"bad scope with spaces!\"]}",
+            owner, now + 13,
+        ) {
+            .Some(.Err { problem_code: .Some("bad_args"), .. }) => (),
+            _ => assert false,
+        }
+        assert db.query_i64("SELECT COUNT(*) FROM pairing_invite;")? == 0
+        // Dead `relay-bridge.ctl` pointing to an unbound port MUST fail closed (`relay_not_connected`)!
+        let dead_ctl = std.path.join(tmp.path(), "relay-bridge.ctl")
+        std.sys.write_text(dead_ctl, "{\"port\":1,\"token\":\"dead-tok\"}\n")?
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "createPairingCode",
+            "{\"scopes\":[\"client\"]}",
+            owner, now + 14,
+        ) {
+            .Some(.Err { problem_code: .Some("relay_not_connected"), .. }) => (),
+            _ => assert false,
+        }
+        assert db.query_i64("SELECT COUNT(*) FROM pairing_invite;")? == 0
+        std.sys.Fs.remove(dead_ctl)?
+
+        // 2b. `#48` #9: `rt.listen_port` + `rt.bind_host` populate `directOrigins` in `relay.createPairingCode`!
+        rt.listen_port = 18_420u16
+        rt.bind_host = "192.0.2.77"
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "createPairingCode",
+            "{\"mode\":\"auto\",\"scopes\":[\"client\"]}",
+            owner, now + 15,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("http://192.0.2.77:18420")
+            },
+            _ => assert false,
+        }
+        rt.listen_port = 0u16
+        rt.bind_host = "127.0.0.1"
+
+        // 2c. `#48` #13: `relay.devbox` and `relay.devboxPair` fail closed (`local_only`) when `rt.is_devbox || !rt.is_loopback`!
+        rt.is_devbox = true
+        assert domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-a\",\"pairedHostId\":\"abcdef123456\"}",
+            owner, now + 16,
+        ) is .Some(.Err { problem_code: .Some("local_only"), .. })
+        assert domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devboxPair",
+            "{\"hostId\":\"sh-a\",\"updatedAt\":7777}",
+            owner, now + 16,
+        ) is .Some(.Err { problem_code: .Some("local_only"), .. })
+        rt.is_devbox = false
+        rt.is_loopback = false
+        assert domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-a\",\"pairedHostId\":\"abcdef123456\"}",
+            owner, now + 17,
+        ) is .Some(.Err { problem_code: .Some("local_only"), .. })
+        assert domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devboxPair",
+            "{\"hostId\":\"sh-a\",\"updatedAt\":7777}",
+            owner, now + 17,
+        ) is .Some(.Err { problem_code: .Some("local_only"), .. })
+        rt.is_loopback = true
+
+        // 3. `#48` #19: `relay.devboxPair` strictly validates `hostName`, EOF, 32B `hostEd25519PubB64`, `mode`,
+        //    and re-encodes a canonical `yuki://pair?v=2&code=...` URI stripping unknown fields!
+        let exp = now + 300_000i64
+        let dbx_x_pub = host_relay_b64url_encode(std.crypto.x25519_public([71u8; 32]))
+        let dbx_ed_pub = host_relay_b64url_encode(std.crypto.ed25519_public([72u8; 32]))
+        let dbx_rid = host_relay_derive_host_id(dbx_x_pub)?
+        let mk_uri: fn(str) -> str = { payload =>
+            "yuki://pair?v=2&code=${host_relay_b64url_encode(host_str_bytes(payload).view_of())}"
+        }
+        // (a) Missing `hostName` -> rejected (`invalid_pairing`)
+        let uri_no_name = mk_uri("{\"v\":2,\"relayHostId\":\"$dbx_rid\",\"hostX25519PubB64\":\"$dbx_x_pub\",\"hostEd25519PubB64\":\"$dbx_ed_pub\",\"directOrigins\":[],\"pairNonce\":\"pn-1\",\"expiresAt\":$exp,\"relay\":{\"url\":\"wss://relay.devbox.test\",\"inviteToken\":\"inv-1\",\"inviteExpiresAt\":$exp,\"relayEpoch\":1}}")
+        assert drelay_validate_and_reencode_devbox_pair_uri(uri_no_name, id.relay_host_id, now + 20)
+            is .Err(.Err { problem_code: .Some("invalid_pairing"), .. })
+        // (b) Trailing junk JSON after object -> rejected (`invalid_pairing`)
+        let uri_trailing = mk_uri("{\"v\":2,\"relayHostId\":\"$dbx_rid\",\"hostX25519PubB64\":\"$dbx_x_pub\",\"hostEd25519PubB64\":\"$dbx_ed_pub\",\"hostName\":\"Box A\",\"directOrigins\":[],\"pairNonce\":\"pn-2\",\"expiresAt\":$exp,\"relay\":{\"url\":\"wss://relay.devbox.test\",\"inviteToken\":\"inv-2\",\"inviteExpiresAt\":$exp,\"relayEpoch\":1}} TRAILING")
+        assert drelay_validate_and_reencode_devbox_pair_uri(uri_trailing, id.relay_host_id, now + 21)
+            is .Err(.Err { problem_code: .Some("invalid_pairing"), .. })
+        // (c) Non-32-byte `hostEd25519PubB64` -> rejected (`invalid_pairing`)
+        let short_pub = host_relay_b64url_encode(host_str_bytes("short-key").view_of())
+        let uri_short_ed = mk_uri("{\"v\":2,\"relayHostId\":\"$dbx_rid\",\"hostX25519PubB64\":\"$dbx_x_pub\",\"hostEd25519PubB64\":\"$short_pub\",\"hostName\":\"Box A\",\"directOrigins\":[],\"pairNonce\":\"pn-3\",\"expiresAt\":$exp,\"relay\":{\"url\":\"wss://relay.devbox.test\",\"inviteToken\":\"inv-3\",\"inviteExpiresAt\":$exp,\"relayEpoch\":1}}")
+        assert drelay_validate_and_reencode_devbox_pair_uri(uri_short_ed, id.relay_host_id, now + 22)
+            is .Err(.Err { problem_code: .Some("invalid_pairing"), .. })
+        // (d) Invalid `mode` -> rejected (`invalid_pairing`)
+        let uri_bad_mode = mk_uri("{\"v\":2,\"relayHostId\":\"$dbx_rid\",\"hostX25519PubB64\":\"$dbx_x_pub\",\"hostEd25519PubB64\":\"$dbx_ed_pub\",\"hostName\":\"Box A\",\"directOrigins\":[],\"pairNonce\":\"pn-4\",\"expiresAt\":$exp,\"mode\":\"bogus\",\"relay\":{\"url\":\"wss://relay.devbox.test\",\"inviteToken\":\"inv-4\",\"inviteExpiresAt\":$exp,\"relayEpoch\":1}}")
+        assert drelay_validate_and_reencode_devbox_pair_uri(uri_bad_mode, id.relay_host_id, now + 22)
+            is .Err(.Err { problem_code: .Some("invalid_pairing"), .. })
+        // (e) Valid offer with extra untrusted field -> accepted AND re-encoded WITHOUT untrusted field!
+        let uri_valid = mk_uri("{\"v\":2,\"relayHostId\":\"$dbx_rid\",\"hostX25519PubB64\":\"$dbx_x_pub\",\"hostEd25519PubB64\":\"$dbx_ed_pub\",\"hostName\":\"Box A\",\"directOrigins\":[],\"pairNonce\":\"pn-ok\",\"expiresAt\":$exp,\"mode\":\"relay-only\",\"evilExtra\":\"drop-me\",\"relay\":{\"url\":\"wss://relay.devbox.test/\",\"inviteToken\":\"inv-ok\",\"inviteExpiresAt\":$exp,\"relayEpoch\":2}}")
+        match drelay_validate_and_reencode_devbox_pair_uri(uri_valid, id.relay_host_id, now + 23) {
+            .Ok((re_uri, dl)) => {
+                assert dl == exp
+                assert host_starts_with(re_uri, "yuki://pair?v=2&code=")
+                let code_part = host_str_slice(re_uri, 21u64, re_uri.len())
+                let decoded_str = host_relay_b64url_decode(code_part)?.into_str_lossy()
+                assert decoded_str.contains("\"hostName\":\"Box A\"")
+                assert decoded_str.contains("\"mode\":\"relay-only\"")
+                assert decoded_str.contains("\"url\":\"wss://relay.devbox.test\"")
+                assert !decoded_str.contains("evilExtra")
+                assert !decoded_str.contains("drop-me")
+            },
+            .Err(_) => assert false,
+        }
+
+        // 4. `#48` #19: `devbox_ticket` enforces 5m TTL, 64-ticket cap, and per-host/global cleanup helpers!
+        for i in 0..70 {
+            let t_now = now + 100 + i.to_i64()
+            match domain_relay_devbox_dispatch(
+                db, mut rt, "relay", "devbox",
+                "{\"hostId\":\"sh-a\",\"pairedHostId\":\"abcdef123456\",\"fallback\":true}",
+                owner, t_now,
+            ) {
+                .Some(.Ok { .. }) => (),
+                _ => assert false,
+            }
+        }
+        assert db.query_i64("SELECT COUNT(*) FROM devbox_ticket;")? <= DRELAY_DEVBOX_TICKET_CAP
+        // Add a ticket for sh-b at `now + 500`, then test expired pruning & per-host clear.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-b\",\"pairedHostId\":\"fedcba654321\",\"fallback\":true}",
+            owner, now + 500,
+        ) {
+            .Some(.Ok { .. }) => (),
+            _ => assert false,
+        }
+        domain_relay_clear_devbox_tickets_for_host(db, "sh-a")?
+        assert db.query_i64("SELECT COUNT(*) FROM devbox_ticket WHERE host_id = 'sh-a';")? == 0
+        assert db.query_i64("SELECT COUNT(*) FROM devbox_ticket WHERE host_id = 'sh-b';")? == 1
+        // After TTL elapses, minting a new ticket prunes the expired sh-b ticket automatically.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-a\",\"pairedHostId\":\"abcdef123456\",\"fallback\":true}",
+            owner, now + 500 + DRELAY_DEVBOX_TICKET_TTL_MS + 10,
+        ) {
+            .Some(.Ok { .. }) => (),
+            _ => assert false,
+        }
+        assert db.query_i64("SELECT COUNT(*) FROM devbox_ticket WHERE host_id = 'sh-b';")? == 0
+        domain_relay_clear_devbox_tickets(db)?
+        assert db.query_i64("SELECT COUNT(*) FROM devbox_ticket;")? == 0
     }
 }

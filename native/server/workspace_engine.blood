@@ -47,6 +47,7 @@ pub struct WsTakeRequest {
     pub keep_ignored_files: bool
     pub delete_branch: bool
     pub branch: Option<str>
+    pub base: Option<str>
 }
 
 @derive(Eq, Show)
@@ -74,6 +75,32 @@ priv enum WsPreDeleteCheck {
     Stop { outcome: WsTakeOutcome },
 }
 
+/// Verify live claims & running status against `wt_path` and `req.task_id`.
+priv fn ws_verify_live_claims(
+    wt_path: str,
+    req: WsTakeRequest,
+    live_claims: Vec<WsClaim>,
+) -> Option<WsTakeOutcome> {
+    for i in 0..live_claims.len() {
+        let c = live_claims[i]
+        let same_path = match ws_normalize_dir_path(c.path) {
+            .Some(cp) => cp == wt_path,
+            .None => false,
+        }
+        if same_path {
+            if c.task_id != req.task_id || c.directory_id != req.directory_id {
+                return .Some(.AbortedReclaimed)
+            }
+            if c.running {
+                return .Some(.AbortedRunning)
+            }
+        } else if c.task_id == req.task_id && c.running {
+            return .Some(.AbortedRunning)
+        }
+    }
+    .None
+}
+
 /// Verify live claims, running status, directory existence, `dev:ino` identity, and
 /// project-root separation against the current filesystem & task state.
 priv fn ws_verify_predelete_ownership_and_identity(
@@ -83,22 +110,8 @@ priv fn ws_verify_predelete_ownership_and_identity(
     expected_id: Option<str>,
     live_claims: Vec<WsClaim>,
 ) -> WsPreDeleteCheck needs { std.sys.Fs } {
-    for i in 0..live_claims.len() {
-        let c = live_claims[i]
-        let same_path = match ws_normalize_dir_path(c.path) {
-            .Some(cp) => cp == wt_path,
-            .None => false,
-        }
-        if same_path {
-            if c.task_id != req.task_id || c.directory_id != req.directory_id {
-                return .Stop { outcome: .AbortedReclaimed }
-            }
-            if c.running {
-                return .Stop { outcome: .AbortedRunning }
-            }
-        } else if c.task_id == req.task_id && c.running {
-            return .Stop { outcome: .AbortedRunning }
-        }
+    if ws_verify_live_claims(wt_path, req, live_claims) is .Some(outcome) {
+        return .Stop { outcome }
     }
 
     let exists = try {
@@ -166,6 +179,31 @@ pub fn ws_safe_take_away_worktree_live(
     }
     // Initial live ownership + dev:ino check; pin verified dev:ino across Git subprocess calls.
     let snap0 = read_live()?
+    if ws_verify_live_claims(wt_path, req, snap0.claims) is .Some(outcome) {
+        return outcome
+    }
+    // Broken LayerFS FUSE mounts (`EIO`/`ENOTCONN`) fail `exists`/`lstat`/`git status`:
+    // route directly to `layerfs_take_layer` after live-claim verification (matching `rwt_handle_remove`).
+    if layerfs_is_broken_mount(wt_path) {
+        let allow_force = req.discard_changes && snap0.discard_changes
+        if allow_force && snap0.keep_ignored_files {
+            return .KeptIgnoredFiles { count: 0u64, sample_paths: [], complete: false }
+        }
+        return match layerfs_take_layer(LayerTakeInput {
+            path: wt_path.clone(),
+            project_path: match checkout { .Some(p) => .Some(p.clone()), .None => .None },
+            branch: match req.branch { .Some(b) => .Some(b.clone()), .None => .None },
+            base: match req.base { .Some(b) => .Some(b.clone()), .None => .None },
+            discard_changes: allow_force,
+            delete_branch: req.delete_branch,
+            now_ms: host_now_ms(),
+        }) {
+            .NotLayer => .KeptUnreadable,
+            .Removed { branch } => .Removed { branch_deleted: branch == "deleted" },
+            .Kept { why } => if why == "uncommitted" { .KeptUncommitted } else { .KeptUnreadable },
+            .Error { message } => fail ServerError.Process { detail: "layerfs take failed: $message" },
+        }
+    }
     let pinned_id = match ws_verify_predelete_ownership_and_identity(
         wt_path,
         checkout,
@@ -244,7 +282,7 @@ pub fn ws_safe_take_away_worktree_live(
         path: wt_path.clone(),
         project_path: match checkout { .Some(p) => .Some(p.clone()), .None => .None },
         branch: match req.branch { .Some(b) => .Some(b.clone()), .None => .None },
-        base: .None,
+        base: match req.base { .Some(b) => .Some(b.clone()), .None => .None },
         discard_changes: force,
         delete_branch: req.delete_branch,
         now_ms: host_now_ms(),
@@ -1128,6 +1166,7 @@ pub fn ws_run_workspace_probe(
         keep_ignored_files: true,
         delete_branch: true,
         branch: .Some("yuki/task-1"),
+        base: .None,
     }
     let initial_read = true
     let rec_out = ws_safe_take_away_worktree_live(mut guard, base_req, { =>

@@ -53,7 +53,7 @@ priv fn w13_04_seed_base(db: SqliteDb) needs { SqliteFfi } fails { ServerError }
 }
 
 test "W13-04 multimodal images and attachments survive sanitization, persistence, and reload" {
-    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-mm")?
         defer tmp.close_quiet()
         let db_path = std.path.join(tmp.path(), "yuki.sqlite")
@@ -184,7 +184,7 @@ test "W13-04 multimodal images and attachments survive sanitization, persistence
 }
 
 test "W13-04 context compaction and subagent child-step folding" {
-    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-comp")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
@@ -303,7 +303,7 @@ test "W13-04 context compaction and subagent child-step folding" {
 }
 
 test "W13-04 idle runtime switching preserves history and refuses while turn is active" {
-    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-sw")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
@@ -402,7 +402,7 @@ test "W13-04 idle runtime switching preserves history and refuses while turn is 
 }
 
 test "W13-04 channel and collaboration inbound/outbound deduplication" {
-    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-dedup")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
@@ -511,7 +511,7 @@ test "W13-04 channel and collaboration inbound/outbound deduplication" {
 }
 
 test "W13-04 sessions.resync cannot override execution state or consume pending asks" {
-    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-resync")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
@@ -563,7 +563,7 @@ test "W13-04 sessions.resync cannot override execution state or consume pending 
 }
 
 test "W13-04 PM180 5-tuple approval matching, pending approval across restart, ack-lost idempotency, and background child after parent end" {
-    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-pm180")?
         defer tmp.close_quiet()
         let db_path = std.path.join(tmp.path(), "yuki.sqlite")
@@ -775,7 +775,7 @@ test "D13 P1 domain_sessions_ops exports exact 15 active ops including P1 and Me
 }
 
 test "D13 P1 sessions nativeActions, fork, exportVoyage redaction, and structuredOutput schema validation" {
-    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-d13-p1")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
@@ -867,7 +867,7 @@ test "D13 P1 sessions nativeActions, fork, exportVoyage redaction, and structure
 }
 
 test "D13 0085 session_goal table persistence, update, clear, and cascade delete" {
-    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-d13-goal")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
@@ -877,6 +877,19 @@ test "D13 0085 session_goal table persistence, update, clear, and cascade delete
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
         defer { let _ = host_api_shutdown_all(db, move rt) }
         let caller = CallerContext.local(1u64, 1000i64)
+
+        // 0. Cold session (no live runtime attached) MUST return `{"set":false}` and NOT write `session_goal` (#28 #17).
+        let r0 = domain_sessions_dispatch(
+            db, mut rt, "sessions", "setGoal",
+            "{\"session\":\"sess-1\",\"objective\":\"Cold must not persist\",\"status\":\"active\"}",
+            caller, 999i64,
+        )
+        assert r0 is .Some(.Ok { result_json: "{\"set\":false}", .. })
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 'sess-1';")? == 0i64
+
+        // Attach a live goal-capable mock ACP session for `sess-1`.
+        let live_sc = w3b4_mock_acp_script(tmp.path(), "d13_goal_live", "sleep_live")?
+        w3b4_spawn_live_session(mut rt, live_sc, tmp.path(), "sess-1", "claude", 1000i64)?
 
         // 1. setGoal writes to `session_goal` and NEVER writes `session.goal.%` to `setting`.
         let r1 = domain_sessions_dispatch(

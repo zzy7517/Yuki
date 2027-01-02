@@ -407,6 +407,29 @@ priv fn ds_read_invite_row(stmt: SqliteStmt) -> UnifiedPairingInvite needs { Sql
 // Public Unified Device Store API (`0085` Normalized Tables)
 // ============================================================================
 
+/// Returns `true` iff `transport` permits E2EE `.Device` authentication (`relay`, `devbox`, or `relay+devbox`).
+/// Bearer-only devices (`transport == "bearer"`) MUST NOT authenticate over E2EE even if a client
+/// passed a 32-byte Ed25519 string in `pubKey` during HTTP invite redemption.
+pub fn device_store_transport_allows_e2ee(transport: str) -> bool {
+    transport == "relay" || transport == "devbox" || transport == "relay+devbox"
+}
+
+/// Verifies via `lstat` (without following symlinks) that `path` is either absent (`false`)
+/// or a regular file with `nlink == 1` (`true`). Fails closed on symlinks, hardlinks, or dirs.
+pub fn host_verify_regular_file_or_absent(
+    path: str,
+    context: str,
+) -> bool needs { std.sys.Fs } fails { ServerError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) if st.kind == .File && st.nlink == 1 => true,
+        .Ok(_) => fail ServerError.InvalidArg {
+            detail: "expected a regular file with one link at $path (refusing symlink/hardlink)",
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false,
+        .Err(err) => fail io_err(context, err),
+    }
+}
+
 /// Embedded workers join the already migrated Host. A standalone bridge may be
 /// first to use this directory, so initialize it through the product migrations.
 pub fn device_store_open_bridge(
@@ -418,13 +441,9 @@ pub fn device_store_open_bridge(
     if !standalone {
         return SqliteDb.open(path, 5000)?
     }
+    host_ensure_private_dir(data_dir)?
     let migrations = host_load_migrations("")?
-    let exists = match try std.sys.Fs.lstat(path) {
-        .Ok(st) if st.kind == .File && st.nlink == 1 => true,
-        .Ok(_) => fail ServerError.InvalidArg { detail: "expected a regular file with one link at $path" },
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => false,
-        .Err(err) => fail io_err("device_store.stat", err),
-    }
+    let exists = host_verify_regular_file_or_absent(path, "device_store.stat")?
     if exists {
         host_prevalidate_existing_db_ro(path, migrations)?
         let ro = SqliteDb.open_readonly(path, 5000)?
@@ -442,7 +461,9 @@ pub fn device_store_open_bridge(
             return SqliteDb.open(path, 5000)?
         }
     }
-    let lock = host_acquire_exclusive_lock(std.path.join(data_dir, "host.lock"))?
+    let lock_path = std.path.join(data_dir, "host.lock")
+    let _ = host_verify_regular_file_or_absent(lock_path, "device_store.lock_stat")?
+    let lock = host_acquire_exclusive_lock(lock_path)?
     defer lock.release()
     let db = SqliteDb.open(path, 5000)?
     try {

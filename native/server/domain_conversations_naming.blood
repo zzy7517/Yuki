@@ -507,15 +507,254 @@ pub fn conv_can_name_chat(
     parts.len() == 1u64
 }
 
+/// Asynchronous `"refined"` chat title refinement job driven non-blockingly by `domain_conv_poll_title_refines`.
+/// The live `.Naming` session itself lives in `rt.sessions` (referenced by `session_id`) so `HostRuntimeState`
+/// remains non-linear-clean across all destructors and `host_api_shutdown_all` reaps it automatically.
+pub struct ConvTitleRefineJob {
+    pub cid: str
+    pub agent_id: str
+    pub model_override: Option<str>
+    pub expected_name: str
+    pub sample_text: str
+    pub session_id: Option<str>
+    pub acc: std.bytes.Bytes
+    pub deadline_ns: u64
+    pub started_ms: i64
+}
+
+priv fn conv_mark_title_tried(
+    db: SqliteDb,
+    cid: str,
+    expected_name: str,
+    now_ms: i64,
+) needs { SqliteFfi } {
+    if (try {
+        let u = db.prepare(
+            "UPDATE conversation SET name_generated_at = ?1, updated_at = ?1
+             WHERE id = ?2 AND name_source = 'derived' AND name = ?3;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_i64(1, now_ms)?
+        u.bind_text(2, cid)?
+        u.bind_text(3, expected_name)?
+        let _ = u.step()?
+    }) is .Err(_) { () }
+}
+
+priv fn conv_enqueue_title_refine(
+    mut rt: HostRuntimeState,
+    cid: str,
+    agent_id: str,
+    model_override: Option<str>,
+    expected_name: str,
+    sample_text: str,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Replace any existing queued/active job for the same conversation so stale refinements never race.
+    let prev = std.mem.replace(mut rt.title_refines, [])
+    for job in move prev {
+        if job.cid == cid {
+            if job.session_id is .Some(old_sid) {
+                if rt_take_session(mut rt, old_sid) is .Some(old_sess) {
+                    let _ = api_reap_session(move old_sess, mut rt.driver_registry, rt.subs.data_dir, "title_refine_replaced", 100u64)
+                }
+            }
+        } else {
+            rt.title_refines.push(move job)
+        }
+    }
+    rt.title_refines.push(ConvTitleRefineJob {
+        cid: cid.clone(),
+        agent_id: agent_id.clone(),
+        model_override: model_override.clone(),
+        expected_name: expected_name.clone(),
+        sample_text: sample_text.clone(),
+        session_id: .None,
+        acc: std.bytes.Bytes.with_capacity(128),
+        deadline_ns: 0u64,
+        started_ms: now_ms,
+    })
+}
+
+priv fn conv_finish_title_refine_job(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    move job: ConvTitleRefineJob,
+    move sess_opt: Option<HostLiveSession>,
+    ok: bool,
+    now_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move sess_opt {
+        .Some(sess) => {
+            let sid = sess.session_id.clone()
+            let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "title_refine_done", 100u64)
+            if (try host_db_retire_session(db, sid, now_ms)) is .Err(_) { () }
+        },
+        .None => {
+            if job.session_id is .Some(sid) {
+                if rt_take_session(mut rt, sid) is .Some(sess) {
+                    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "title_refine_done", 100u64)
+                }
+                if (try host_db_retire_session(db, sid, now_ms)) is .Err(_) { () }
+            }
+        },
+    }
+    let tidy_opt: Option<str> = if ok { conv_tidy_title(job.acc.into_str_lossy()) } else { .None }
+    let .Some(refined) = tidy_opt else {
+        conv_mark_title_tried(db, job.cid, job.expected_name, now_ms)
+        return
+    }
+    let updated_res: Result<Option<str>, ServerError> = try {
+        let ru = db.prepare(
+            "UPDATE conversation SET name = ?1, name_source = 'model', name_generated_at = ?2, updated_at = ?2
+             WHERE id = ?3 AND name_source = 'derived' AND name = ?4;",
+        )?
+        defer ru.finalize_quiet()
+        ru.bind_text(1, refined)?
+        ru.bind_i64(2, now_ms)?
+        ru.bind_text(3, job.cid)?
+        ru.bind_text(4, job.expected_name)?
+        let _ = ru.step()?
+        if db.query_i64("SELECT changes();")? > 0i64 {
+            if domain_conv_load_persisted(db, job.cid)? is .Some(fresh) {
+                .Some(domain_conv_encode_summary(db, fresh)?)
+            } else { .None }
+        } else { .None }
+    }
+    let updated_summary: Option<str> = match updated_res {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if updated_summary is .Some(summary) {
+        let payload = "{\"conversation\":$summary}"
+        out_events.push(HostWireOutboundEvent {
+            target: "conversations.${job.cid}",
+            name: "conversation:updated",
+            data_json: payload.clone(),
+            at_ms: now_ms,
+        })
+        out_events.push(HostWireOutboundEvent {
+            target: "conversations",
+            name: "conversation:updated",
+            data_json: payload,
+            at_ms: now_ms,
+        })
+    }
+}
+
+/// Non-blocking tick advancing queued/active `"refined"` title jobs across `.Local`, `.Broker`,
+/// and `.Remote` SSH backends (reusing `domain_sess_{open,start,poll}_naming_*`, zero blocking I/O).
+pub fn domain_conv_poll_title_refines(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs {
+    SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    if rt.title_refines.is_empty() { return [] }
+    let out: Vec<HostWireOutboundEvent> = []
+    let now_ns = std.sys.Clock.now()
+    let prev = std.mem.replace(mut rt.title_refines, [])
+    for job in move prev {
+        if job.session_id.is_none() {
+            let sid = api_next_id(mut rt, "title-refine", now_ms)
+            let cwd = if !rt.default_cwd.is_empty() { rt.default_cwd.clone() } else { rt.subs.data_dir.clone() }
+            let prompt = conv_naming_prompt(job.sample_text)
+            let open_req = DomainSessOneshotReq {
+                agent_id: job.agent_id.clone(),
+                runtime_id: "",
+                model: job.model_override.clone() ?? "",
+                conversation_id: job.cid.clone(),
+                cwd,
+                prompt: prompt.clone(),
+                schema_raw: .None,
+                restricted: false,
+                timeout_ms: 15_000u64,
+            }
+            let opened = try domain_sess_open_naming_session(db, mut rt, sid, open_req, now_ms)
+            match move opened {
+                .Err(_) => {
+                    if (try host_db_retire_session(db, sid, now_ms)) is .Err(_) { () }
+                    conv_mark_title_tried(db, job.cid, job.expected_name, now_ms)
+                },
+                .Ok((sess, eff_runtime)) => {
+                    sess.mcp_role = .Some(.Naming)
+                    let turn_id = "title-$sid"
+                    match try domain_sess_start_naming_prompt(mut sess, turn_id, prompt, .None, eff_runtime, 15_000u64, now_ms) {
+                        .Err(_) => {
+                            let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "title_refine_error", 100u64)
+                            if (try host_db_retire_session(db, sid, now_ms)) is .Err(_) { () }
+                            conv_mark_title_tried(db, job.cid, job.expected_name, now_ms)
+                        },
+                        .Ok(init_evs) => {
+                            let done = false
+                            let ok = true
+                            for ev in move init_evs {
+                                match ev.payload {
+                                    .TextDelta { text } => job.acc.push_str(text),
+                                    .TurnEnded { status, .. } => { ok = status == "completed"; done = true },
+                                    .Exited { .. } => { ok = false; done = true },
+                                    _ => (),
+                                }
+                            }
+                            job.session_id = .Some(sid)
+                            job.deadline_ns = now_ns + 15_000_000_000u64
+                            if done {
+                                conv_finish_title_refine_job(db, mut rt, move job, move (.Some(move sess)), ok, now_ms, mut out)
+                            } else {
+                                rt_put_session(mut rt, move sess)
+                                rt.title_refines.push(move job)
+                            }
+                        },
+                    }
+                },
+            }
+            continue
+        }
+        let .Some(sid) = job.session_id.clone() else { continue }
+        let .Some(sess) = move rt_take_session(mut rt, sid) else {
+            let no_sess: Option<HostLiveSession> = .None
+            conv_finish_title_refine_job(db, mut rt, move job, move no_sess, false, now_ms, mut out)
+            continue
+        }
+        let (evs, eof) = domain_sess_poll_naming_once(mut sess, 0u64)
+        let done = eof
+        let ok = !eof
+        for ev in move evs {
+            match ev.payload {
+                .TextDelta { text } => job.acc.push_str(text),
+                .TurnEnded { status, .. } => { ok = status == "completed"; done = true },
+                .Exited { .. } => { ok = false; done = true },
+                _ => (),
+            }
+        }
+        if !done && now_ns >= job.deadline_ns {
+            done = true
+            ok = false
+        }
+        if done {
+            conv_finish_title_refine_job(db, mut rt, move job, move (.Some(move sess)), ok, now_ms, mut out)
+        } else {
+            rt_put_session(mut rt, move sess)
+            rt.title_refines.push(move job)
+        }
+    }
+    out
+}
+
 /// Called right after a user message is recorded: derives the chat title from its first message
 /// when `mode != "off"`, `name_source == "agent"`, and the chat is eligible (`title.ts:afterUserMessage`).
+/// When `mode == "refined"` and a naming agent is configured, enqueues non-blocking refinement
+/// (never awaited by `conversations.send`).
 pub fn conv_titles_after_user_message(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     cid: str,
     msg_id: str,
     now_ms: i64,
-) -> bool needs { SqliteFfi } fails { ServerError } {
-    let (mode, _, _, _) = conv_read_naming_raw(db)?
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let (mode, saved_aid_opt, saved_model_opt, _) = conv_read_naming_raw(db)?
     if mode == "off" { return false }
     let .Some(conv) = domain_conv_load_persisted(db, cid)? else { return false }
     if conv.name_source != "agent" || !conv_can_name_chat(db, conv)? {
@@ -531,7 +770,7 @@ pub fn conv_titles_after_user_message(
     if first_id != msg_id { return false }
     let first_text = first_stmt.column_text(1)?
     let first_data = first_stmt.column_text(2)?
-    let .Some(title) = conv_derive_from_message(first_text, first_data, CONV_DERIVED_TITLE_MAX) else {
+    let .Some(derived) = conv_derive_from_message(first_text, first_data, CONV_DERIVED_TITLE_MAX) else {
         return false
     }
     let upd = db.prepare(
@@ -539,12 +778,18 @@ pub fn conv_titles_after_user_message(
          WHERE id = ?3 AND name_source = 'agent' AND name = ?4;",
     )?
     defer upd.finalize_quiet()
-    upd.bind_text(1, title)?
+    upd.bind_text(1, derived)?
     upd.bind_i64(2, now_ms)?
     upd.bind_text(3, cid)?
     upd.bind_text(4, conv.name)?
     let _ = upd.step()?
-    db.query_i64("SELECT changes();")? > 0i64
+    let changed = db.query_i64("SELECT changes();")? > 0i64
+    if changed && mode == "refined" {
+        if saved_aid_opt is .Some(aid) && !aid.is_empty() && !first_text.trim().is_empty() {
+            conv_enqueue_title_refine(mut rt, cid, aid, saved_model_opt, derived, first_text, now_ms)
+        }
+    }
+    changed
 }
 
 /// Applies a runtime-reported native session title when `mode == "session"` and `name_source != "user"`.
@@ -600,12 +845,13 @@ pub fn conv_sync_session_titles(db: SqliteDb, cid: str, now_ms: i64) needs { Sql
 }
 
 /// Full `conversations.regenerateName` handler with `#canName` (`not_a_chat`) and
-/// `nothing_to_name_by` guards + UTF-8 codepoint-safe derivation.
+/// `nothing_to_name_by` guards + UTF-8 codepoint-safe derivation + async `"refined"` queue.
 pub fn conv_handle_regenerate_name(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     if cid.is_empty() {
         return .Err { message: "conversations.regenerateName requires conversationId", problem_code: .Some("invalid_args") }
@@ -645,24 +891,35 @@ pub fn conv_handle_regenerate_name(
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let derived_opt: Option<str> = match first_opt {
-        .Some((txt, dj)) => conv_derive_from_message(txt, dj, CONV_REFINED_TITLE_MAX),
-        .None => .None,
+    let (first_txt, derived_opt): (str, Option<str>) = match first_opt {
+        .Some((txt, dj)) => (txt.clone(), conv_derive_from_message(txt, dj, CONV_REFINED_TITLE_MAX)),
+        .None => ("", .None),
     }
-    let .Some(title) = derived_opt else {
+    let .Some(fallback_title) = derived_opt else {
         return .Err {
             message: "nothing said in this chat gives it a name",
             problem_code: .Some("nothing_to_name_by"),
         }
     }
+    let title = fallback_title
+    let next_source = "derived"
+    let next_gen_at = 0i64
+    let should_refine: Option<(str, Option<str>)> = match try conv_read_naming_raw(db) {
+        .Ok((mode, .Some(aid), saved_model_opt, _)) if mode == "refined" && !aid.is_empty() && !first_txt.trim().is_empty() => {
+            .Some((aid, saved_model_opt))
+        },
+        _ => .None,
+    }
     let summary_res: Result<str, ServerError> = try {
         let u = db.prepare(
-            "UPDATE conversation SET name = ?1, name_source = 'derived', name_generated_at = 0, updated_at = ?2 WHERE id = ?3;",
+            "UPDATE conversation SET name = ?1, name_source = ?2, name_generated_at = ?3, updated_at = ?4 WHERE id = ?5;",
         )?
         defer u.finalize_quiet()
         u.bind_text(1, title)?
-        u.bind_i64(2, now_ms)?
-        u.bind_text(3, cid)?
+        u.bind_text(2, next_source)?
+        u.bind_i64(3, next_gen_at)?
+        u.bind_i64(4, now_ms)?
+        u.bind_text(5, cid)?
         let _ = u.step()?
         let .Some(fresh) = domain_conv_load_persisted(db, cid)? else {
             fail ServerError.InvalidArg { detail: "conversation vanished during regenerateName" }
@@ -670,6 +927,11 @@ pub fn conv_handle_regenerate_name(
         .Ok(domain_conv_encode_summary(db, fresh)?)
     } catch {
         err => .Err(err),
+    }
+    if summary_res.is_ok() {
+        if should_refine is .Some((aid, saved_model_opt)) {
+            conv_enqueue_title_refine(mut rt, cid, aid, saved_model_opt, title, first_txt, now_ms)
+        }
     }
     match summary_res {
         .Ok(summary) => {
@@ -695,16 +957,21 @@ pub fn conv_handle_try_title(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let started_ms = host_now_ms()
     let explicit_aid = acp_json_opt_str(doc, "agentId")
-    let (saved_mode, saved_aid_opt) = match try conv_read_naming_raw(db) {
-        .Ok((m, aid_opt, _, _)) => (m, aid_opt),
+    let explicit_model = acp_json_opt_str(doc, "model")
+    let (saved_mode, saved_aid_opt, saved_model_opt) = match try conv_read_naming_raw(db) {
+        .Ok((m, aid_opt, mod_opt, _)) => (m, aid_opt, mod_opt),
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let chosen_opt: Option<str> = match explicit_aid {
         .Some(a) if !a.trim().is_empty() => .Some(a.trim()),
         _ => saved_aid_opt,
+    }
+    let model_override: Option<str> = match explicit_model {
+        .Some(m) if !m.trim().is_empty() => .Some(m.trim()),
+        _ => saved_model_opt,
     }
     let .Some(agent_id) = chosen_opt else {
         return .Err { message: "no agent was chosen to name a chat", problem_code: .Some("no_agent") }
@@ -726,29 +993,36 @@ pub fn conv_handle_try_title(
         && !rt.auth_required
         && explicit_aid.is_none()
         && saved_mode == "derived"
-    let title_opt: Option<str> = if derived_offline_only {
-        conv_tidy_title(sample)
+    let title_opt: Option<str> = .None
+    let error_opt: Option<str> = .None
+    if derived_offline_only {
+        title_opt = conv_tidy_title(sample)
     } else {
         let cwd = if !rt.default_cwd.is_empty() { rt.default_cwd.clone() } else { rt.subs.data_dir.clone() }
-        match try host_api_oneshot(db, mut rt, agent_id, .None, cwd, prompt, 15_000u64, now_ms) {
+        match try host_api_oneshot_opts(db, mut rt, agent_id, .None, cwd, prompt, model_override, false, 15_000u64, now_ms) {
             .Ok((raw_text, status, timed_out)) => {
                 if timed_out {
-                    return .Err { message: "naming agent timed out", problem_code: .Some("title_failed") }
+                    error_opt = .Some("naming agent timed out")
+                } else if status != "completed" {
+                    error_opt = .Some("naming agent ended with $status")
+                } else {
+                    title_opt = conv_tidy_title(raw_text)
                 }
-                if status != "completed" {
-                    return .Err { message: "naming agent ended with $status", problem_code: .Some("title_failed") }
-                }
-                conv_tidy_title(raw_text)
             },
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("title_failed") },
+            .Err(err) => {
+                error_opt = .Some(err.format())
+            },
         }
     }
     let elapsed = host_now_ms() - started_ms
     let elapsed_ms = if elapsed < 1i64 { 1i64 } else { elapsed }
-    let w = std.json.Writer.with_capacity(128)
+    let w = std.json.Writer.with_capacity(160)
     w.begin_object()
     host_json_write_opt_str(mut w, "title", title_opt)
     w.field_i64("elapsedMs", elapsed_ms)
+    if error_opt is .Some(em) && !em.is_empty() {
+        w.field_str("error", em)
+    }
     w.end_object()
     .Ok { result_json: w.finish(), events: [] }
 }
@@ -757,19 +1031,10 @@ pub fn conv_handle_try_title(
 // 3. ReplySuggestions (`reply-suggestions.ts`, M-062)
 // ============================================================================
 
-priv fn conv_utf8_tail_slice(s: str, max_bytes: u64) -> str {
-    if s.len() <= max_bytes { return s.clone() }
-    let start = s.len() - max_bytes
-    while start < s.len() && (s.byte(start) & 0xC0u8) == 0x80u8 {
-        start += 1u64
-    }
-    host_str_slice(s, start, s.len())
-}
-
 /// Builds the canonical ReplySuggestions oneshot prompt (`reply-suggestions.ts:suggestionPrompt`).
 pub fn conv_suggestion_prompt(question: str, answer: str) -> str {
     let u_part = conv_slice_utf8_prefix(question, 2000u64)
-    let a_part = conv_utf8_tail_slice(answer, 4000u64)
+    let a_part = host_utf8_suffix(answer, 4000u64)
     let jw = std.json.Writer.with_capacity(64 + u_part.len() + a_part.len())
     jw.begin_object()
     jw.field_str("user", u_part)
@@ -815,7 +1080,7 @@ priv fn conv_suggest_reply_query(
     mid: str,
     rev: i64,
     now_ms: i64,
-) -> Option<str> needs { SqliteFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> Option<str> needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
     let .Some(conv) = domain_conv_load_persisted(db, cid)? else { return .None }
     if conv.archived { return .None }
     let .Some(reply) = domain_conv_load_message(db, mid)? else { return .None }
@@ -872,7 +1137,7 @@ priv fn conv_suggest_reply_query(
 
     let prompt = conv_suggestion_prompt(root.text, reply.text)
     let cwd = if !rt.default_cwd.is_empty() { rt.default_cwd.clone() } else { rt.subs.data_dir.clone() }
-    let computed: Option<str> = match try host_api_oneshot(db, mut rt, aid, .Some(cid.clone()), cwd, prompt, 15_000u64, now_ms) {
+    let computed: Option<str> = match try host_api_oneshot_opts(db, mut rt, aid, .Some(cid.clone()), cwd, prompt, conv.model_override, false, 15_000u64, now_ms) {
         .Ok((raw_text, status, timed_out)) => {
             if !timed_out && status == "completed" {
                 conv_clean_suggestion(raw_text)
@@ -911,7 +1176,7 @@ pub fn conv_handle_suggest_reply(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     let mid = acp_json_opt_str(doc, "messageId") ?? ""
     let .Some(rev) = acp_json_opt_i64(doc, "revision") else {
@@ -1014,6 +1279,12 @@ priv fn conv_resolve_agent_cwd_and_machine(
 ) -> (str, str) needs { SqliteFfi } fails { ServerError } {
     let primary_mid = host_sql_primary_machine_id(db)?
     let ag_mid = match agent.machine_id { .Some(m) => m.clone(), .None => primary_mid.clone() }
+    if conv.workspace_task_id is .Some(wtid) && !wtid.is_empty() {
+        let ws_cwd = domain_sess_resolve_task_workspace_cwd(db, wtid, conv.workspace_directory_id, "")
+        if !ws_cwd.is_empty() {
+            return (ws_cwd, ag_mid)
+        }
+    }
     let dirs = domain_conv_directories(db, conv)?
     let cwd = if !dirs.is_empty() {
         host_sql_query_opt_text_1(db, "SELECT path FROM directory WHERE id = ?1 LIMIT 1;", dirs[0])? ?? rt.default_cwd.clone()
@@ -1318,6 +1589,13 @@ pub fn conv_handle_inventory_live(
         }
     }
 
+    if kind == "tools" {
+        return .Ok {
+            result_json: "{\"kind\":\"unsupported\",\"view\":\"tools\",\"reason\":\"runtime_tools_inventory_unsupported\"}",
+            events: [],
+        }
+    }
+
     let items_res: Result<str, ServerError> = try {
         let w = std.json.Writer.with_capacity(256)
         w.begin_object()
@@ -1338,13 +1616,13 @@ pub fn conv_handle_inventory_live(
                 w.end_object()
             }
         } else if kind == "skills" {
-            let ss = db.prepare("SELECT name, description, path FROM skill ORDER BY name ASC;")?
+            let ss = db.prepare("SELECT name, description, source FROM skill ORDER BY name ASC;")?
             defer ss.finalize_quiet()
             while ss.step()? is .Row {
                 w.begin_object()
                 w.field_str("name", ss.column_text(0)?)
                 if ss.column_text_opt(1)? is .Some(desc) && !desc.is_empty() { w.field_str("description", desc) }
-                if ss.column_text_opt(2)? is .Some(sp) && !sp.is_empty() { w.field_str("path", sp) }
+                if ss.column_text_opt(2)? is .Some(sp) && !sp.is_empty() { w.field_str("source", sp) }
                 w.end_object()
             }
         } else if kind == "commands" {

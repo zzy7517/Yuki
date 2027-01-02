@@ -25,8 +25,20 @@ pub const MEM_LOCAL_INSPECT_PAGE_CHARS: u64 = 8000
 priv const MEM_EVEROS_PAGE_SIZE: i64 = 20
 priv const MEM_LT_SETTINGS_KEY: str = "leader.memory"
 priv const MEM_LT_PENDING_KEY: str = "leader.memory.pending"
+priv const MEM_LT_STATUS_KEY: str = "leader.memory.status"
 priv const MEM_EVEROS_KEY_A: str = "everos.key"
 priv const MEM_EVEROS_KEY_B: str = "everos.key.next"
+priv const MEM_MASTRA_MAX_OBS_CHARS: u64 = 64_000u64
+
+pub struct MemSetConfigInput {
+    pub enabled: Option<bool>
+    pub provider: Option<str>
+    pub agent_id_present: bool
+    pub agent_id: Option<str>
+    pub api_key_present: bool
+    pub api_key: Option<str>
+    pub log_index_enabled: Option<bool>
+}
 
 pub struct MemLongTermEntry {
     pub id: str
@@ -298,6 +310,31 @@ priv fn mem_encode_lt_config(cfg: MemLongTermConfig) -> str {
     w.finish()
 }
 
+/// Canonical log-index enabled check shared by `mem_load_longterm_config`, `mem_dom_sync_if_enabled`,
+/// and `mem_resolve_mcp_scopes`. `leader.memory` is authoritative (including `provider == "sqlite"`
+/// -> `enabled`, and `logIndexEnabled`), falling back to `memory.logIndexEnabled` only when unset.
+priv fn mem_log_index_is_enabled(host_db: SqliteDb) -> bool needs { SqliteFfi } fails { ServerError } {
+    if host_db_get_setting(host_db, MEM_LT_SETTINGS_KEY)? is .Some(lrow) {
+        let parsed = host_json_with_object(lrow.value, { doc =>
+            let pr = acp_json_opt_str(doc, "provider") ?? ""
+            let en = acp_json_opt_bool(doc, "enabled") ?? false
+            let li = acp_json_opt_bool(doc, "logIndexEnabled")
+            if pr == "sqlite" {
+                Option.Some(en)
+            } else {
+                li
+            }
+        })
+        if parsed is .Ok(.Some(v)) {
+            return v
+        }
+    }
+    match host_db_get_setting(host_db, "memory.logIndexEnabled")? {
+        .Some(row) => row.value.trim() != "false",
+        .None => true,
+    }
+}
+
 /// Loads `leader.memory` config (with fallback to `memory.*` settings) and reads the key slot
 /// strictly from `<dataDir>/<keyFile>` (NEVER reading plaintext keys from SQLite).
 pub fn mem_load_longterm_config(
@@ -312,6 +349,7 @@ pub fn mem_load_longterm_config(
     let log_index_enabled = true
     let owner = ""
     let has_leader_json = false
+    let leader_has_log_idx = false
 
     if host_db_get_setting(host_db, MEM_LT_SETTINGS_KEY)? is .Some(row) {
         let parsed = host_json_with_object(row.value, { doc =>
@@ -338,8 +376,17 @@ pub fn mem_load_longterm_config(
                 .Some(f) if f == MEM_EVEROS_KEY_A || f == MEM_EVEROS_KEY_B => .Some(f),
                 _ => if !has_kf_field && !owner.is_empty() { .Some(MEM_EVEROS_KEY_A) } else { .None },
             }
-            enabled = en && pr != "sqlite"
-            if li is .Some(v) { log_index_enabled = v }
+            if pr == "sqlite" {
+                enabled = false
+                log_index_enabled = en
+                leader_has_log_idx = true
+            } else {
+                enabled = en
+                if li is .Some(v) {
+                    log_index_enabled = v
+                    leader_has_log_idx = true
+                }
+            }
         }
     }
 
@@ -355,6 +402,8 @@ pub fn mem_load_longterm_config(
             let a = mem_unquote_setting(r.value)
             agent_id = if a.is_empty() { .None } else { .Some(a) }
         }
+    }
+    if !leader_has_log_idx {
         if host_db_get_setting(host_db, "memory.logIndexEnabled")? is .Some(r) {
             log_index_enabled = r.value.trim() != "false"
         }
@@ -376,29 +425,66 @@ pub fn mem_load_longterm_config(
     (cfg, kept)
 }
 
-/// Validates and rotates `<dataDir>/everos.key` / `everos.key.next` (`0600`), updating `leader.memory`
-/// in SQLite atomically and purging any legacy plaintext `memory.apiKey` setting row.
-pub fn domain_memory_set_everos_key(
+/// Projects the canonical memory settings snapshot JSON from `leader.memory` + `0600` key file
+/// + pending queue (`enabled`, `provider`, `agentId`, `hasKey`, `pending`, `status`, `revision`, `logIndex`).
+pub fn domain_memory_project_settings_json(
     host_db: SqliteDb,
     data_dir: str,
-    api_key: str,
-    enabled_opt: Option<bool>,
-    provider_opt: Option<str>,
+) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let (cfg, kept) = mem_load_longterm_config(host_db, data_dir)?
+    let pending = mem_load_pending_queue(host_db)?.len().to_i64()
+    // Per `docs/subsystems/memory.md`: an unreadable key file still counts as configured (`hasKey: true`).
+    let has_key = match kept {
+        .Present { .. } | .Unreadable => true,
+        .Absent => false,
+    }
+    let saved_status = match host_db_get_setting(host_db, MEM_LT_STATUS_KEY)? {
+        .Some(row) => {
+            let s = mem_unquote_setting(row.value)
+            if s == "syncing" || s == "error" || s == "idle" { s } else { "idle" }
+        },
+        .None => "idle",
+    }
+    let status = if cfg.enabled && cfg.provider == "everos" && (kept is .Unreadable) {
+        "error"
+    } else if !cfg.enabled && saved_status == "syncing" {
+        "idle"
+    } else {
+        saved_status
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("enabled", cfg.enabled)
+    w.field_str("provider", cfg.provider)
+    host_json_write_opt_str(mut w, "agentId", cfg.agent_id)
+    w.field_bool("hasKey", has_key)
+    w.field_i64("pending", pending)
+    w.field_str("status", status)
+    w.field_i64("revision", cfg.revision)
+    w.key("logIndex")
+    w.begin_object()
+    w.field_bool("enabled", cfg.log_index_enabled)
+    w.field_str("status", "idle")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Unified single entry point for `conversations.setMemory`: validates provider/key/readiness,
+/// atomically rotates `0600` `everos.key` / `everos.key.next` + `leader.memory`, purges legacy
+/// plaintext `memory.apiKey`, clears pending queue on backend/key change, bumps `revision`,
+/// and returns the projected settings JSON.
+pub fn domain_memory_configure(
+    host_db: SqliteDb,
+    data_dir: str,
+    input: MemSetConfigInput,
     now_ms: i64,
 ) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
-    let trimmed = api_key.trim()
-    if !trimmed.is_empty() && !mem_valid_everos_api_key(trimmed) {
-        return .Err(("Invalid API key", "invalid_api_key"))
-    }
     let (prev_cfg, prev_kept) = match try mem_load_longterm_config(host_db, data_dir) {
         .Ok(pair) => pair,
         .Err(err) => return .Err((err.format(), "db_error")),
     }
-    let prev_key = match prev_kept {
-        .Present { key } => key,
-        .Absent | .Unreadable => "",
-    }
-    let provider = match provider_opt {
+    let provider = match input.provider {
         .Some(p) => {
             if p != "everos" && p != "mastra" {
                 return .Err(("Unknown memory provider", "bad_args"))
@@ -406,6 +492,58 @@ pub fn domain_memory_set_everos_key(
             p.clone()
         },
         .None => prev_cfg.provider.clone(),
+    }
+    let next_agent_id: Option<str> = if input.agent_id_present {
+        match input.agent_id {
+            .Some(a) if !a.trim().is_empty() => .Some(a.trim().clone()),
+            _ => .None,
+        }
+    } else {
+        prev_cfg.agent_id.clone()
+    }
+    let next_log_index = input.log_index_enabled ?? prev_cfg.log_index_enabled
+
+    let prev_key = match prev_kept {
+        .Present { key } => key,
+        .Absent | .Unreadable => "",
+    }
+    let previous_slot = prev_cfg.key_file.clone()
+    let key_changed = false
+    let next_slot = previous_slot.clone()
+    let new_key_val: Option<str> = .None
+    let key_unreadable_after = false
+
+    if input.api_key_present {
+        let trimmed = match input.api_key {
+            .Some(k) => k.trim().clone(),
+            .None => "",
+        }
+        if !trimmed.is_empty() && !mem_valid_everos_api_key(trimmed) {
+            return .Err(("Invalid API key", "invalid_api_key"))
+        }
+        if trimmed.is_empty() {
+            key_changed = previous_slot.is_some() || !prev_key.is_empty()
+            next_slot = .None
+        } else if (prev_kept is .Present { .. }) && trimmed == prev_key && previous_slot.is_some() {
+            key_changed = false
+            next_slot = previous_slot.clone()
+        } else {
+            key_changed = true
+            next_slot = if previous_slot == .Some(MEM_EVEROS_KEY_A) {
+                .Some(MEM_EVEROS_KEY_B)
+            } else {
+                .Some(MEM_EVEROS_KEY_A)
+            }
+            new_key_val = .Some(trimmed)
+        }
+    } else {
+        key_unreadable_after = prev_kept is .Unreadable
+    }
+
+    let has_readable_key_after = if input.api_key_present {
+        next_slot.is_some()
+    } else {
+        prev_kept is .Present { .. }
     }
     let owner = if !prev_cfg.owner.is_empty() {
         prev_cfg.owner.clone()
@@ -415,40 +553,42 @@ pub fn domain_memory_set_everos_key(
             .Err(_) => "yuki-$now_ms",
         }
     }
-    let backend_changed = provider != prev_cfg.provider || trimmed != prev_key
-    let next_enabled = match enabled_opt {
+    let backend_changed = provider != prev_cfg.provider
+        || key_changed
+        || (provider == "mastra" && next_agent_id != prev_cfg.agent_id)
+    let next_enabled = match input.enabled {
         .Some(en) => en,
         .None => !backend_changed && prev_cfg.enabled,
     }
-    if next_enabled && provider == "everos" && trimmed.is_empty() {
-        return .Err(("Choose a memory runtime or enter the service key first", "invalid_memory_config"))
-    }
-
-    let previous_slot = prev_cfg.key_file.clone()
-    let next_slot: Option<str> = if trimmed.is_empty() {
-        .None
-    } else if trimmed == prev_key && previous_slot.is_some() {
-        previous_slot.clone()
-    } else if previous_slot == .Some(MEM_EVEROS_KEY_A) {
-        .Some(MEM_EVEROS_KEY_B)
-    } else {
-        .Some(MEM_EVEROS_KEY_A)
+    if next_enabled {
+        if provider == "everos" {
+            if key_unreadable_after {
+                return .Err(("The service key could not be read", "memory_unavailable"))
+            }
+            if !has_readable_key_after {
+                return .Err(("Choose a memory runtime or enter the service key first", "invalid_memory_config"))
+            }
+        } else if next_agent_id.is_none() {
+            return .Err(("Choose a memory runtime or enter the service key first", "invalid_memory_config"))
+        }
     }
 
     let wrote_new_slot = false
-    if next_slot is .Some(ns) && next_slot != previous_slot {
-        if mem_write_secret_0600(std.path.join(data_dir, ns), trimmed) is .Err(msg) {
-            return .Err((msg, "io_error"))
+    if new_key_val is .Some(secret) {
+        if next_slot is .Some(ns) {
+            if mem_write_secret_0600(std.path.join(data_dir, ns), secret) is .Err(msg) {
+                return .Err((msg, "io_error"))
+            }
+            wrote_new_slot = true
         }
-        wrote_new_slot = true
     }
 
     let next_cfg = MemLongTermConfig {
         enabled: next_enabled,
         provider: provider.clone(),
-        agent_id: prev_cfg.agent_id.clone(),
+        agent_id: next_agent_id.clone(),
         key_file: next_slot.clone(),
-        log_index_enabled: prev_cfg.log_index_enabled,
+        log_index_enabled: next_log_index,
         revision: prev_cfg.revision + 1i64,
         owner,
     }
@@ -461,8 +601,14 @@ pub fn domain_memory_set_everos_key(
             let _ = host_db_delete_setting(host_db, "memory.apiKey")?
             let _ = host_db_set_setting(host_db, "memory.enabled", if next_enabled { "true" } else { "false" }, now_ms)?
             let _ = host_db_set_setting(host_db, "memory.provider", std.json.encode<str>(provider), now_ms)?
+            match next_agent_id {
+                .Some(a) => { let _ = host_db_set_setting(host_db, "memory.agentId", std.json.encode<str>(a), now_ms)? },
+                .None => { let _ = host_db_delete_setting(host_db, "memory.agentId")? },
+            }
+            let _ = host_db_set_setting(host_db, "memory.logIndexEnabled", if next_log_index { "true" } else { "false" }, now_ms)?
             if backend_changed {
                 let _ = host_db_set_setting(host_db, MEM_LT_PENDING_KEY, "[]", now_ms)?
+                let _ = host_db_set_setting(host_db, MEM_LT_STATUS_KEY, "idle", now_ms)?
             }
         }?
         .Ok(())
@@ -479,17 +625,36 @@ pub fn domain_memory_set_everos_key(
         mem_discard_key_file(data_dir, ps)
     }
 
-    let w = std.json.Writer.with_capacity(256)
-    w.begin_object()
-    w.field_bool("enabled", next_cfg.enabled)
-    w.field_str("provider", next_cfg.provider)
-    host_json_write_opt_str(mut w, "agentId", next_cfg.agent_id)
-    w.field_i64("revision", next_cfg.revision)
-    w.field_bool("hasKey", !trimmed.is_empty())
-    host_json_write_opt_str(mut w, "keyFile", next_cfg.key_file)
-    w.field_bool("logIndexEnabled", next_cfg.log_index_enabled)
-    w.end_object()
-    .Ok(w.finish())
+    match try domain_memory_project_settings_json(host_db, data_dir) {
+        .Ok(j) => .Ok(j),
+        .Err(err) => .Err((err.format(), "db_error")),
+    }
+}
+
+/// Validates and rotates `<dataDir>/everos.key` / `everos.key.next` (`0600`), updating `leader.memory`
+/// in SQLite atomically and purging any legacy plaintext `memory.apiKey` setting row.
+pub fn domain_memory_set_everos_key(
+    host_db: SqliteDb,
+    data_dir: str,
+    api_key: str,
+    enabled_opt: Option<bool>,
+    provider_opt: Option<str>,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    domain_memory_configure(
+        host_db,
+        data_dir,
+        MemSetConfigInput {
+            enabled: enabled_opt,
+            provider: provider_opt.clone(),
+            agent_id_present: false,
+            agent_id: .None,
+            api_key_present: true,
+            api_key: .Some(api_key.clone()),
+            log_index_enabled: .None,
+        },
+        now_ms,
+    )
 }
 
 // ============================================================================
@@ -554,6 +719,17 @@ priv fn mem_resolve_sockaddr(host: str, port: u16) -> Result<std.sys.SocketAddr,
     .Err("no usable IP address resolved")
 }
 
+/// Formats `scope` for the EverOS Cloud v2 HTTP wire boundary (`project:<id>` -> `project-<id>`),
+/// preserving compatibility with TS-era EverOS cloud episodes (`apps/host/src/memory/index.ts:103`).
+pub fn mem_everos_wire_scope(scope: str) -> str {
+    let norm = mem_normalize_scope(scope)
+    if host_starts_with(norm, "project:") {
+        "project-${host_str_slice(norm, 8u64, norm.len())}"
+    } else {
+        norm
+    }
+}
+
 priv fn mem_find_hdr_end_from(buf: std.bytes.Bytes, from: u64) -> Option<u64> {
     if buf.len() < from + 4u64 { return .None }
     for i in from..(buf.len() - 3u64) {
@@ -572,37 +748,6 @@ priv fn mem_has_header_ctl(s: str) -> bool {
         if b < 0x20u8 || b == 0x7Fu8 { return true }
     }
     false
-}
-
-priv fn mem_decode_chunked_body(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let pos: u64 = 0u64
-    let n = raw.len()
-    while pos < n {
-        let crlf: Option<u64> = for i in pos..n {
-            if i + 1 < n && raw.byte(i) == '\r' && raw.byte(i + 1) == '\n' { break .Some(i) }
-        } else { .None }
-        let .Some(le) = crlf else { break }
-        let size_hex = host_str_slice(raw, pos, le).trim()
-        let semi = host_str_find_byte(size_hex, ';', 0u64) ?? size_hex.len()
-        let hex_only = host_str_slice(size_hex, 0u64, semi).trim()
-        let chunk_len: u64 = 0u64
-        for k in 0..hex_only.len() {
-            let b = hex_only.byte(k)
-            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
-                else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
-                else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
-                else { break }
-            chunk_len = (chunk_len << 4) | d
-        }
-        pos = le + 2u64
-        if chunk_len == 0u64 { break }
-        let end = if pos + chunk_len <= n { pos + chunk_len } else { n }
-        for k in pos..end { out.push_byte(raw.byte(k)) }
-        pos = end
-        if pos + 1 < n && raw.byte(pos) == '\r' && raw.byte(pos + 1) == '\n' { pos += 2u64 }
-    }
-    out.into_str_lossy()
 }
 
 priv fn mem_parse_http_response(resp_buf: std.bytes.Bytes) -> Result<(u16, str), str> {
@@ -640,11 +785,15 @@ priv fn mem_parse_http_response(resp_buf: std.bytes.Bytes) -> Result<(u16, str),
     }
     if code_u64 >= 100u64 && code_u64 < 200u64 { return .Err("incomplete HTTP response after 1xx") }
     let body_start = he + 4u64
-    let bb = std.bytes.Bytes.with_capacity(if resp_buf.len() > body_start { resp_buf.len() - body_start } else { 0u64 })
-    for i in body_start..resp_buf.len() { bb.push_byte(resp_buf.byte(i)) }
-    let raw_body = bb.into_str_lossy()
+    let raw_slice = resp_buf.view_range(body_start, resp_buf.len())
     let te = host_ascii_lower(host_header_get(headers_text, "transfer-encoding") ?? "")
-    let body = if te.contains("chunked") { mem_decode_chunked_body(raw_body) } else { raw_body }
+    let body = if te.contains("chunked") {
+        host_wire_decode_chunked_bytes(raw_slice, 4_194_304u64)?.into_str_lossy()
+    } else {
+        let bb = std.bytes.Bytes.with_capacity(raw_slice.len)
+        bb.push_bytes(raw_slice)
+        bb.into_str_lossy()
+    }
     .Ok((code_u64.to_u16(), body))
 }
 
@@ -811,20 +960,35 @@ priv fn mem_everos_post(
     if raw_data.is_empty() { .Err("Invalid memory response") } else { .Ok(raw_data) }
 }
 
-/// EverOS Cloud v2 `write` (`POST .../add` followed by `POST .../flush`).
-pub fn mem_everos_write(
+/// EverOS Cloud v2 `flush` (`POST .../flush`) for a previously uploaded session.
+pub fn mem_everos_flush_session(
     cfg: MemEverosConfig,
     scope: str,
+    session_id: str,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
+    let wire_scope = mem_everos_wire_scope(scope)
+    let fw = std.json.Writer.with_capacity(128)
+    fw.begin_object()
+    fw.field_str("app_id", "yuki")
+    fw.field_str("project_id", wire_scope)
+    fw.field_str("session_id", session_id)
+    fw.end_object()
+    let _ = mem_everos_post(cfg, "flush", fw.finish())?
+    .Ok(())
+}
+
+/// Shared EverOS Cloud v2 `/add` batch upload helper (reused by `mem_everos_write`
+/// and `domain_memory_flush_longterm_tick`).
+priv fn mem_everos_add_session(
+    cfg: MemEverosConfig,
+    wire_scope: str,
+    session_id: str,
     entries: [MemLongTermEntry],
-) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
-    if entries.len() == 0 {
-        return .Err("Empty cloud memory batch")
-    }
-    let session_id = "yuki-${entries[0].id}"
+) -> Result<(), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_str("app_id", "yuki")
-    w.field_str("project_id", scope)
+    w.field_str("project_id", wire_scope)
     w.field_str("session_id", session_id)
     w.field_bool("async_mode", false)
     w.key("messages")
@@ -841,14 +1005,22 @@ pub fn mem_everos_write(
     w.end_array()
     w.end_object()
     let _ = mem_everos_post(cfg, "add", w.finish())?
+    .Ok(())
+}
 
-    let fw = std.json.Writer.with_capacity(128)
-    fw.begin_object()
-    fw.field_str("app_id", "yuki")
-    fw.field_str("project_id", scope)
-    fw.field_str("session_id", session_id)
-    fw.end_object()
-    let _ = mem_everos_post(cfg, "flush", fw.finish())?
+/// EverOS Cloud v2 `write` (`POST .../add` followed by `POST .../flush`).
+pub fn mem_everos_write(
+    cfg: MemEverosConfig,
+    scope: str,
+    entries: [MemLongTermEntry],
+) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
+    if entries.len() == 0 {
+        return .Err("Empty cloud memory batch")
+    }
+    let wire_scope = mem_everos_wire_scope(scope)
+    let session_id = "yuki-${entries[0].id}"
+    let _ = mem_everos_add_session(cfg, wire_scope, session_id, entries)?
+    let _ = mem_everos_flush_session(cfg, wire_scope, session_id)?
     .Ok(session_id)
 }
 
@@ -858,10 +1030,11 @@ pub fn mem_everos_search(
     scope: str,
     query: str,
 ) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
+    let wire_scope = mem_everos_wire_scope(scope)
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_str("app_id", "yuki")
-    w.field_str("project_id", scope)
+    w.field_str("project_id", wire_scope)
     w.field_str("user_id", cfg.owner)
     w.field_str("query", query)
     w.field_str("method", "hybrid")
@@ -920,10 +1093,11 @@ pub fn mem_everos_list(
     page: i64,
 ) -> Result<(str, bool), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
     if page < 1i64 { return .Err("Invalid page") }
+    let wire_scope = mem_everos_wire_scope(scope)
     let w = std.json.Writer.with_capacity(192)
     w.begin_object()
     w.field_str("app_id", "yuki")
-    w.field_str("project_id", scope)
+    w.field_str("project_id", wire_scope)
     w.field_str("user_id", cfg.owner)
     w.field_str("memory_type", "episode")
     w.field_i64("page", page)
@@ -964,10 +1138,11 @@ pub fn mem_everos_delete(
     scope: str,
     session_id: str,
 ) -> Result<bool, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
+    let wire_scope = mem_everos_wire_scope(scope)
     let w = std.json.Writer.with_capacity(192)
     w.begin_object()
     w.field_str("app_id", "yuki")
-    w.field_str("project_id", scope)
+    w.field_str("project_id", wire_scope)
     w.field_str("user_id", cfg.owner)
     w.field_str("session_id", session_id)
     w.end_object()
@@ -1122,7 +1297,9 @@ pub fn mem_mastra_write(
             "SELECT active_observations FROM mastra_observations WHERE scope = ?1 LIMIT 1;",
             norm,
         )? ?? ""
-        let merged = if existing.trim().is_empty() { added } else { "$existing\n$added" }
+        let merged_raw = if existing.trim().is_empty() { added } else { "$existing\n$added" }
+        // Bound active observations cleanly on line boundaries so Mastra storage cannot grow unboundedly.
+        let merged = mem_tail_lines(merged_raw, MEM_MASTRA_MAX_OBS_CHARS)
         let stmt = db.prepare(
             "INSERT INTO mastra_observations (scope, active_observations, updated_at)
              VALUES (?1, ?2, ?3)
@@ -1192,14 +1369,50 @@ pub fn mem_mastra_enqueue(
     queue.len()
 }
 
-/// Flushes up to 8 queued items of the head scope from `leader.memory.pending` into `<dataDir>/leader-memory.db`.
-pub fn mem_mastra_flush(
+pub struct MemEnqueueUserMsgInput {
+    pub conversation_id: str
+    pub message_id: str
+    pub text: str
+    pub data_json: str
+    pub now_ms: i64
+}
+
+/// Checks if a user message sent in `input.conversation_id` is eligible for long-term memory ingestion
+/// (Global Leader -> `"personal"`, legacy main project chat -> `"project:<pid>"`; excludes swarm,
+/// free, task-workspace, archived, deleted, non-main, and channel messages) and enqueues it.
+pub fn domain_memory_maybe_enqueue_user_message(
     host_db: SqliteDb,
     data_dir: str,
-    now_ms: i64,
-) -> u64 needs { SqliteFfi } fails { ServerError } {
-    let queue = mem_load_pending_queue(host_db)?
-    if queue.is_empty() { return 0u64 }
+    input: MemEnqueueUserMsgInput,
+) -> u64 needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    if input.conversation_id.is_empty() || input.message_id.is_empty() { return 0u64 }
+    let (cfg, _) = mem_load_longterm_config(host_db, data_dir)?
+    if !cfg.enabled { return 0u64 }
+    if mem_msg_data_is_channel_or_invalid(input.data_json) || !mem_is_preference_text(input.text) {
+        return 0u64
+    }
+    let leader_id = mem_dom_global_leader_conv_id(host_db)?
+    if leader_id == .Some(input.conversation_id.clone()) {
+        return mem_mastra_enqueue(host_db, input.message_id, "personal", input.now_ms)?
+    }
+    // Check legacy main project chat (`main = 1`, active project, non-archived, non-swarm, non-workspace).
+    let scope_opt: Option<str> = match load_host_conversation_by_id(host_db, input.conversation_id)? {
+        .Some(c) if c.is_main && c.task_id.is_none() => mem_conversation_scope(c, leader_id),
+        _ => .None,
+    }
+    match scope_opt {
+        .Some(sc) => mem_mastra_enqueue(host_db, input.message_id, sc, input.now_ms)?,
+        .None => 0u64,
+    }
+}
+
+/// Partitions up to 8 queued head-scope entries from `queue`, re-checking live message &
+/// conversation scope visibility via cached primary-key lookups (`mem_mastra_flush` & `domain_memory_flush_longterm_tick`).
+priv fn mem_take_queued_batch(
+    host_db: SqliteDb,
+    queue: [MemPendingItem],
+    leader_id: Option<str>,
+) -> (str, Vec<MemLongTermEntry>, Vec<MemPendingItem>) needs { SqliteFfi } fails { ServerError } {
     let target_scope = queue[0].scope.clone()
     let batch_ids: Vec<str> = []
     let remaining: Vec<MemPendingItem> = []
@@ -1212,30 +1425,148 @@ pub fn mem_mastra_flush(
         }
     }
     let entries: Vec<MemLongTermEntry> = []
-    if host_sql_has_table(host_db, "message") {
-        for i in 0..batch_ids.len() {
-            let stmt = host_db.prepare(
-                "SELECT id, text, data, created_at FROM message
-                 WHERE id = ?1 AND author = 'user' AND kind = 'message' AND status = 'done' LIMIT 1;",
-            )?
-            defer stmt.finalize_quiet()
-            stmt.bind_text(1, batch_ids[i])?
-            if stmt.step()? is .Row {
-                let mid = stmt.column_text(0)?
-                let text = stmt.column_text(1)?
-                let data = stmt.column_text(2)?
-                let at = stmt.column_i64(3)
-                let is_chan = mem_msg_data_is_channel_or_invalid(data)
-                if !is_chan && mem_is_preference_text(text) {
-                    entries.push(MemLongTermEntry { id: mid, at, text })
+    if !host_sql_has_table(host_db, "message") || batch_ids.is_empty() {
+        return (target_scope, entries, remaining)
+    }
+    let has_conv_table = host_sql_has_table(host_db, "conversation")
+    // Cache `cid -> Option<Option<str>>` (outer Option: row exists in `conversation`; inner: resolved scope).
+    let conv_cache: Map<str, Option<Option<str>>> = Map.new()
+    let norm_exp = mem_normalize_scope(target_scope)
+    let stmt = host_db.prepare(
+        "SELECT id, conversation_id, text, data, created_at FROM message
+         WHERE id = ?1 AND author = 'user' AND kind = 'message' AND status = 'done' LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    for i in 0..batch_ids.len() {
+        stmt.reset()?
+        stmt.bind_text(1, batch_ids[i])?
+        let .Row = stmt.step()? else { continue }
+        let mid = stmt.column_text(0)?
+        let cid = stmt.column_text(1)?
+        let text = stmt.column_text(2)?
+        let data = stmt.column_text_opt(3)? ?? "{}"
+        let at = stmt.column_i64(4)
+        if mem_msg_data_is_channel_or_invalid(data) || !mem_is_preference_text(text) { continue }
+        if has_conv_table && !cid.is_empty() {
+            let cached = match conv_cache.lookup(cid) {
+                .Some(v) => v,
+                .None => {
+                    let loaded: Option<Option<str>> = match load_host_conversation_by_id(host_db, cid)? {
+                        .Some(c) => .Some(mem_conversation_scope(c, leader_id)),
+                        .None => .None,
+                    }
+                    conv_cache.insert(cid.clone(), loaded.clone())
+                    loaded
+                },
+            }
+            if cached is .Some(sc_opt) {
+                let matched = match sc_opt {
+                    .Some(cur_sc) => mem_normalize_scope(cur_sc) == norm_exp,
+                    .None => false,
                 }
+                if !matched { continue }
             }
         }
+        entries.push(MemLongTermEntry { id: mid, at, text })
     }
+    (target_scope, entries, remaining)
+}
+
+/// Flushes up to 8 queued items of the head scope from `leader.memory.pending` into `<dataDir>/leader-memory.db`.
+pub fn mem_mastra_flush(
+    host_db: SqliteDb,
+    data_dir: str,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let queue = mem_load_pending_queue(host_db)?
+    if queue.is_empty() { return 0u64 }
+    let leader_id = mem_dom_global_leader_conv_id(host_db)?
+    let (target_scope, entries, remaining) = mem_take_queued_batch(host_db, queue.slice(0, queue.len()), leader_id)?
     let written = if !entries.is_empty() {
         mem_mastra_write(data_dir, target_scope, entries.slice(0, entries.len()), now_ms)?
     } else { 0u64 }
     mem_save_pending_queue(host_db, remaining.slice(0, remaining.len()), now_ms)?
+    written
+}
+
+/// Periodic long-term memory flush hook for `host_boot_timers_tick`:
+/// drains `leader.memory.pending`, routing `"everos"` (with `extract` flush retries)
+/// vs `"mastra"` (re-checking source visibility/scope before sending).
+pub fn domain_memory_flush_longterm_tick(
+    host_db: SqliteDb,
+    data_dir: str,
+    everos_base_url: Option<str>,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } fails { ServerError } {
+    let (cfg, kept) = mem_load_longterm_config(host_db, data_dir)?
+    if !cfg.enabled { return 0u64 }
+    let queue = mem_load_pending_queue(host_db)?
+    if queue.is_empty() { return 0u64 }
+
+    if cfg.provider == "everos" {
+        let key = match kept {
+            .Present { key: k } => k,
+            .Absent | .Unreadable => {
+                let _ = host_db_set_setting(host_db, MEM_LT_STATUS_KEY, "error", now_ms)?
+                return 0u64
+            },
+        }
+        let ecfg = MemEverosConfig {
+            base_url: match everos_base_url { .Some(u) => u.clone(), .None => MEM_EVEROS_DEFAULT_BASE_URL },
+            api_key: key,
+            owner: if cfg.owner.is_empty() { "yuki" } else { cfg.owner },
+            timeout_sec: 15i64,
+        }
+        // Handle pending `extract: true` flush-only head item first.
+        if queue[0].extract {
+            let head = queue[0]
+            let rem: Vec<MemPendingItem> = []
+            for i in 1..queue.len() {
+                rem.push(MemPendingItem { id: queue[i].id.clone(), scope: queue[i].scope.clone(), extract: queue[i].extract })
+            }
+            return match mem_everos_flush_session(ecfg, head.scope, head.id) {
+                .Ok(()) => {
+                    mem_save_pending_queue(host_db, rem.slice(0, rem.len()), now_ms)?
+                    let _ = host_db_set_setting(host_db, MEM_LT_STATUS_KEY, "idle", now_ms)?
+                    1u64
+                },
+                .Err(_) => {
+                    let _ = host_db_set_setting(host_db, MEM_LT_STATUS_KEY, "error", now_ms)?
+                    0u64
+                },
+            }
+        }
+        let leader_id = mem_dom_global_leader_conv_id(host_db)?
+        let (target_scope, entries, remaining) = mem_take_queued_batch(host_db, queue.slice(0, queue.len()), leader_id)?
+        if entries.is_empty() {
+            mem_save_pending_queue(host_db, remaining.slice(0, remaining.len()), now_ms)?
+            let _ = host_db_set_setting(host_db, MEM_LT_STATUS_KEY, "idle", now_ms)?
+            return 0u64
+        }
+        // Upload batch (`/add`), then `/flush`; if `/add` succeeds and `/flush` fails, record `{id: session_id, scope, extract: true}`.
+        let wire_scope = mem_everos_wire_scope(target_scope)
+        let session_id = "yuki-${entries[0].id}"
+        if mem_everos_add_session(ecfg, wire_scope, session_id, entries.slice(0, entries.len())) is .Err(_) {
+            let _ = host_db_set_setting(host_db, MEM_LT_STATUS_KEY, "error", now_ms)?
+            return 0u64
+        }
+        if mem_everos_flush_session(ecfg, wire_scope, session_id) is .Err(_) {
+            let next_q: Vec<MemPendingItem> = [MemPendingItem { id: session_id, scope: target_scope, extract: true }]
+            for i in 0..remaining.len() {
+                next_q.push(MemPendingItem { id: remaining[i].id.clone(), scope: remaining[i].scope.clone(), extract: remaining[i].extract })
+            }
+            mem_save_pending_queue(host_db, next_q.slice(0, next_q.len()), now_ms)?
+            let _ = host_db_set_setting(host_db, MEM_LT_STATUS_KEY, "error", now_ms)?
+            return 0u64
+        }
+        mem_save_pending_queue(host_db, remaining.slice(0, remaining.len()), now_ms)?
+        let _ = host_db_set_setting(host_db, MEM_LT_STATUS_KEY, "idle", now_ms)?
+        return entries.len()
+    }
+
+    // Mastra local flush
+    let written = mem_mastra_flush(host_db, data_dir, now_ms)?
+    let _ = host_db_set_setting(host_db, MEM_LT_STATUS_KEY, "idle", now_ms)?
     written
 }
 
@@ -1430,10 +1761,10 @@ pub fn domain_memory_test_provider(
                         .Some(m) => {
                             if m.is_empty() || host_sql_is_primary_machine(host_db, m)? {
                                 true
-                            } else if host_sql_has_table(host_db, "ssh_connection") {
+                            } else if host_sql_has_table(host_db, "ssh_connection") && host_sql_has_table(host_db, "ssh_host") {
                                 (host_sql_query_opt_text_1(
                                     host_db,
-                                    "SELECT status FROM ssh_connection WHERE machine_id = ?1 LIMIT 1;",
+                                    "SELECT sc.status FROM ssh_connection sc JOIN ssh_host sh ON sh.id = sc.host_id WHERE sh.machine_id = ?1 AND sh.removed_at IS NULL LIMIT 1;",
                                     m,
                                 )? ?? "") == "connected"
                             } else { true }
@@ -1542,7 +1873,7 @@ pub fn domain_memory_read_longterm(
 priv fn mem_sync_tasks_and_activity_tx(
     host_db: SqliteDb,
     mem_db: SqliteDb,
-    mut touched_sessions: Vec<str>,
+    mut touched_sessions: Set<str>,
 ) -> u64 needs { SqliteFfi } fails { ServerError } {
     if !host_sql_has_table(host_db, "task")
         || !host_table_has_col(host_db, "task", "title")?
@@ -1557,9 +1888,9 @@ priv fn mem_sync_tasks_and_activity_tx(
     let pdel_col = if has_pdel { "p.deleted_at" } else { "NULL" }
     let tarch_col = if has_tarch { "t.archived_at" } else { "NULL" }
 
-    let visible_tasks: Vec<str> = []
+    let visible_tasks: Set<str> = Set.new()
     let backfill_tasks: Vec<str> = []
-    let host_task_sids: Vec<str> = []
+    let host_task_sids: Set<str> = Set.new()
     let synced: u64 = 0u64
     let task_count: i64 = 0
     let max_task_upd: i64 = 0
@@ -1586,10 +1917,10 @@ priv fn mem_sync_tasks_and_activity_tx(
             let p_arch = stmt.column_i64(9) != 0
             let p_del = !stmt.column_is_null(10)?
             let sid = "task:$tid"
-            host_task_sids.push(sid.clone())
+            let _ = host_task_sids.insert(sid.clone())
             if pkind == "project" && !t_arch && !p_arch && !p_del && !pid.is_empty() {
                 let scope = "project:$pid"
-                visible_tasks.push(tid.clone())
+                let _ = visible_tasks.insert(tid.clone())
                 if session_needs_backfill(mem_db, sid, scope)? { backfill_tasks.push(tid.clone()) }
                 upsert_memory_session(
                     mem_db, sid, scope, .Some(pid), pname, .None, .Some(tid.clone()),
@@ -1601,7 +1932,7 @@ priv fn mem_sync_tasks_and_activity_tx(
                         "[Task $title]\n$desc", "task", "desc:$tid", 0i64, 0i64,
                     )? {
                         synced += 1u64
-                        if !host_vec_contains_str(touched_sessions, sid) { touched_sessions.push(sid) }
+                        let _ = touched_sessions.insert(sid)
                     }
                 }
             } else {
@@ -1618,7 +1949,7 @@ priv fn mem_sync_tasks_and_activity_tx(
             defer sel.finalize_quiet()
             while sel.step()? is .Row {
                 let sid = sel.column_text(0)?
-                if !host_vec_contains_str(host_task_sids, sid) { to_del.push(sid) }
+                if !host_task_sids.contains(sid) { to_del.push(sid) }
             }
         }
         for i in 0..to_del.len() { hide_memory_session(mem_db, to_del[i], false, true)? }
@@ -1667,9 +1998,16 @@ priv fn mem_sync_tasks_and_activity_tx(
         )?
         defer s.finalize_quiet()
         s.bind_i64(1, through)?
-        synced += mem_ingest_activity_stmt(s, mem_db, visible_tasks.slice(0, visible_tasks.len()), mut touched_sessions, mut act_ts)?
-        through = next_rep
-        next_rep = 0i64
+        let (page_added, page_count, oldest_rid) = mem_ingest_activity_repair_page(
+            s, mem_db, visible_tasks, mut touched_sessions, mut act_ts,
+        )?
+        synced += page_added
+        if page_count == 256u64 && oldest_rid > 1i64 {
+            through = oldest_rid - 1i64
+        } else {
+            through = next_rep
+            next_rep = 0i64
+        }
     }
     if last_rid > prev.last_rowid {
         let s = host_db.prepare(
@@ -1679,7 +2017,7 @@ priv fn mem_sync_tasks_and_activity_tx(
         defer s.finalize_quiet()
         s.bind_i64(1, prev.last_rowid)?
         s.bind_i64(2, last_rid)?
-        synced += mem_ingest_activity_stmt(s, mem_db, visible_tasks.slice(0, visible_tasks.len()), mut touched_sessions, mut act_ts)?
+        synced += mem_ingest_activity_stmt(s, mem_db, visible_tasks, mut touched_sessions, mut act_ts)?
     }
     let before = if last_rid < prev.last_rowid { last_rid } else { prev.last_rowid }
     if !backfill_tasks.is_empty() && before > 0i64 {
@@ -1692,7 +2030,7 @@ priv fn mem_sync_tasks_and_activity_tx(
         defer s.finalize_quiet()
         for i in 0..backfill_tasks.len() { s.bind_text(1 + i.to_i32(), backfill_tasks[i])? }
         s.bind_i64(lim_idx, before)?
-        synced += mem_ingest_activity_stmt(s, mem_db, visible_tasks.slice(0, visible_tasks.len()), mut touched_sessions, mut act_ts)?
+        synced += mem_ingest_activity_stmt(s, mem_db, visible_tasks, mut touched_sessions, mut act_ts)?
     }
 
     write_cursor(
@@ -1704,48 +2042,99 @@ priv fn mem_sync_tasks_and_activity_tx(
     synced
 }
 
+priv struct MemActivityRow {
+    row_id: i64
+    aid: str
+    tid: str
+    kind: str
+    actor: str
+    body: str
+    ts: i64
+}
+
+priv fn mem_ingest_one_activity_row(
+    mem_db: SqliteDb,
+    r: MemActivityRow,
+    visible_tasks: Set<str>,
+    mut touched_sessions: Set<str>,
+    mut act_ts: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    if r.ts > act_ts { act_ts = r.ts }
+    if (r.kind != "comment" && r.kind != "run_completed" && r.kind != "run_failed") || r.body.trim().is_empty() {
+        return 0u64
+    }
+    if !visible_tasks.contains(r.tid) { return 0u64 }
+    let sid = "task:${r.tid}"
+    let role = if r.actor == "user" { "user" } else if r.actor == "agent" { "assistant" } else { "system" }
+    if append_memory_event(
+        mem_db, sid, r.ts, role, "task_activity", .None, .None, r.kind == "run_failed",
+        "[${r.kind}] ${r.body}", "task_activity", r.aid, 0i64, 0i64,
+    )? {
+        let _ = touched_sessions.insert(sid)
+        return 1u64
+    }
+    0u64
+}
+
+/// Collects a DESC repair page (`LIMIT 256`), reverses it to ascending chronological order
+/// before ingestion (matching `memory_engine.blood:843-853`), and returns `(added, total_rows, oldest_rowid)`.
+priv fn mem_ingest_activity_repair_page(
+    stmt: SqliteStmt,
+    mem_db: SqliteDb,
+    visible_tasks: Set<str>,
+    mut touched_sessions: Set<str>,
+    mut act_ts: i64,
+) -> (u64, u64, i64) needs { SqliteFfi } fails { ServerError } {
+    let rows: Vec<MemActivityRow> = []
+    while stmt.step()? is .Row {
+        rows.push(MemActivityRow {
+            row_id: stmt.column_i64(0),
+            aid: stmt.column_text(1)?,
+            tid: stmt.column_text(2)?,
+            kind: stmt.column_text(3)?,
+            actor: stmt.column_text(4)?,
+            body: stmt.column_text_opt(5)? ?? "",
+            ts: stmt.column_i64(6),
+        })
+    }
+    if rows.is_empty() {
+        return (0u64, 0u64, 0i64)
+    }
+    let total = rows.len()
+    let oldest_rid = rows[total - 1u64].row_id
+    let added: u64 = 0u64
+    let k = total
+    while k > 0u64 {
+        k -= 1u64
+        added += mem_ingest_one_activity_row(
+            mem_db, rows[k], visible_tasks, mut touched_sessions, mut act_ts,
+        )?
+    }
+    (added, total, oldest_rid)
+}
+
 priv fn mem_ingest_activity_stmt(
     stmt: SqliteStmt,
     mem_db: SqliteDb,
-    visible_tasks: [str],
-    mut touched_sessions: Vec<str>,
+    visible_tasks: Set<str>,
+    mut touched_sessions: Set<str>,
     mut act_ts: i64,
 ) -> u64 needs { SqliteFfi } fails { ServerError } {
     let added: u64 = 0u64
     while stmt.step()? is .Row {
-        let aid = stmt.column_text(1)?
-        let tid = stmt.column_text(2)?
-        let kind = stmt.column_text(3)?
-        let actor = stmt.column_text(4)?
-        let body = stmt.column_text_opt(5)? ?? ""
-        let ts = stmt.column_i64(6)
-        if ts > act_ts { act_ts = ts }
-        if (kind != "comment" && kind != "run_completed" && kind != "run_failed") || body.trim().is_empty() {
-            continue
+        let row = MemActivityRow {
+            row_id: stmt.column_i64(0),
+            aid: stmt.column_text(1)?,
+            tid: stmt.column_text(2)?,
+            kind: stmt.column_text(3)?,
+            actor: stmt.column_text(4)?,
+            body: stmt.column_text_opt(5)? ?? "",
+            ts: stmt.column_i64(6),
         }
-        if !vec_contains_str(visible_tasks, tid) { continue }
-        let sid = "task:$tid"
-        let role = if actor == "user" { "user" } else if actor == "agent" { "assistant" } else { "system" }
-        if append_memory_event(
-            mem_db, sid, ts, role, "task_activity", .None, .None, kind == "run_failed",
-            "[$kind] $body", "task_activity", aid, 0i64, 0i64,
-        )? {
-            added += 1u64
-            if !host_vec_contains_str(touched_sessions, sid) { touched_sessions.push(sid) }
-        }
+        added += mem_ingest_one_activity_row(
+            mem_db, row, visible_tasks, mut touched_sessions, mut act_ts,
+        )?
     }
     added
-}
-
-priv fn mem_sync_extra_tables_tx(
-    host_db: SqliteDb,
-    mem_db: SqliteDb,
-    visible_conv_ids: [str],
-    backfill_conv_ids: [str],
-    mut touched_sessions: Vec<str>,
-) -> u64 needs { SqliteFfi } fails { ServerError } {
-    let m_synced = mem_sync_messages_tx(host_db, mem_db, visible_conv_ids, backfill_conv_ids, mut touched_sessions)?
-    let t_synced = mem_sync_tasks_and_activity_tx(host_db, mem_db, mut touched_sessions)?
-    m_synced + t_synced
 }
 

@@ -273,3 +273,443 @@ test "D15 0085 execution_dispatch table blocks claimed and leftover cleanup whil
     }
 }
 
+priv fn dws_test_write_exec_script(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let os_p = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_p, .CreateNew, 493u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_all(fd, std.bytes.of_str(body).view_of())?
+}
+
+test "D15 #27 #1: prepare_delivery_turn verifies active worktree task, snapshot, pause, and returns deliveryPrompt" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d15-prep")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let _ = ws_git_run(repo_dir, ["init", "-b", "feat/prep"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.email", "test@example.com"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.name", "Test"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["remote", "add", "origin", "https://github.com/acme/demo.git"], DWS_GIT_TIMEOUT_MS)?
+        std.sys.Fs.write(std.path.join(repo_dir, "README.md"), std.bytes.of_str("init\n"))?
+        let _ = ws_git_run(repo_dir, ["add", "README.md"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["commit", "-m", "init"], DWS_GIT_TIMEOUT_MS)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'm1', 'Demo', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at) VALUES ('d1', 'm1', '$repo_dir', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, created_at, updated_at)
+               VALUES ('t1', 'Ship PR', 'desc', 'in_progress', 'a1', 'p1', 'worktree', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES ('t1', 'd1', 0, '$repo_dir', 'feat/prep');",
+        )?
+
+        // Non-delivery run_id returns .Ok(.None)
+        assert domain_workspace_prepare_delivery_turn(db, rt, "t1", "run-normal-1", repo_dir, 1000i64) is .Ok(.None)
+
+        // Request delivery create -> prepare_delivery_turn returns the authorized delivery prompt!
+        let r_del = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "delivery", "{\"taskId\":\"t1\",\"branch\":\"feat/prep\"}", caller, 1000i64)
+        let .Some(.Ok { result_json: dj, .. }) = r_del else { assert false; return }
+        let d_b = host_str_bytes(dj)
+        let d_c = std.json.Cursor.new(d_b.view_of())
+        let .Ok(ddoc) = host_json_parse_object(mut d_c) else { assert false; return }
+        let tok = acp_json_opt_str(ddoc, "token") ?? ""
+
+        let r_req = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/prep\",\"action\":\"create\",\"token\":${std.json.encode<str>(tok)}}",
+            caller, 1100i64,
+        )
+        let .Some(.Ok { result_json: req_j, .. }) = r_req else { assert false; return }
+        assert req_j.contains("\"phase\":\"creating\"")
+
+        let run_id = db.query_text("SELECT id FROM task_run WHERE task_id = 't1' AND id LIKE 'yuki-delivery-%' LIMIT 1;")?
+        let prep_ok = domain_workspace_prepare_delivery_turn(db, rt, "t1", run_id, repo_dir, 1150i64)
+        let .Ok(.Some(prep)) = prep_ok else { assert false; return }
+        assert prep.prompt.contains("Yuki PR delivery.")
+        assert prep.prompt.contains("Create one non-draft GitHub PR")
+
+        // Modifying worktree invalidates snapshot -> prepare_delivery_turn MUST refuse (.Err)!
+        std.sys.Fs.write(std.path.join(repo_dir, "dirty.txt"), std.bytes.of_str("late edit\n"))?
+        assert domain_workspace_prepare_delivery_turn(db, rt, "t1", run_id, repo_dir, 1160i64) is .Err(_)
+        std.sys.Fs.remove(std.path.join(repo_dir, "dirty.txt"))?
+
+        // Active writable worktree task gates: done / archived / non-worktree all rejected!
+        db.exec("UPDATE task SET status = 'done' WHERE id = 't1';")?
+        assert domain_workspace_prepare_delivery_turn(db, rt, "t1", run_id, repo_dir, 1170i64) is .Err(_)
+        let r_done = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "delivery", "{\"taskId\":\"t1\",\"branch\":\"feat/prep\"}", caller, 1175i64)
+        assert r_done is .Some(.Err { problem_code: .Some("stale_delivery"), .. })
+
+        db.exec("UPDATE task SET status = 'in_review', archived_at = 500 WHERE id = 't1';")?
+        let r_arch = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "delivery", "{\"taskId\":\"t1\",\"branch\":\"feat/prep\"}", caller, 1180i64)
+        assert r_arch is .Some(.Err { problem_code: .Some("stale_delivery"), .. })
+
+        db.exec("UPDATE task SET archived_at = NULL, workspace_mode = 'local' WHERE id = 't1';")?
+        let r_local = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "delivery", "{\"taskId\":\"t1\",\"branch\":\"feat/prep\"}", caller, 1185i64)
+        assert r_local is .Some(.Err { problem_code: .Some("stale_delivery"), .. })
+
+        // Restoring active worktree task then pausing invalidates prepare_delivery_turn!
+        db.exec("UPDATE task SET workspace_mode = 'worktree' WHERE id = 't1';")?
+        let r_b = host_str_bytes(req_j)
+        let r_c = std.json.Cursor.new(r_b.view_of())
+        let .Ok(rdoc) = host_json_parse_object(mut r_c) else { assert false; return }
+        let gtok = acp_json_opt_str(rdoc, "token") ?? ""
+        let _ = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/prep\",\"action\":\"pause\",\"token\":${std.json.encode<str>(gtok)}}",
+            caller, 1190i64,
+        )
+        assert domain_workspace_prepare_delivery_turn(db, rt, "t1", run_id, repo_dir, 1200i64) is .Err(_)
+    }
+}
+
+test "D15 #27 #2 & #3: PR check parser status fallback, truncation, sound mergeReady, GraphQL remoteSha & PM 020 re-check" {
+    let view = DwsPrView { number: 42, url: "https://github.com/acme/demo/pull/42", state: "open", title: .Some("Ship"), repo: "github.com/acme/demo" }
+    // 1. Running CheckRun (`conclusion: ""`, `status: "IN_PROGRESS"`) MUST NOT be dropped or yield ciPassed=true!
+    let running_json = "{\"baseRefName\":\"main\",\"baseRefOid\":\"1111111111111111111111111111111111111111\",\"headRefOid\":\"2222222222222222222222222222222222222222\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"reviewDecision\":\"APPROVED\",\"isInMergeQueue\":false,\"isMergeQueueEnabled\":false,\"autoMergeRequest\":null,\"statusCheckRollup\":[{\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"},{\"name\":\"test\",\"status\":\"IN_PROGRESS\",\"conclusion\":\"\"}]}"
+    let .Some(d_run) = dws_parse_pr_details_json(running_json, false, view) else { assert false; return }
+    assert d_run.checks.len() == 2u64
+    assert d_run.checks[1].state == "pending"
+    assert !d_run.ci_passed && !d_run.merge_ready
+    assert d_run.remote_sha.is_none()
+
+    // 2. Unrecognized/dropped rollup item sets checks_truncated=true & ci_passed=false!
+    let drop_json = "{\"baseRefName\":\"main\",\"headRefOid\":\"2222222222222222222222222222222222222222\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"reviewDecision\":\"APPROVED\",\"isInMergeQueue\":false,\"isMergeQueueEnabled\":false,\"autoMergeRequest\":null,\"statusCheckRollup\":[{\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"},{\"name\":\"mystery\",\"status\":\"MYSTERY_STATUS\"}]}"
+    let .Some(d_drop) = dws_parse_pr_details_json(drop_json, false, view) else { assert false; return }
+    assert d_drop.checks_truncated && !d_drop.ci_passed && !d_drop.merge_ready
+
+    // 3. Merge-queue / auto-merge / non-CLEAN blocks mergeReady even when CI & approval pass!
+    let mq_json = "{\"baseRefName\":\"main\",\"headRefOid\":\"2222222222222222222222222222222222222222\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"reviewDecision\":\"APPROVED\",\"isInMergeQueue\":true,\"isMergeQueueEnabled\":false,\"autoMergeRequest\":null,\"statusCheckRollup\":[{\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}"
+    let .Some(d_mq) = dws_parse_pr_details_json(mq_json, false, view) else { assert false; return }
+    assert d_mq.ci_passed && !d_mq.merge_ready
+
+    let am_json = "{\"baseRefName\":\"main\",\"headRefOid\":\"2222222222222222222222222222222222222222\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"reviewDecision\":\"APPROVED\",\"isInMergeQueue\":false,\"isMergeQueueEnabled\":false,\"autoMergeRequest\":{\"enabledAt\":\"2026-01-01T00:00:00Z\"},\"statusCheckRollup\":[{\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}"
+    let .Some(d_am) = dws_parse_pr_details_json(am_json, false, view) else { assert false; return }
+    assert d_am.ci_passed && !d_am.merge_ready
+
+    let clean_ok_json = "{\"baseRefName\":\"main\",\"headRefOid\":\"2222222222222222222222222222222222222222\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"reviewDecision\":\"APPROVED\",\"isInMergeQueue\":false,\"isMergeQueueEnabled\":false,\"autoMergeRequest\":null,\"statusCheckRollup\":[{\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}"
+    let .Some(d_ok) = dws_parse_pr_details_json(clean_ok_json, false, view) else { assert false; return }
+    assert d_ok.ci_passed && d_ok.merge_ready
+
+    // 4. GraphQL delivery parser: no PR still captures remoteSha; open PR uses live baseRef.target.oid (PM 021)!
+    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let gql_no_pr = "{\"data\":{\"repository\":{\"url\":\"https://github.com/acme/demo\",\"viewerPermission\":\"WRITE\",\"isArchived\":false,\"defaultBranchRef\":{\"name\":\"main\"},\"ref\":{\"prefix\":\"refs/heads/\",\"name\":\"feat/x\",\"target\":{\"kind\":\"Commit\",\"oid\":\"$sha_a\"}},\"open\":{\"totalCount\":0,\"nodes\":[]},\"past\":{\"nodes\":[]}}}}"
+    let .Some(g0) = dws_parse_github_delivery_graphql(gql_no_pr, "feat/x") else { assert false; return }
+    assert g0.details.is_none() && g0.remote_sha == .Some(sha_a.clone())
+
+    let gql_open = "{\"data\":{\"repository\":{\"url\":\"https://github.com/acme/demo\",\"viewerPermission\":\"WRITE\",\"isArchived\":false,\"defaultBranchRef\":{\"name\":\"main\"},\"ref\":{\"prefix\":\"refs/heads/\",\"name\":\"feat/x\",\"target\":{\"kind\":\"Commit\",\"oid\":\"$sha_a\"}},\"open\":{\"totalCount\":1,\"nodes\":[{\"number\":42,\"url\":\"https://github.com/acme/demo/pull/42\",\"title\":\"Ship\",\"state\":\"OPEN\",\"isDraft\":false,\"headRefName\":\"feat/x\",\"isCrossRepository\":false,\"headRefOid\":\"$sha_a\",\"baseRefName\":\"main\",\"baseRef\":{\"prefix\":\"refs/heads/\",\"name\":\"main\",\"target\":{\"kind\":\"Commit\",\"oid\":\"$sha_b\"}},\"isInMergeQueue\":false,\"isMergeQueueEnabled\":false,\"autoMergeRequest\":null,\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"reviewDecision\":\"APPROVED\",\"commits\":{\"nodes\":[{\"commit\":{\"oid\":\"$sha_a\",\"statusCheckRollup\":{\"state\":\"SUCCESS\",\"contexts\":{\"totalCount\":1,\"nodes\":[{\"kind\":\"CheckRun\",\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}}}}]}}]},\"past\":{\"nodes\":[]}}}}"
+    let .Some(g1) = dws_parse_github_delivery_graphql(gql_open, "feat/x") else { assert false; return }
+    let .Some(g1d) = g1.details else { assert false; return }
+    assert g1d.base_sha == .Some(sha_b) && g1d.remote_sha == .Some(sha_a) && g1d.ci_passed && g1d.merge_ready
+
+    // 5. Post-CLI HEAD re-check (PM 020): fake `gh` switches branch during call -> dws_observe_delivery rejects stale_delivery!
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d15-pm020")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let fake_bin = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(fake_bin)?
+        let _ = ws_git_run(repo_dir, ["init", "-b", "feat/x"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.email", "test@example.com"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.name", "Test"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["remote", "add", "origin", "https://github.com/acme/demo.git"], DWS_GIT_TIMEOUT_MS)?
+        std.sys.Fs.write(std.path.join(repo_dir, "a.txt"), std.bytes.of_str("a\n"))?
+        let _ = ws_git_run(repo_dir, ["add", "a.txt"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["commit", "-m", "init"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["branch", "feat/other"], DWS_GIT_TIMEOUT_MS)?
+
+        dws_test_write_exec_script(
+            std.path.join(fake_bin, "gh"),
+            "#!/bin/sh\ngit checkout -q feat/other\nprintf '%s' '$gql_no_pr'\n",
+        )?
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'm1', 'Demo', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at) VALUES ('d1', 'm1', '$repo_dir', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (id, title, status, assignee_agent, project_id, workspace_mode, created_at, updated_at) VALUES ('t1', 'Ship', 'in_progress', 'a1', 'p1', 'worktree', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES ('t1', 'd1', 0, '$repo_dir', 'feat/x');",
+        )?
+        let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let patch = std.sys.EnvPatch.new().set("PATH", "$fake_bin:$old_path")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let r_sw = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "delivery", "{\"taskId\":\"t1\",\"branch\":\"feat/x\"}", caller, 1000i64)
+            assert r_sw is .Some(.Err { problem_code: .Some("stale_delivery"), .. })
+        }
+
+        // 6. Local file remote without PR resolves real remoteSha and detects remote-branch divergence!
+        let bare_dir = std.path.join(tmp.path(), "bare.git")
+        std.sys.Fs.make_dir_all(bare_dir)?
+        let _ = ws_git_run(bare_dir, ["init", "--bare", "-q"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["checkout", "-q", "feat/x"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["remote", "set-url", "origin", bare_dir.clone()], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["push", "-q", "origin", "feat/x"], DWS_GIT_TIMEOUT_MS)?
+        let head_x = dws_read_git_head_sha(repo_dir) ?? ""
+        let aw = std.json.Writer.with_capacity(64)
+        aw.begin_object()
+        aw.field_str("taskId", "t1")
+        aw.end_object()
+        let awb = host_str_bytes(aw.finish())
+        let awc = std.json.Cursor.new(awb.view_of())
+        let .Ok(awdoc) = host_json_parse_object(mut awc) else { assert false; return }
+        let .Ok(w_loc) = domain_workspace_where(db, rt, awdoc) else { assert false; return }
+        let .Ok((obs_pushed, _, _, _)) = dws_observe_delivery(db, rt, w_loc, "feat/x") else { assert false; return }
+        assert obs_pushed.remote_sha == .Some(head_x) && obs_pushed.can_publish
+        // Amend local commit so remote branch diverges -> can_publish MUST become false (actions == [])!
+        std.sys.Fs.write(std.path.join(repo_dir, "a.txt"), std.bytes.of_str("diverged\n"))?
+        let _ = ws_git_run(repo_dir, ["add", "a.txt"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["commit", "--amend", "-q", "-m", "diverged"], DWS_GIT_TIMEOUT_MS)?
+        let .Ok((obs_div, _, _, _)) = dws_observe_delivery(db, rt, w_loc, "feat/x") else { assert false; return }
+        assert !obs_div.can_publish
+        assert domain_workspace_delivery_available(obs_div).is_empty()
+    }
+}
+
+test "D15 #27 #7, #16, #18: no cross-branch open_pull_request leak, GitLab %2F + pagination + drift, and HEAD-branch PR cache key" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d15-pr-fixes")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let fake_bin = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(fake_bin)?
+        let _ = ws_git_run(repo_dir, ["init", "-b", "feat/alpha"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.email", "test@example.com"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.name", "Test"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["remote", "add", "origin", "https://github.com/acme/demo.git"], DWS_GIT_TIMEOUT_MS)?
+        std.sys.Fs.write(std.path.join(repo_dir, "a.txt"), std.bytes.of_str("a\n"))?
+        let _ = ws_git_run(repo_dir, ["add", "a.txt"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["commit", "-m", "init"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["branch", "feat/beta"], DWS_GIT_TIMEOUT_MS)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'm1', 'Demo', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at) VALUES ('d1', 'm1', '$repo_dir', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (id, title, status, assignee_agent, project_id, workspace_mode, created_at, updated_at) VALUES ('t1', 'PR', 'in_progress', 'a1', 'p1', 'worktree', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES ('t1', 'd1', 0, '$repo_dir', 'feat/alpha');
+             INSERT INTO open_pull_request (id, repo, number, title, body, url, state, discovered_at, checked_at)
+               VALUES ('acme/demo#99', 'acme/demo', 99, 'Unrelated branch PR', NULL, 'https://github.com/acme/demo/pull/99', 'OPEN', 900, 950);",
+        )?
+
+        // #27 #7: Un-scoped open_pull_request MUST NOT attach to a task without task_pull_request!
+        let r_noleak = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "pullRequest", "{\"taskId\":\"t1\"}", caller, 1000i64)
+        let .Some(.Ok { result_json: nl_j, .. }) = r_noleak else { assert false; return }
+        assert nl_j == "{\"pullRequest\":null}"
+
+        // #27 #18: Fake `gh` returns PR #11 on feat/alpha and nothing on feat/beta.
+        // Switching branches within 60s MUST NOT return cached PR #11!
+        dws_test_write_exec_script(
+            std.path.join(fake_bin, "gh"),
+            "#!/bin/sh\ncase \"$$*\" in\n  *--head=feat/alpha*) printf '[{\"number\":11,\"url\":\"https://github.com/acme/demo/pull/11\",\"state\":\"OPEN\",\"isDraft\":false,\"title\":\"Alpha\",\"isCrossRepository\":false,\"headRefName\":\"feat/alpha\"}]' ;;\n  *) printf '[]' ;;\nesac\n",
+        )?
+        // #27 #16: Fake `glab` verifies %2F encoding, rename metadata, and HEAD-drift detection!
+        let drift_flag = std.path.join(tmp.path(), "glab-drift")
+        let sha1 = "1111111111111111111111111111111111111111"
+        let sha2 = "2222222222222222222222222222222222222222"
+        let sha3 = "3333333333333333333333333333333333333333"
+        dws_test_write_exec_script(
+            std.path.join(fake_bin, "glab"),
+            "#!/bin/sh\nEP=\"$$4\"\ncase \"$$EP\" in\n  projects/group%2Fsub%2Fproj/merge_requests/12)\n    if [ -f '$drift_flag' ]; then\n      printf '{\"iid\":12,\"web_url\":\"https://gitlab.com/group/sub/proj/-/merge_requests/12\",\"changes_count\":\"1\",\"diff_refs\":{\"head_sha\":\"$sha3\",\"base_sha\":\"$sha2\"}}'\n    else\n      printf '{\"iid\":12,\"web_url\":\"https://gitlab.com/group/sub/proj/-/merge_requests/12\",\"changes_count\":\"1\",\"diff_refs\":{\"head_sha\":\"$sha1\",\"base_sha\":\"$sha2\"}}'\n    fi\n    ;;\n  projects/group%2Fsub%2Fproj/merge_requests/12/diffs*)\n    if [ -f '$drift_flag.arm' ]; then touch '$drift_flag'; fi\n    printf '[{\"new_path\":\"new.txt\",\"old_path\":\"old.txt\",\"renamed_file\":true,\"diff\":\"@@ -1,1 +1,1 @@\\\\n-old\\\\n+new\\\\n\"}]'\n    ;;\n  *) exit 1 ;;\nesac\n",
+        )?
+
+        let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let patch = std.sys.EnvPatch.new().set("PATH", "$fake_bin:$old_path")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let r_a = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "pullRequest", "{\"taskId\":\"t1\",\"refresh\":true}", caller, 2000i64)
+            let .Some(.Ok { result_json: ra_j, .. }) = r_a else { assert false; return }
+            assert ra_j.contains("\"number\":11")
+
+            // Switch branch to feat/beta within 60s TTL (refresh=false) -> cache key MUST reflect HEAD branch!
+            let _ = ws_git_run(repo_dir, ["checkout", "-q", "feat/beta"], DWS_GIT_TIMEOUT_MS)?
+            let r_b = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "pullRequest", "{\"taskId\":\"t1\"}", caller, 2500i64)
+            let .Some(.Ok { result_json: rb_j, .. }) = r_b else { assert false; return }
+            assert rb_j == "{\"pullRequest\":null}"
+
+            // #27 #16: Linked GitLab MR diff uses %2F and preserves rename metadata!
+            let gl_url = "https://gitlab.com/group/sub/proj/-/merge_requests/12"
+            db.exec("INSERT INTO task_pull_request (task_id, url) VALUES ('t1', '$gl_url');")?
+            let r_gl = domain_workspace_pull_request_diff(db, rt, "t1", gl_url, .Some("d1"))
+            let .Ok { result_json: gl_j, .. } = r_gl else { assert false; return }
+            assert gl_j.contains("\"change\":\"renamed\"")
+            assert gl_j.contains("\"from\":\"old.txt\"")
+            assert gl_j.contains("\"truncated\":false")
+
+            // Mid-read HEAD drift -> returns `{"error":"changed"}`!
+            std.sys.Fs.write("$drift_flag.arm", std.bytes.of_str("1"))?
+            let r_gl2 = domain_workspace_pull_request_diff(db, rt, "t1", gl_url, .Some("d1"))
+            let .Ok { result_json: gl2_j, .. } = r_gl2 else { assert false; return }
+            assert gl2_j == "{\"error\":\"changed\"}"
+        }
+    }
+}
+
+test "D15 #27 #11, #14, #15, #19, #20: diffBatch normalization, rename minus/diff, >4MiB binary + complete=false, and porcelain unstaged" {
+    // #27 #20: porcelain ` M` (not staged) MUST have unstaged == false; `MM` has staged == true && unstaged == true.
+    let p_raw = std.bytes.Bytes.new()
+    p_raw.push_str(" M only-wt.txt")
+    p_raw.push_byte(0u8)
+    p_raw.push_str("MM both.txt")
+    p_raw.push_byte(0u8)
+    let p_parsed = dws_parse_porcelain_z(p_raw.view_of())
+    assert p_parsed.entries.len() == 2u64
+    assert !p_parsed.entries[0].staged && !p_parsed.entries[0].unstaged
+    assert p_parsed.entries[1].staged && p_parsed.entries[1].unstaged
+
+    // #27 #11: remote diffBatch `{ok:false,error,detail}` normalized to `{ok:false,code,message}`!
+    let raw_batch = r#"{"results":{"[\"a\",null]":{"ok":false,"error":"no_such_change","detail":"gone"},"[\"b\",null]":{"ok":true,"diff":{"path":"b"}}},"truncated":true}"#
+    let norm_batch = dws_normalize_remote_diff_batch_json(raw_batch)
+    assert norm_batch.contains("\"code\":\"no_such_change\"")
+    assert norm_batch.contains("\"message\":\"gone\"")
+    assert norm_batch.contains("\"diff\":{\"path\":\"b\"}")
+    assert norm_batch.contains("\"truncated\":true")
+
+    // #27 #14, #15, #19: Real temp git repo tests
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d15-git-fixes")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let _ = ws_git_run(repo_dir, ["init", "-b", "main"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.email", "test@example.com"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.name", "Test"], DWS_GIT_TIMEOUT_MS)?
+        std.sys.Fs.write(std.path.join(repo_dir, "alpha.txt"), std.bytes.of_str("l1\nl2\nl3\nl4\nl5\n"))?
+        std.sys.Fs.write(std.path.join(repo_dir, "zeta.txt"), std.bytes.of_str("z1\nz2\nz3\n"))?
+        let _ = ws_git_run(repo_dir, ["add", "-A"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["commit", "-m", "init"], DWS_GIT_TIMEOUT_MS)?
+
+        // Rename alpha.txt -> omega.txt (old < new) AND zeta.txt -> aardvark.txt (new < old)
+        let _ = ws_git_run(repo_dir, ["mv", "alpha.txt", "omega.txt"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["mv", "zeta.txt", "aardvark.txt"], DWS_GIT_TIMEOUT_MS)?
+
+        // Untracked >4 MiB binary file (with NUL byte in first 8 KiB) + >2000-line text file
+        let big_bin = std.bytes.Bytes.with_capacity(4_300_000)
+        big_bin.push_str("PNG")
+        big_bin.push_byte(0u8)
+        let zeros = Vec.filled<u8>(4_250_000u64, 65u8)
+        big_bin.push_bytes(zeros.view_of())
+        std.sys.Fs.write(std.path.join(repo_dir, "huge.bin"), big_bin.into_vec())?
+
+        let big_txt = std.bytes.Bytes.with_capacity(16_000)
+        for li in 0..2100 {
+            big_txt.push_str("line-$li\n")
+        }
+        std.sys.Fs.write(std.path.join(repo_dir, "many.txt"), big_txt.into_vec())?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'm1', 'Demo', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at) VALUES ('d1', 'm1', '$repo_dir', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (id, title, status, assignee_agent, project_id, workspace_mode, created_at, updated_at) VALUES ('t1', 'Git', 'in_progress', 'a1', 'p1', 'worktree', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES ('t1', 'd1', 0, '$repo_dir', 'main');",
+        )?
+
+        // #27 #14 & #19: Check status counts!
+        let r_st = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "status", "{\"taskId\":\"t1\"}", caller, 1000i64)
+        let .Some(.Ok { result_json: sj, .. }) = r_st else { assert false; return }
+        assert sj.contains("\"path\":\"omega.txt\",\"from\":\"alpha.txt\",\"change\":\"renamed\",\"staged\":true,\"plus\":5,\"minus\":5")
+        assert sj.contains("\"path\":\"huge.bin\",\"from\":null,\"change\":\"untracked\",\"staged\":false,\"plus\":-1,\"minus\":-1")
+        assert sj.contains("\"complete\":false")
+
+        // #27 #15: Working diff on renamed files reports change="renamed" & from="<old>" in BOTH orders!
+        let r_d1 = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diff", "{\"taskId\":\"t1\",\"path\":\"omega.txt\",\"from\":\"alpha.txt\"}", caller, 1010i64)
+        let .Some(.Ok { result_json: d1j, .. }) = r_d1 else { assert false; return }
+        assert d1j.contains("\"change\":\"renamed\"") && d1j.contains("\"from\":\"alpha.txt\"")
+
+        let r_d2 = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diff", "{\"taskId\":\"t1\",\"path\":\"aardvark.txt\",\"from\":\"zeta.txt\"}", caller, 1020i64)
+        let .Some(.Ok { result_json: d2j, .. }) = r_d2 else { assert false; return }
+        assert d2j.contains("\"change\":\"renamed\"") && d2j.contains("\"from\":\"zeta.txt\"")
+    }
+}
+
+test "domain_workspace wave2 regressions: UTF-8 PR check truncation (#154 #4), porcelain head_state & streaming file JSON (#156 #7)" {
+    provide { std.sys.Host } {
+        // 1. UTF-8 check name straddling byte 512 (510 ASCII + 3-byte '汉' = 513 bytes) MUST NOT split mid-codepoint!
+        let prefix_buf = std.bytes.Bytes.with_capacity(520u64)
+        for _ in 0..510 { prefix_buf.push_byte('a') }
+        prefix_buf.push_str("汉字")
+        let long_utf8_name = prefix_buf.into_str_lossy()
+        let pr_json = "{\"number\":9,\"url\":\"https://github.com/acme/repo/pull/9\",\"state\":\"OPEN\",\"isDraft\":false,\"headRefName\":\"feat/u8\",\"headRefOid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseRefName\":\"main\",\"statusCheckRollup\":[{\"name\":${std.json.encode<str>(long_utf8_name)},\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}"
+        let base_view = DwsPrView { number: 9, url: "https://github.com/acme/repo/pull/9", state: "open", title: .None, repo: "acme/repo" }
+        let .Some(det) = dws_parse_pr_details_json(pr_json, false, base_view) else { assert false; return }
+        assert det.checks.len() == 1u64
+        assert det.checks[0].name.len() == 510u64
+        assert !det.checks[0].name.contains("\u{FFFD}")
+
+        // 2. Porcelain-z head_state distinguishes named branch (2), unborn (1), and detached (0).
+        let p_named = dws_parse_porcelain_z(host_str_bytes("## feat/fast...origin/feat/fast\0").view_of())
+        assert p_named.head_state == 2u8 && p_named.branch == .Some("feat/fast")
+        let p_unborn = dws_parse_porcelain_z(host_str_bytes("## No commits yet on main\0").view_of())
+        assert p_unborn.head_state == 1u8 && p_unborn.branch == .Some("main")
+        let p_detached = dws_parse_porcelain_z(host_str_bytes("## HEAD (no branch)\0").view_of())
+        assert p_detached.head_state == 0u8 && p_detached.branch.is_none()
+
+        // 3. Zero-alloc streaming `dws_snapshot_file_json` matches exact RFC 8259 JSON escaping & CRLF handling!
+        let tmp = std.r#test.TempDir.with_prefix("ys-dws-stream")?
+        defer tmp.close_quiet()
+        let sample = "hello \"world\" \\ path\t\u{0001}ok\r\n第二行 🚀\r\nlast line"
+        std.sys.Fs.write(std.path.join(tmp.path(), "esc.txt"), std.bytes.of_str(sample))?
+        let where = DomainWorkspaceWhere {
+            owner_kind: "task",
+            owner_id: "t1",
+            project_id: "p1",
+            directory_id: "d1",
+            machine_id: "primary",
+            local: true,
+            path: tmp.path(),
+            scope: "task:t1:d1",
+            compare_key: "t1:d1",
+            base: .None,
+            default_branch: .None,
+            explicit_base: false,
+            remote_name: .None,
+            task_branch_prefix: "yuki/",
+            read_only: false,
+            is_git: false,
+        }
+        let .Ok(stream_json) = dws_snapshot_file_json(where, "esc.txt", true, false) else { assert false; return }
+        let .Ok(snap_obj) = dws_snapshot_file(where, "esc.txt", true, false) else { assert false; return }
+        let legacy_json = dws_encode_file_view(snap_obj)
+        assert stream_json == legacy_json
+        let parsed = std.json.Value.parse(stream_json)?
+        assert parsed.get("lines")?.at(0)?.as_str() == .Some("hello \"world\" \\ path\t\u{0001}ok")
+        assert parsed.get("lines")?.at(1)?.as_str() == .Some("第二行 🚀")
+        assert parsed.get("lines")?.at(2)?.as_str() == .Some("last line")
+        assert parsed.get("edit")?.get("finalNewline")?.as_bool() == .Some(false)
+    }
+}
+

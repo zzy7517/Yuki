@@ -257,11 +257,228 @@ priv fn domain_conv_encode_list_json(
     archived: bool,
 ) -> str needs { SqliteFfi } fails { ServerError } {
     let rows = domain_conv_list_listed(db, archived)?
-    let out = std.bytes.Bytes.with_capacity(256)
+    if rows.is_empty() {
+        return "[]"
+    }
+    let arch_flag: i64 = if archived { 1i64 } else { 0i64 }
+    let any_unread = false
+    let any_wt = false
+    for i in 0..rows.len() {
+        if rows[i].last_seq > rows[i].read_seq { any_unread = true }
+        if rows[i].workspace_task_id.is_some() { any_wt = true }
+    }
+
+    // Batch 1: effective directories for all listed conversations.
+    let dirs_by_conv: Map<str, Vec<str>> = Map.new()
+    {
+        let stmt = db.prepare(
+            "SELECT e.conversation_id, e.directory_id
+             FROM effective_conversation_directory e
+             JOIN conversation c ON c.id = e.conversation_id
+             WHERE c.kind = 'group' AND c.scope != 'task' AND c.task_id IS NULL
+               AND c.swarm_id IS NULL AND c.deleted_at IS NULL AND c.archived = ?1
+             ORDER BY e.conversation_id, e.position ASC;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, arch_flag)?
+        while stmt.step()? is .Row {
+            let cid = stmt.column_text(0)?
+            let did = stmt.column_text(1)?
+            let list = match dirs_by_conv.remove(cid) {
+                .Some(existing) => move existing,
+                .None => [],
+            }
+            list.push(did)
+            dirs_by_conv.insert(cid, move list)
+        }
+    }
+
+    // Batch 2: participants for all listed conversations.
+    let parts_by_conv: Map<str, Vec<DomainParticipantRow>> = Map.new()
+    {
+        let stmt = db.prepare(
+            "SELECT p.conversation_id, p.agent_id, p.session_id, p.last_seq
+             FROM participant p
+             JOIN conversation c ON c.id = p.conversation_id
+             WHERE c.kind = 'group' AND c.scope != 'task' AND c.task_id IS NULL
+               AND c.swarm_id IS NULL AND c.deleted_at IS NULL AND c.archived = ?1
+             ORDER BY p.conversation_id, p.invited_at ASC, p.rowid ASC;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, arch_flag)?
+        while stmt.step()? is .Row {
+            let cid = stmt.column_text(0)?
+            let row = DomainParticipantRow {
+                agent_id: stmt.column_text(1)?,
+                session_id: stmt.column_text_opt(2)?,
+                last_seq: stmt.column_i64(3),
+            }
+            let list = match parts_by_conv.remove(cid) {
+                .Some(existing) => move existing,
+                .None => [],
+            }
+            list.push(move row)
+            parts_by_conv.insert(cid, move list)
+        }
+    }
+
+    // Batch 3: active member statuses via partial index `message_active` (0..few rows globally).
+    let active_status: Map<str, (str, Option<str>)> = Map.new()
+    {
+        let stmt = db.prepare(
+            "SELECT m.conversation_id, m.agent_id, m.id, m.status
+             FROM message m
+             WHERE m.status IN ('stopping', 'waiting_for_input', 'working', 'queued')
+               AND m.author = 'agent' AND m.agent_id IS NOT NULL
+             ORDER BY m.conversation_id, m.agent_id,
+               CASE m.status
+                 WHEN 'stopping' THEN 0
+                 WHEN 'waiting_for_input' THEN 1
+                 WHEN 'working' THEN 2
+                 ELSE 3
+               END, m.seq DESC;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            let cid = stmt.column_text(0)?
+            let aid = stmt.column_text(1)?
+            let key = "$cid\n$aid"
+            if !active_status.contains(key) {
+                let rid = stmt.column_text(2)?
+                let st = stmt.column_text(3)?
+                let active_opt: Option<str> = if st == "working" || st == "waiting_for_input" || st == "stopping" {
+                    .Some(rid)
+                } else {
+                    .None
+                }
+                active_status.insert(key, (st, active_opt))
+            }
+        }
+    }
+
+    // Batch 4: workspace task metadata (only when at least one listed conv references a workspace task).
+    let wt_by_id: Map<str, (i64, str, bool)> = Map.new()
+    if any_wt {
+        let stmt = db.prepare(
+            "SELECT DISTINCT t.id, t.number, t.title, t.archived_at
+             FROM task t
+             JOIN conversation c ON c.workspace_task_id = t.id
+             WHERE c.kind = 'group' AND c.scope != 'task' AND c.task_id IS NULL
+               AND c.swarm_id IS NULL AND c.deleted_at IS NULL AND c.archived = ?1;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, arch_flag)?
+        while stmt.step()? is .Row {
+            let tid = stmt.column_text(0)?
+            wt_by_id.insert(tid, (stmt.column_i64(1), stmt.column_text(2)?, stmt.column_i64_opt(3)?.is_some()))
+        }
+    }
+
+    // Batch 5: unread counts (skipped entirely when every listed conv has `last_seq <= read_seq`).
+    let unread_by_conv: Map<str, i64> = Map.new()
+    if any_unread {
+        let stmt = db.prepare(
+            "SELECT m.conversation_id, COUNT(*)
+             FROM conversation c
+             JOIN message m ON m.conversation_id = c.id AND m.seq > c.read_seq
+             WHERE c.kind = 'group' AND c.scope != 'task' AND c.task_id IS NULL
+               AND c.swarm_id IS NULL AND c.deleted_at IS NULL AND c.archived = ?1
+               AND c.last_seq > c.read_seq
+               AND m.author = 'agent' AND m.status IN ('done', 'failed', 'stopped')
+             GROUP BY m.conversation_id;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, arch_flag)?
+        while stmt.step()? is .Row {
+            unread_by_conv.insert(stmt.column_text(0)?, stmt.column_i64(1))
+        }
+    }
+
+    // Batch 6: latest non-empty non-system preview + lastMessageAt via reverse `(conversation_id, seq)` seeks.
+    let preview_by_conv: Map<str, (str, Option<i64>)> = Map.new()
+    {
+        let stmt = db.prepare(
+            "SELECT c.id,
+                    SUBSTR(pm.text, 1, 512),
+                    COALESCE(
+                      pm.created_at,
+                      (SELECT MAX(m2.created_at) FROM message m2 WHERE m2.conversation_id = c.id)
+                    )
+             FROM conversation c
+             LEFT JOIN message pm ON pm.id = (
+               SELECT m1.id FROM message m1
+               WHERE m1.conversation_id = c.id AND m1.author <> 'system' AND m1.text <> ''
+               ORDER BY m1.seq DESC LIMIT 1
+             )
+             WHERE c.kind = 'group' AND c.scope != 'task' AND c.task_id IS NULL
+               AND c.swarm_id IS NULL AND c.deleted_at IS NULL AND c.archived = ?1;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, arch_flag)?
+        while stmt.step()? is .Row {
+            let cid = stmt.column_text(0)?
+            let raw_prev = stmt.column_text_opt(1)? ?? ""
+            let prev = if raw_prev.is_empty() { "" } else { domain_conv_single_line_preview(raw_prev) }
+            let last_at = stmt.column_i64_opt(2)?
+            preview_by_conv.insert(cid, (prev, last_at))
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(rows.len() * 512u64 + 16u64)
     out.push_byte('[')
     for i in 0..rows.len() {
         if i > 0 { out.push_byte(',') }
-        out.push_str(domain_conv_encode_summary(db, rows[i])?)
+        let c = rows[i]
+        let dirs: Vec<str> = match dirs_by_conv.remove(c.id) {
+            .Some(v) => move v,
+            .None => [],
+        }
+        if dirs.is_empty() {
+            if c.workspace_directory_id is .Some(wdid) && !wdid.is_empty() {
+                dirs.push(wdid.clone())
+            }
+        }
+        let parts: Vec<DomainParticipantRow> = match parts_by_conv.remove(c.id) {
+            .Some(v) => move v,
+            .None => [],
+        }
+        let mbuf = std.bytes.Bytes.with_capacity(128)
+        mbuf.push_byte('[')
+        for pi in 0..parts.len() {
+            if pi > 0 { mbuf.push_byte(',') }
+            let p = parts[pi]
+            let key = "${c.id}\n${p.agent_id}"
+            let (st, aid_opt) = match active_status.lookup(key) {
+                .Some(pair) => pair,
+                .None => ("idle", Option<str>.None),
+            }
+            domain_conv_encode_member_entry(mut mbuf, p, st, aid_opt)
+        }
+        mbuf.push_byte(']')
+        let members_json = mbuf.into_str_lossy()
+        let wt_json: Option<str> = match c.workspace_task_id {
+            .Some(wtid) => {
+                let (num, title, arch) = match wt_by_id.lookup(wtid) {
+                    .Some(t) => t,
+                    .None => (0i64, "", false),
+                }
+                .Some(domain_conv_encode_workspace_task_fields(wtid, c.workspace_directory_id, num, title, arch))
+            },
+            .None => .None,
+        }
+        let unread = unread_by_conv.lookup(c.id) ?? 0i64
+        let (preview, last_msg_at) = match preview_by_conv.remove(c.id) {
+            .Some(pair) => pair,
+            .None => ("", Option<i64>.None),
+        }
+        out.push_str(domain_conv_encode_summary_with_preload(c, DomainConvSummaryPreload {
+            dirs,
+            members_json,
+            wt_json,
+            unread,
+            preview,
+            last_msg_at,
+        }))
     }
     out.push_byte(']')
     out.into_str_lossy()
@@ -344,49 +561,9 @@ priv fn domain_conv_project_naming_settings_json(
 
 priv fn domain_conv_project_memory_settings_json(
     db: SqliteDb,
-) -> str needs { SqliteFfi } fails { ServerError } {
-    let enabled = match host_db_get_setting(db, "memory.enabled")? {
-        .Some(r) => r.value.trim() == "true",
-        .None => false,
-    }
-    let provider = match host_db_get_setting(db, "memory.provider")? {
-        .Some(r) => {
-            let p = domain_conv_unquote_setting_str(r.value)
-            if p == "everos" { "everos" } else { "mastra" }
-        },
-        .None => "mastra",
-    }
-    let agent_id: Option<str> = match host_db_get_setting(db, "memory.agentId")? {
-        .Some(r) => {
-            let v = domain_conv_unquote_setting_str(r.value)
-            if v.is_empty() { .None } else { .Some(v) }
-        },
-        .None => .None,
-    }
-    let has_key = match host_db_get_setting(db, "memory.apiKey")? {
-        .Some(r) => !domain_conv_unquote_setting_str(r.value).is_empty(),
-        .None => false,
-    }
-    let log_enabled = match host_db_get_setting(db, "memory.logIndexEnabled")? {
-        .Some(r) => r.value.trim() != "false",
-        .None => true,
-    }
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"enabled\":")
-    out.push_str(if enabled { "true" } else { "false" })
-    out.push_str(",\"provider\":")
-    out.push_str(std.json.encode<str>(provider))
-    out.push_str(",\"agentId\":")
-    match agent_id {
-        .Some(a) => out.push_str(std.json.encode<str>(a)),
-        .None => out.push_str("null"),
-    }
-    out.push_str(",\"hasKey\":")
-    out.push_str(if has_key { "true" } else { "false" })
-    out.push_str(",\"pending\":0,\"status\":\"idle\",\"logIndex\":{\"enabled\":")
-    out.push_str(if log_enabled { "true" } else { "false" })
-    out.push_str(",\"status\":\"idle\"}}")
-    out.into_str_lossy()
+    data_dir: str,
+) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    domain_memory_project_settings_json(db, data_dir)?
 }
 
 priv fn domain_conv_project_occupied_json(
@@ -434,8 +611,9 @@ priv fn domain_conv_project_occupied_json(
 
 priv fn domain_conv_project_list_target(
     db: SqliteDb,
+    data_dir: str,
     _now_ms: i64,
-) -> WireTargetSnapshot needs { SqliteFfi } fails { ServerError } {
+) -> WireTargetSnapshot needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
     let list_json = domain_conv_encode_list_json(db, false)?
     let archive_counts_json = domain_conv_project_archive_counts_json(db)?
     let archive_settings_json = domain_conv_project_archive_settings_json(db)?
@@ -457,7 +635,7 @@ priv fn domain_conv_project_list_target(
         },
         .None => "null",
     }
-    let memory_json = domain_conv_project_memory_settings_json(db)?
+    let memory_json = domain_conv_project_memory_settings_json(db, data_dir)?
     let global_leader_json = match domain_conv_get_global_leader(db)? {
         .Some((cid, aid)) => {
             let gw = std.json.Writer.with_capacity(96)

@@ -355,6 +355,7 @@ priv fn ws_serve_handle_safe_take_away(
         keep_ignored_files,
         delete_branch,
         branch: ws_serve_opt_nonempty_str(p, "branch"),
+        base: ws_serve_opt_nonempty_str(p, "base"),
     }
 
     let snapshots: Vec<WsLivePreDeleteSnapshot> = match acp_json_opt_field(p, "liveSnapshots") {

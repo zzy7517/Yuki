@@ -79,7 +79,7 @@ priv fn w3b1b_wait_reply(
     mut brw_ext: RemoteBrwState,
     mut cli: BrokerClient,
     req_json: str,
-) -> Vec<str> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
+) -> Vec<str> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
     let replies = w3b1b_dispatch_collect(
         mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli, req_json,
     )?

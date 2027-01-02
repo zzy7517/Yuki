@@ -107,7 +107,7 @@ pub fn domain_conversations_dispatch(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "conversations" {
         return .None
     }
@@ -191,8 +191,8 @@ pub fn domain_conversations_dispatch(
     if action == "create" { return .Some(domain_conv_handle_create(db, rt, doc, now_ms)) }
     if action == "openProjectChat" { return .Some(domain_conv_handle_open_project_chat(db, doc, now_ms)) }
     if action == "discardDraft" { return .Some(domain_conv_handle_discard_draft(db, rt, doc, now_ms)) }
-    if action == "update" { return .Some(domain_conv_handle_update(db, rt, doc, now_ms)) }
-    if action == "deleteArchived" { return .Some(domain_conv_handle_delete_archived(db, rt, doc, now_ms)) }
+    if action == "update" { return .Some(domain_conv_handle_update(db, mut rt, doc, now_ms)) }
+    if action == "deleteArchived" { return .Some(domain_conv_handle_delete_archived(db, mut rt, doc, now_ms)) }
     if action == "send" { return .Some(domain_conv_handle_send(db, mut rt, doc, args_raw, caller, now_ms)) }
     if action == "stop" { return .Some(domain_conv_handle_stop(db, mut rt, doc, now_ms)) }
     if action == "answerAsk" { return .Some(domain_conv_handle_answer_ask(db, mut rt, doc, now_ms)) }
@@ -218,15 +218,15 @@ pub fn domain_conversations_dispatch(
     if action == "remove" { return .Some(domain_conv_handle_remove(db, mut rt, doc, now_ms)) }
     if action == "setSteward" { return .Some(domain_conv_handle_set_steward(db, mut rt, doc, now_ms)) }
     if action == "setSettings" { return .Some(domain_conv_handle_set_settings(db, doc, now_ms)) }
-    if action == "setArchiveSettings" { return .Some(domain_conv_handle_set_archive_settings(db, doc, now_ms)) }
-    if action == "regenerateName" { return .Some(domain_conv_handle_regenerate_name(db, rt, doc, now_ms)) }
+    if action == "setArchiveSettings" { return .Some(domain_conv_handle_set_archive_settings(db, mut rt, doc, now_ms)) }
+    if action == "regenerateName" { return .Some(domain_conv_handle_regenerate_name(db, mut rt, doc, now_ms)) }
     if action == "tryTitle" { return .Some(domain_conv_handle_try_title(db, mut rt, doc, now_ms)) }
     if action == "setReplySuggestions" { return .Some(domain_conv_handle_set_reply_suggestions(db, doc, now_ms)) }
     if action == "suggestReply" { return .Some(domain_conv_handle_suggest_reply(db, mut rt, doc, now_ms)) }
     if action == "dictation" { return .Some(domain_conv_handle_dictation(db, rt, doc)) }
     if action == "inventory" { return .Some(domain_conv_handle_inventory(db, rt, doc, now_ms)) }
-    if action == "setMemory" { return .Some(domain_conv_handle_set_memory(db, doc, now_ms)) }
-    if action == "testMemory" { return .Some(domain_conv_handle_test_memory(db, rt, doc)) }
+    if action == "setMemory" { return .Some(domain_conv_handle_set_memory(db, rt, doc, now_ms)) }
+    if action == "testMemory" { return .Some(domain_conv_handle_test_memory(db, rt, doc, now_ms)) }
     if action == "readMemory" { return .Some(domain_conv_handle_read_memory(db, mut rt, doc, caller, now_ms)) }
     if action == "readMemoryEvents" { return .Some(domain_conv_handle_read_memory_events(db, mut rt, doc, caller, now_ms)) }
     if action == "searchMemory" { return .Some(domain_conv_handle_search_memory(db, mut rt, doc, caller, now_ms)) }
@@ -244,16 +244,16 @@ pub fn domain_conversations_dispatch(
 /// - `conversations.<id>` -> `info`, `members`, `timeline`, `usage`
 pub fn domain_conversations_project_state(
     db: SqliteDb,
-    _rt: HostRuntimeState,
+    rt: HostRuntimeState,
     target: str,
     _compact: bool,
     now_ms: i64,
-) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Fs } {
     if (try domain_conv_ensure_temp_tables(db)) is .Err(_) {
         return .None
     }
     if target == "conversations" {
-        return match try domain_conv_project_list_target(db, now_ms) {
+        return match try domain_conv_project_list_target(db, rt.subs.data_dir, now_ms) {
             .Ok(s) => .Some(s),
             .Err(_) => .None,
         }
@@ -841,6 +841,11 @@ priv fn domain_conv_directories(
     while stmt.step()? is .Row {
         out.push(stmt.column_text(0)?)
     }
+    if out.is_empty() {
+        if c.workspace_directory_id is .Some(wdid) && !wdid.is_empty() {
+            out.push(wdid.clone())
+        }
+    }
     out
 }
 
@@ -902,25 +907,28 @@ priv fn domain_conv_encode_members(
                 (ms, maid)
             }
         }
-        out.push_str("{\"agentId\":")
-        out.push_str(std.json.encode<str>(p.agent_id))
-        out.push_str(",\"sessionId\":")
-        match p.session_id {
-            .Some(sid) => out.push_str(std.json.encode<str>(sid)),
-            .None => out.push_str("null"),
-        }
-        out.push_str(",\"lastSeq\":")
-        out.push_i64(p.last_seq)
-        out.push_str(",\"status\":")
-        out.push_str(std.json.encode<str>(status))
-        if active_id is .Some(aid) {
-            out.push_str(",\"activeReplyId\":")
-            out.push_str(std.json.encode<str>(aid))
-        }
-        out.push_byte('}')
+        domain_conv_encode_member_entry(mut out, p, status, active_id)
     }
     out.push_byte(']')
     out.into_str_lossy()
+}
+
+priv fn domain_conv_encode_workspace_task_fields(
+    wtid: str,
+    dir_id_opt: Option<str>,
+    num: i64,
+    title: str,
+    arch: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("taskId", wtid)
+    w.field_str("directoryId", dir_id_opt ?? "")
+    w.field_i64("number", num)
+    w.field_str("title", title)
+    w.field_bool("archived", arch)
+    w.end_object()
+    w.finish()
 }
 
 priv fn domain_conv_workspace_task_json(
@@ -935,64 +943,48 @@ priv fn domain_conv_workspace_task_json(
         .Row => (stmt.column_i64(0), stmt.column_text(1)?, stmt.column_i64_opt(2)?.is_some()),
         .Done => (0i64, "", false),
     }
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_object()
-    w.field_str("taskId", wtid)
-    w.field_str("directoryId", c.workspace_directory_id ?? "")
-    w.field_i64("number", num)
-    w.field_str("title", title)
-    w.field_bool("archived", arch)
-    w.end_object()
-    .Some(w.finish())
+    .Some(domain_conv_encode_workspace_task_fields(wtid, c.workspace_directory_id, num, title, arch))
 }
 
-priv fn domain_conv_encode_summary(
-    db: SqliteDb,
+priv struct DomainConvSummaryPreload {
+    dirs: Vec<str>
+    members_json: str
+    wt_json: Option<str>
+    unread: i64
+    preview: str
+    last_msg_at: Option<i64>
+}
+
+priv fn domain_conv_encode_member_entry(
+    mut out: std.bytes.Bytes,
+    p: DomainParticipantRow,
+    status: str,
+    active_id: Option<str>,
+) {
+    out.push_str("{\"agentId\":")
+    out.push_str(std.json.encode<str>(p.agent_id))
+    out.push_str(",\"sessionId\":")
+    match p.session_id {
+        .Some(sid) => out.push_str(std.json.encode<str>(sid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"lastSeq\":")
+    out.push_i64(p.last_seq)
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode<str>(status))
+    if active_id is .Some(aid) {
+        out.push_str(",\"activeReplyId\":")
+        out.push_str(std.json.encode<str>(aid))
+    }
+    out.push_byte('}')
+}
+
+priv fn domain_conv_encode_summary_with_preload(
     c: DomainConvRow,
-) -> str needs { SqliteFfi } fails { ServerError } {
-    let dirs = domain_conv_directories(db, c)?
-    let members_json = domain_conv_encode_members(db, c)?
+    p: DomainConvSummaryPreload,
+) -> str {
     let leader_id = domain_conv_leader_of(c)
     let in_project = c.scope == "project"
-    let wt_json = domain_conv_workspace_task_json(db, c)?
-
-    let unread: i64 = 0
-    let preview = ""
-    let last_msg_at: Option<i64> = .None
-    if !c.is_draft {
-        // Count only completed/terminal agent replies past `read_seq` (`message-queries.ts:17`).
-        let u_stmt = db.prepare(
-            "SELECT COUNT(*) FROM message
-             WHERE conversation_id = ?1 AND seq > ?2
-               AND author = 'agent' AND status IN ('done', 'failed', 'stopped');",
-        )?
-        defer u_stmt.finalize_quiet()
-        u_stmt.bind_text(1, c.id)?
-        u_stmt.bind_i64(2, c.read_seq)?
-        if u_stmt.step()? is .Row {
-            unread = u_stmt.column_i64(0)
-        }
-        // PM 201: Bound SQL preview read to 512 chars and ignore system/empty rows (`store.ts:1770`).
-        let p_stmt = db.prepare(
-            "SELECT SUBSTR(text, 1, 512), created_at FROM message
-             WHERE conversation_id = ?1 AND author <> 'system' AND text <> ''
-             ORDER BY seq DESC LIMIT 1;",
-        )?
-        defer p_stmt.finalize_quiet()
-        p_stmt.bind_text(1, c.id)?
-        if p_stmt.step()? is .Row {
-            preview = domain_conv_single_line_preview(p_stmt.column_text(0)?)
-            last_msg_at = .Some(p_stmt.column_i64(1))
-        } else {
-            let l_stmt = db.prepare("SELECT MAX(created_at) FROM message WHERE conversation_id = ?1;")?
-            defer l_stmt.finalize_quiet()
-            l_stmt.bind_text(1, c.id)?
-            if l_stmt.step()? is .Row {
-                last_msg_at = l_stmt.column_i64_opt(0)?
-            }
-        }
-    }
-
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"id\":")
     out.push_str(std.json.encode<str>(c.id))
@@ -1001,7 +993,7 @@ priv fn domain_conv_encode_summary(
     out.push_str(",\"projectIds\":[")
     out.push_str(std.json.encode<str>(c.project_id))
     out.push_str("],\"directoryIds\":")
-    out.push_str(host_json_encode_str_array(dirs))
+    out.push_str(host_json_encode_str_array(p.dirs))
     out.push_str(",\"kind\":")
     out.push_str(std.json.encode<str>(c.kind))
     out.push_str(",\"name\":")
@@ -1018,7 +1010,7 @@ priv fn domain_conv_encode_summary(
         out.push_str(",\"type\":")
         out.push_str(std.json.encode<str>(c.scope))
     }
-    if wt_json is .Some(wt) {
+    if p.wt_json is .Some(wt) {
         out.push_str(",\"workspaceTask\":")
         out.push_str(wt)
     }
@@ -1041,28 +1033,28 @@ priv fn domain_conv_encode_summary(
         .Some(lid) => out.push_str(std.json.encode<str>(lid)),
         .None => out.push_str("null"),
     }
-    if c.model_override is .Some(mo) && !mo.is_empty() {
-        out.push_str(",\"modelOverride\":")
-        out.push_str(std.json.encode<str>(mo))
-    }
     let effective_steward = if in_project { leader_id } else { c.steward_id }
     out.push_str(",\"stewardId\":")
     match effective_steward {
         .Some(sid) => out.push_str(std.json.encode<str>(sid)),
         .None => out.push_str("null"),
     }
+    if c.model_override is .Some(mo) && !mo.is_empty() {
+        out.push_str(",\"modelOverride\":")
+        out.push_str(std.json.encode<str>(mo))
+    }
     out.push_str(",\"busy\":null,\"participants\":")
-    out.push_str(members_json)
+    out.push_str(p.members_json)
     out.push_str(",\"lastSeq\":")
     out.push_i64(c.last_seq)
     out.push_str(",\"readSeq\":")
     out.push_i64(c.read_seq)
     out.push_str(",\"unread\":")
-    out.push_i64(unread)
+    out.push_i64(p.unread)
     out.push_str(",\"preview\":")
-    out.push_str(std.json.encode<str>(preview))
+    out.push_str(std.json.encode<str>(p.preview))
     out.push_str(",\"lastMessageAt\":")
-    match last_msg_at {
+    match p.last_msg_at {
         .Some(t) => out.push_i64(t),
         .None => out.push_str("null"),
     }
@@ -1072,6 +1064,62 @@ priv fn domain_conv_encode_summary(
     out.push_i64(c.updated_at)
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+priv fn domain_conv_encode_summary(
+    db: SqliteDb,
+    c: DomainConvRow,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let dirs = domain_conv_directories(db, c)?
+    let members_json = domain_conv_encode_members(db, c)?
+    let wt_json = domain_conv_workspace_task_json(db, c)?
+
+    let unread: i64 = 0
+    let preview = ""
+    let last_msg_at: Option<i64> = .None
+    if !c.is_draft {
+        // Count only completed/terminal agent replies past `read_seq` (`message-queries.ts:17`).
+        if c.last_seq > c.read_seq {
+            let u_stmt = db.prepare(
+                "SELECT COUNT(*) FROM message
+                 WHERE conversation_id = ?1 AND seq > ?2
+                   AND author = 'agent' AND status IN ('done', 'failed', 'stopped');",
+            )?
+            defer u_stmt.finalize_quiet()
+            u_stmt.bind_text(1, c.id)?
+            u_stmt.bind_i64(2, c.read_seq)?
+            if u_stmt.step()? is .Row {
+                unread = u_stmt.column_i64(0)
+            }
+        }
+        // PM 201: Bound SQL preview read to 512 chars and ignore system/empty rows (`store.ts:1770`).
+        let p_stmt = db.prepare(
+            "SELECT SUBSTR(text, 1, 512), created_at FROM message
+             WHERE conversation_id = ?1 AND author <> 'system' AND text <> ''
+             ORDER BY seq DESC LIMIT 1;",
+        )?
+        defer p_stmt.finalize_quiet()
+        p_stmt.bind_text(1, c.id)?
+        if p_stmt.step()? is .Row {
+            preview = domain_conv_single_line_preview(p_stmt.column_text(0)?)
+            last_msg_at = .Some(p_stmt.column_i64(1))
+        } else {
+            let l_stmt = db.prepare("SELECT MAX(created_at) FROM message WHERE conversation_id = ?1;")?
+            defer l_stmt.finalize_quiet()
+            l_stmt.bind_text(1, c.id)?
+            if l_stmt.step()? is .Row {
+                last_msg_at = l_stmt.column_i64_opt(0)?
+            }
+        }
+    }
+    domain_conv_encode_summary_with_preload(c, DomainConvSummaryPreload {
+        dirs,
+        members_json,
+        wt_json,
+        unread,
+        preview,
+        last_msg_at,
+    })
 }
 
 priv fn domain_conv_encode_info(
@@ -1141,6 +1189,10 @@ priv fn domain_conv_encode_info(
     match effective_steward {
         .Some(sid) => out.push_str(std.json.encode<str>(sid)),
         .None => out.push_str("null"),
+    }
+    if c.model_override is .Some(mo) && !mo.is_empty() {
+        out.push_str(",\"modelOverride\":")
+        out.push_str(std.json.encode<str>(mo))
     }
     out.push_str(",\"abilities\":{\"edit\":")
     out.push_str(if can_edit { "true" } else { "false" })
@@ -1514,7 +1566,8 @@ priv fn domain_conv_handle_unattach(
                 defer d.finalize_quiet()
                 d.bind_text(1, att_id)?
                 let _ = d.step()?
-                let rel = "attachments/$cid/$att_id-$fname"
+                let safe_name = domain_attachments_stored_name(fname)
+        let rel = "attachments/$cid/$att_id-$safe_name"
                 if domain_attachments_verify_contained(rt.subs.data_dir, rel, false) is .Ok(full) {
                     std.sys.Fs.remove(full) ?? ()
                 }
@@ -1581,7 +1634,8 @@ priv fn domain_conv_handle_attachment(
         let .Some((fname, ctype)) = draft_att else {
             return .Err { message: "there is no such file", problem_code: .Some("not_found") }
         }
-        let rel = "attachments/$cid/$att_id-$fname"
+        let safe_name = domain_attachments_stored_name(fname)
+        let rel = "attachments/$cid/$att_id-$safe_name"
         let full = match domain_attachments_verify_contained(rt.subs.data_dir, rel, false) {
             .Ok(p) => p,
             .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },

@@ -1355,7 +1355,7 @@ priv fn host_dispatch_http(
     cors_origin: Option<str>,
     mut out: std.bytes.Bytes,
     mut out_events: Vec<HostWireOutboundEvent>,
-) needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let method = req.method
     let path = req.path
     let is_head = method == "HEAD"
@@ -1517,7 +1517,7 @@ priv fn host_dispatch_http(
         return
     }
     if host_starts_with(path, "/artifacts/") {
-        host_serve_artifact_http(db, rt.subs.data_dir, meta, req, cors_origin, mut out)
+        host_serve_artifact_http(db, rt.subs.data_dir, meta, req, caller, cors_origin, mut out)
         return
     }
     if path == "/upgrade/status" || path == "/upgrade/verification" {

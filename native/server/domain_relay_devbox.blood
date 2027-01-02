@@ -23,6 +23,21 @@ namespace yuki_server
 
 priv const DRELAY_SETTING_CONFIG: str = "relay.config"
 priv const DRELAY_SSH_CONNECT_TIMEOUT_MS: u64 = 15_000u64
+pub const DRELAY_DEVBOX_TICKET_TTL_MS: i64 = 300_000i64
+pub const DRELAY_DEVBOX_TICKET_CAP: i64 = 64i64
+
+/// Clears all persisted `devbox_ticket` rows (called on host boot & shutdown so tickets never survive restarts).
+pub fn domain_relay_clear_devbox_tickets(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec("DELETE FROM devbox_ticket;")?
+}
+
+/// Clears all persisted `devbox_ticket` rows bound to `host_id` (called on SSH host edit/removal).
+pub fn domain_relay_clear_devbox_tickets_for_host(
+    db: SqliteDb,
+    host_id: str,
+) needs { SqliteFfi } fails { ServerError } {
+    host_sql_exec_1_text(db, "DELETE FROM devbox_ticket WHERE host_id = ?1;", host_id)?
+}
 
 priv struct DrelaySshHostInfo {
     host_id: str
@@ -109,10 +124,10 @@ pub fn domain_relay_devbox_dispatch(
         return .Some(drelay_handle_devices(db))
     }
     if action == "configure" {
-        return .Some(drelay_handle_configure(db, data_dir, doc, now_ms))
+        return .Some(drelay_handle_configure(db, mut rt, data_dir, doc, now_ms))
     }
     if action == "startLocal" {
-        return .Some(drelay_handle_start_local(db, data_dir, now_ms))
+        return .Some(drelay_handle_start_local(db, mut rt, data_dir, now_ms))
     }
     if action == "createPairingCode" {
         return .Some(drelay_handle_create_pairing_code(db, rt, data_dir, doc, now_ms))
@@ -381,15 +396,39 @@ priv fn drelay_build_status_json(
     let cfg = drelay_load_config(db)?
     let identity = drelay_load_identity(data_dir)?
     if rt.relay_live is .Some(live) {
+        if cfg.mode == "disabled" && !live.connected && (live.status == "disabled" || (live.relay_url.is_empty() && live.error.is_none())) {
+            return drelay_encode_status_json(cfg, identity.relay_host_id, 0u64)
+        }
+        let eff_managed_local = live.managed_local || cfg.managed_local
+        let eff_status = if live.connected {
+            "connected"
+        } else if !live.status.is_empty() {
+            live.status.clone()
+        } else if live.error.is_some() {
+            "error"
+        } else {
+            "connecting"
+        }
+        let eff_mode = if eff_managed_local {
+            "local"
+        } else if cfg.mode == "disabled" {
+            "external"
+        } else {
+            cfg.mode
+        }
+        let eff_err: Option<str> = match live.error {
+            .Some(e) if !e.is_empty() => .Some(e.clone()),
+            _ => if live.connected { .None } else { cfg.error },
+        }
         let live_cfg = DrelayPersistedConfig {
-            configured: true,
-            mode: if cfg.mode == "disabled" { "external" } else { cfg.mode },
+            configured: eff_status != "disabled",
+            mode: eff_mode,
             url: if !live.relay_url.is_empty() { .Some(live.relay_url.clone()) } else { cfg.url },
             join_secret: cfg.join_secret,
-            managed_local: cfg.managed_local,
-            status: if live.connected { "connected" } else { "connecting" },
+            managed_local: eff_managed_local,
+            status: eff_status,
             relay_epoch: if live.relay_epoch > 0 { live.relay_epoch } else { cfg.relay_epoch },
-            error: .None,
+            error: eff_err,
         }
         let host_id = if !live.relay_host_id.is_empty() {
             live.relay_host_id.clone()
@@ -453,8 +492,8 @@ priv fn drelay_resolve_active_relay(
         return .Some((ls.url, ls.relay_epoch))
     }
     let cfg = drelay_load_config(db)?
-    if cfg.configured && cfg.status != "disabled" && cfg.status != "error" {
-        if cfg.url is .Some(u) {
+    if cfg.configured && cfg.status == "connected" {
+        if cfg.url is .Some(u) && !u.is_empty() {
             return .Some((u, cfg.relay_epoch))
         }
     }
@@ -807,6 +846,7 @@ priv fn drelay_handle_devices(db: SqliteDb) -> HostApiCallResult needs { SqliteF
 
 priv fn drelay_handle_configure(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
@@ -859,8 +899,33 @@ priv fn drelay_handle_configure(
     if (try drelay_save_config(db, next_cfg, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    // M-027: Notify live relay bridge immediately so it starts/stops/reconfigures without restart.
-    let _ = host_relay_ctl_call(data_dir, "\"op\":\"reconfigure\"", 1_500u64)
+    // Clear stale in-memory `rt.relay_live` immediately so same-tick `host_fanout_events`
+    // NEVER overrides `disabled` or a new URL back to stale `connected` state!
+    rt.relay_live = if next_cfg.configured {
+        let next_url = (next_cfg.url ?? "").clone()
+        .Some(RelayLiveSnapshot {
+            connected: false,
+            relay_url: next_url,
+            relay_host_id: identity.relay_host_id.clone(),
+            host_x25519_pub_b64: identity.x25519_pub_b64.clone(),
+            host_ed25519_pub_b64: identity.ed25519_pub_b64.clone(),
+            relay_epoch: next_cfg.relay_epoch,
+            generation: 0i64,
+            reconnect_count: 0u64,
+            active_legs: 0u64,
+            active_devices: 0u64,
+            connected_since_ms: 0i64,
+            last_close_code: 0u16,
+            updated_at_ms: now_ms,
+            status: "connecting",
+            error: .None,
+            managed_local: false,
+        })
+    } else {
+        .None
+    }
+    // M-027: Notify live relay bridge immediately so it starts/stops/reconfigures synchronously.
+    let _ = host_relay_ctl_call(data_dir, "\"op\":\"reconfigure\"", 2_500u64)
     drelay_config_reply(db, next_cfg, data_dir, identity.relay_host_id, "relay:configured", now_ms)
 }
 
@@ -901,6 +966,7 @@ priv fn drelay_config_reply(
 
 priv fn drelay_handle_start_local(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     data_dir: str,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
@@ -912,9 +978,20 @@ priv fn drelay_handle_start_local(
         .Ok(c) => c,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let join_secret = match try host_relay_random_token(24u64) {
-        .Ok(t) => t,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("local_relay_failed") },
+    // Preserve previous `join_secret` when reusing an active managed local relay so config never drifts!
+    let join_secret = if prev.mode == "local" && prev.managed_local {
+        match prev.join_secret {
+            .Some(s) if !s.is_empty() => s,
+            _ => match try host_relay_random_token(24u64) {
+                .Ok(t) => t,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("local_relay_failed") },
+            },
+        }
+    } else {
+        match try host_relay_random_token(24u64) {
+            .Ok(t) => t,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("local_relay_failed") },
+        }
     }
     let picked_lan_ip = host_relay_pick_lan_ipv4()
     let ctl_req = std.bytes.Bytes.with_capacity(192)
@@ -930,6 +1007,7 @@ priv fn drelay_handle_start_local(
     let advertised_url = ""
     let connect_url_opt: Option<str> = .None
     let relay_epoch = if prev.relay_epoch > 0i64 { prev.relay_epoch } else { 1i64 }
+    let effective_secret = join_secret.clone()
 
     if host_relay_ctl_call(data_dir, ctl_req.into_str_lossy(), 6_000u64) is .Some(resp_json) {
         let rb = host_str_bytes(resp_json)
@@ -946,6 +1024,11 @@ priv fn drelay_handle_start_local(
                 if acp_json_opt_i64(rdoc, "relayEpoch") is .Some(ep) {
                     if ep > 0i64 { relay_epoch = ep }
                 }
+                if acp_json_opt_str(rdoc, "joinSecret") is .Some(live_sec) {
+                    if !live_sec.is_empty() {
+                        effective_secret = live_sec
+                    }
+                }
             },
             _ => return .Err { message: "Built-in local relay did not become ready", problem_code: .Some("local_relay_failed") },
         }
@@ -959,8 +1042,8 @@ priv fn drelay_handle_start_local(
     let next_cfg = DrelayPersistedConfig {
         configured: true,
         mode: "local",
-        url: .Some(advertised_url),
-        join_secret: .Some(join_secret),
+        url: .Some(advertised_url.clone()),
+        join_secret: .Some(effective_secret),
         managed_local: true,
         status: "connected",
         relay_epoch,
@@ -969,6 +1052,24 @@ priv fn drelay_handle_start_local(
     if (try drelay_save_config_with_connect(db, next_cfg, connect_url_opt, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    rt.relay_live = .Some(RelayLiveSnapshot {
+        connected: true,
+        relay_url: advertised_url,
+        relay_host_id: identity.relay_host_id.clone(),
+        host_x25519_pub_b64: identity.x25519_pub_b64.clone(),
+        host_ed25519_pub_b64: identity.ed25519_pub_b64.clone(),
+        relay_epoch,
+        generation: 0i64,
+        reconnect_count: 0u64,
+        active_legs: 0u64,
+        active_devices: 0u64,
+        connected_since_ms: now_ms,
+        last_close_code: 0u16,
+        updated_at_ms: now_ms,
+        status: "connected",
+        error: .None,
+        managed_local: true,
+    })
     drelay_config_reply(db, next_cfg, data_dir, identity.relay_host_id, "relay:local_started", now_ms)
 }
 
@@ -983,7 +1084,7 @@ priv fn drelay_opt_scopes_checked(doc: std.json.Cursor) -> Result<Option<Vec<str
     }
     for i in 0..items.len() {
         let sc = items[i]
-        if sc.is_empty() || sc.len() > 64u64 {
+        if !ds_valid_scope_token(sc) {
             return .Err("invalid scope '$sc'")
         }
     }
@@ -1064,6 +1165,7 @@ priv fn drelay_handle_create_pairing_code(
     ctl_body.push_str(",\"scopes\":")
     ctl_body.push_str(host_json_encode_str_array(q_scopes))
 
+    let has_live_bridge = host_relay_ctl_read_endpoint(data_dir).is_some()
     if host_relay_ctl_call(data_dir, ctl_body.into_str_lossy(), 8_000u64) is .Some(resp_json) {
         let rb = host_str_bytes(resp_json)
         let rc = std.json.Cursor.new(rb.view_of())
@@ -1079,6 +1181,12 @@ priv fn drelay_handle_create_pairing_code(
                 acked_via_ctl = true
             },
             _ => return .Err { message: "Relay refused to create pairing invite", problem_code: .Some("relay_invite_failed") },
+        }
+    } else if has_live_bridge {
+        // Live bridge control endpoint exists but timed out / failed: FAIL CLOSED (PM 220 — never emit unconfirmed URI!).
+        return .Err {
+            message: "Connect this host to a relay before creating a pairing code.",
+            problem_code: .Some("relay_not_connected"),
         }
     } else {
         let active_opt = match try drelay_resolve_active_relay(db, rt) {
@@ -1127,23 +1235,32 @@ priv fn drelay_handle_create_pairing_code(
         }
     }
 
-    // M-029: Populate `hostName` (`os.hostname()`) and `directOrigins` (`lanDirectOrigins`).
+    // M-029 / Audit #48 #9: Populate `hostName` (`os.hostname()`) and `directOrigins` (`lanDirectOrigins`),
+    // preferring the live bound listener (`rt.listen_port` / `rt.bind_host`) with env fallback for tests.
     let host_name = host_relay_os_hostname()
-    let listen_port: u16 = match std.sys.Env.var("YUKI_HOST_PORT") {
-        .Some(ps) => {
-            let parsed_p: Option<u64> = try {
-                .Some(std.num.parse_u64(ps.trim())?)
-            } catch {
-                std.Malformed { .. } | std.Overflow { .. } => .None,
-            }
-            match parsed_p {
-                .Some(v) if v <= 65_535u64 => v.to_u16(),
-                _ => 0u16,
-            }
-        },
-        .None => 0u16,
+    let listen_port: u16 = if rt.listen_port > 0u16 {
+        rt.listen_port
+    } else {
+        match std.sys.Env.var("YUKI_HOST_PORT") {
+            .Some(ps) => {
+                let parsed_p: Option<u64> = try {
+                    .Some(std.num.parse_u64(ps.trim())?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => .None,
+                }
+                match parsed_p {
+                    .Some(v) if v <= 65_535u64 => v.to_u16(),
+                    _ => 0u16,
+                }
+            },
+            .None => 0u16,
+        }
     }
-    let listen_host = std.sys.Env.var("YUKI_HOST_HOSTNAME") ?? "127.0.0.1"
+    let listen_host = if rt.listen_port > 0u16 && !rt.bind_host.trim().is_empty() {
+        rt.bind_host.trim()
+    } else {
+        std.sys.Env.var("YUKI_HOST_HOSTNAME") ?? "127.0.0.1"
+    }
     let allow_direct = mode == "auto"
     let direct_origins = host_relay_lan_direct_origins(listen_port, listen_host, allow_direct)
 
@@ -1246,6 +1363,7 @@ priv fn drelay_request_offer(
     let cfg = std.path.join(config_dir, "config")
     let config: Option<str> = if dssh_is_confined_file_no_symlink(config_dir, cfg) { .Some(cfg) } else { .None }
     let cmd = std.sys.command(ssh_bin)
+    cmd.env = .Some(if !rt.child_env.is_empty() { rt.child_env.clone() } else { host_sanitized_child_env() })
     let args = dssh_connect_args(rec, config_dir, config, true)
     for arg in args { std.sys.arg(mut cmd, arg) }
     let helper_script = "exec \"$$HOME/.local/bin/yuki-devbox\" $verb"
@@ -1321,7 +1439,7 @@ priv fn drelay_handle_devbox(
     caller: CallerContext,
     now_ms: i64,
 ) -> HostApiCallResult needs { std.sys.Env, std.sys.Process, std.sys.Clock, SqliteFfi, std.sys.Fs, std.sys.Random } {
-    if caller.device_id.is_some() {
+    if caller.device_id.is_some() || rt.is_devbox || !rt.is_loopback {
         return .Err {
             message: "Open Devbox from the local desktop",
             problem_code: .Some("local_only"),
@@ -1380,6 +1498,22 @@ priv fn drelay_handle_devbox(
     let tk_hash = host_relay_sha256_b64url(tk_bytes.view_of())
     let save_err = try {
         db.with_transaction({ =>
+            // Enforce TTL expiry and 64-ticket cap so stale devbox tickets never persist indefinitely.
+            let cutoff = now_ms - DRELAY_DEVBOX_TICKET_TTL_MS
+            let prune_exp = db.prepare("DELETE FROM devbox_ticket WHERE created_at <= ?1;")?
+            defer prune_exp.finalize_quiet()
+            prune_exp.bind_i64(1, cutoff)?
+            let _ = prune_exp.step()?
+
+            let prune_cap = db.prepare(
+                "DELETE FROM devbox_ticket WHERE token_hash NOT IN (
+                    SELECT token_hash FROM devbox_ticket ORDER BY created_at DESC, rowid DESC LIMIT ?1
+                 );",
+            )?
+            defer prune_cap.finalize_quiet()
+            prune_cap.bind_i64(1, DRELAY_DEVBOX_TICKET_CAP - 1i64)?
+            let _ = prune_cap.step()?
+
             let ins = db.prepare(
                 "INSERT INTO devbox_ticket (token_hash, host_id, paired_host_id, fallback, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5)
@@ -1414,6 +1548,98 @@ priv fn drelay_handle_devbox(
     .Ok { result_json: out.into_str_lossy(), events: [] }
 }
 
+/// Validates a remote Devbox `yuki://pair?v=2&code=...` URI strictly (EOF, 32B Ed25519 key,
+/// derived `relayHostId != local_relay_host_id`, non-empty `hostName`, valid `mode` & `directOrigins`,
+/// non-expired deadline) and re-encodes strictly canonical `PairingOfferV2` JSON into a fresh URI.
+priv fn drelay_validate_and_reencode_devbox_pair_uri(
+    uri: str,
+    local_relay_host_id: str,
+    now_ms: i64,
+) -> Result<(str, i64), HostApiCallResult> {
+    let prefix = "yuki://pair?v=2&code="
+    let invalid = HostApiCallResult.Err { message: "Invalid Devbox pairing link", problem_code: .Some("invalid_pairing") }
+    if !uri.starts_with(prefix) { return .Err(invalid) }
+    let .Ok(bytes) = try host_relay_b64url_decode(host_str_slice(uri, prefix.len(), uri.len())) else { return .Err(invalid) }
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(pdoc)) = try cur.next_doc() else { return .Err(invalid) }
+    // Reject trailing tokens/garbage after the JSON object (strict EOF).
+    match try cur.next_doc() {
+        .Ok(.None) => (),
+        _ => return .Err(invalid),
+    }
+    if !((try pdoc.kind()) is .Ok(.Object)) { return .Err(invalid) }
+    let .Some(relay) = acp_json_opt_field(pdoc, "relay") else { return .Err(invalid) }
+    if !((try relay.kind()) is .Ok(.Object)) { return .Err(invalid) }
+    let host_x_pub = ext_str(pdoc, "hostX25519PubB64")
+    let host_ed_pub = ext_str(pdoc, "hostEd25519PubB64")
+    let .Ok(rid) = try host_relay_derive_host_id(host_x_pub) else { return .Err(invalid) }
+    let .Ok(ed_raw) = try host_relay_b64url_decode(host_ed_pub) else { return .Err(invalid) }
+    if ed_raw.len() != 32u64 { return .Err(invalid) }
+    let host_name = match host_json_opt_str_checked(pdoc, "hostName") {
+        .Ok(.Some(hn)) if !hn.is_empty() => hn,
+        _ => return .Err(invalid),
+    }
+    let mode_opt: Option<str> = match host_json_opt_str_checked(pdoc, "mode") {
+        .Ok(.None) => .None,
+        .Ok(.Some(m)) if m == "auto" || m == "relay-only" => .Some(m),
+        _ => return .Err(invalid),
+    }
+    // M-029: Allow independent Devbox relay URLs (do NOT require Mac relay to be configured or identical).
+    let devbox_relay_url = ext_str(relay, "url")
+    let norm_relay_url = match drelay_normalize_url(devbox_relay_url) {
+        .Ok(u) if host_starts_with_ci(devbox_relay_url, "ws://") || host_starts_with_ci(devbox_relay_url, "wss://") => u,
+        _ => return .Err(invalid),
+    }
+    let relay_epoch = acp_json_opt_i64(relay, "relayEpoch") ?? 0i64
+    let direct_origins = match host_json_opt_str_array(pdoc, "directOrigins") {
+        .Ok(.Some(xs)) => xs,
+        _ => return .Err(invalid),
+    }
+    let pair_nonce = ext_str(pdoc, "pairNonce")
+    let invite_token = ext_str(relay, "inviteToken")
+    if acp_json_opt_i64(pdoc, "v") != .Some(2i64)
+        || relay_epoch < 1i64
+        || rid != ext_str(pdoc, "relayHostId")
+        || rid == local_relay_host_id
+        || pair_nonce.is_empty()
+        || invite_token.is_empty() {
+        return .Err(invalid)
+    }
+    let offer_exp = acp_json_opt_i64(pdoc, "expiresAt") ?? 0i64
+    let invite_exp = acp_json_opt_i64(relay, "inviteExpiresAt") ?? 0i64
+    let deadline = relay_pair_deadline(now_ms, offer_exp, invite_exp)
+    if deadline <= 0i64 {
+        return .Err(HostApiCallResult.Err { message: "Devbox pairing link expired", problem_code: .Some("expired_pairing") })
+    }
+
+    // Re-encode strictly validated canonical `PairingOfferV2` fields (never pass raw remote URI verbatim!).
+    let ow = std.json.Writer.with_capacity(512)
+    ow.begin_object()
+    ow.field_i64("v", 2i64)
+    ow.field_str("relayHostId", rid)
+    ow.field_str("hostName", host_name)
+    ow.field_str("hostX25519PubB64", host_x_pub)
+    ow.field_str("hostEd25519PubB64", host_ed_pub)
+    host_json_write_str_array(mut ow, "directOrigins", direct_origins)
+    ow.field_str("pairNonce", pair_nonce)
+    ow.field_i64("expiresAt", offer_exp)
+    ow.key("relay")
+    ow.begin_object()
+    ow.field_str("url", norm_relay_url)
+    ow.field_i64("relayEpoch", relay_epoch)
+    ow.field_str("inviteToken", invite_token)
+    ow.field_i64("inviteExpiresAt", invite_exp)
+    ow.end_object()
+    if mode_opt is .Some(m) {
+        ow.field_str("mode", m)
+    }
+    ow.end_object()
+    let reencoded_json = ow.finish()
+    let reencoded_bytes = host_str_bytes(reencoded_json)
+    let reencoded_uri = "yuki://pair?v=2&code=${host_relay_b64url_encode(reencoded_bytes.view_of())}"
+    .Ok((reencoded_uri, deadline))
+}
+
 priv fn drelay_handle_devbox_pair(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -1422,7 +1648,7 @@ priv fn drelay_handle_devbox_pair(
     caller: CallerContext,
     now_ms: i64,
 ) -> HostApiCallResult needs { std.sys.Env, std.sys.Process, std.sys.Clock, SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Random } {
-    if caller.device_id.is_some() {
+    if caller.device_id.is_some() || rt.is_devbox || !rt.is_loopback {
         return .Err {
             message: "Pair a phone from the local desktop",
             problem_code: .Some("local_only"),
@@ -1473,43 +1699,17 @@ priv fn drelay_handle_devbox_pair(
             problem_code: .Some("ssh_host_changed"),
         }
     }
-
-    let prefix = "yuki://pair?v=2&code="
-    let invalid = HostApiCallResult.Err { message: "Invalid Devbox pairing link", problem_code: .Some("invalid_pairing") }
-    if !uri.starts_with(prefix) { return invalid }
-    let .Ok(bytes) = try host_relay_b64url_decode(host_str_slice(uri, prefix.len(), uri.len())) else { return invalid }
-    let cur = std.json.Cursor.new(bytes.view_of())
-    let .Ok(.Some(pdoc)) = try cur.next_doc() else { return invalid }
-    let .Some(relay) = acp_json_opt_field(pdoc, "relay") else { return invalid }
-    let .Ok(identity) = try drelay_load_identity(data_dir) else { return invalid }
-    let .Ok(rid) = try host_relay_derive_host_id(ext_str(pdoc, "hostX25519PubB64")) else { return invalid }
-    // M-029: Allow independent Devbox relay URLs (do NOT require Mac relay to be configured or identical).
-    let devbox_relay_url = ext_str(relay, "url")
-    let relay_url_ok = (host_starts_with_ci(devbox_relay_url, "ws://") || host_starts_with_ci(devbox_relay_url, "wss://"))
-        && drelay_normalize_url(devbox_relay_url) is .Ok(_)
-    let relay_epoch = acp_json_opt_i64(relay, "relayEpoch") ?? 0i64
-    let direct_origins_ok = host_json_opt_str_array(pdoc, "directOrigins") is .Ok(.Some(_))
-    if acp_json_opt_i64(pdoc, "v") != .Some(2i64)
-        || !relay_url_ok
-        || relay_epoch < 1i64
-        || !direct_origins_ok
-        || rid != ext_str(pdoc, "relayHostId")
-        || rid == identity.relay_host_id
-        || ext_str(pdoc, "pairNonce").is_empty()
-        || ext_str(relay, "inviteToken").is_empty()
-        || ext_str(pdoc, "hostEd25519PubB64").is_empty() {
-        return invalid
+    let .Ok(identity) = try drelay_load_identity(data_dir) else {
+        return .Err { message: "Invalid Devbox pairing link", problem_code: .Some("invalid_pairing") }
     }
-    let offer_exp = acp_json_opt_i64(pdoc, "expiresAt") ?? 0i64
-    let invite_exp = acp_json_opt_i64(relay, "inviteExpiresAt") ?? 0i64
-    let deadline = relay_pair_deadline(now_ms, offer_exp, invite_exp)
-    if deadline <= 0i64 {
-        return .Err { message: "Devbox pairing link expired", problem_code: .Some("expired_pairing") }
+    let (reencoded_uri, deadline) = match drelay_validate_and_reencode_devbox_pair_uri(uri, identity.relay_host_id, now_ms) {
+        .Ok(v) => v,
+        .Err(err_res) => return err_res,
     }
 
-    let w = std.json.Writer.with_capacity(uri.len() + 64)
+    let w = std.json.Writer.with_capacity(reencoded_uri.len() + 64)
     w.begin_object()
-    w.field_str("uri", uri)
+    w.field_str("uri", reencoded_uri)
     w.field_i64("expiresAt", deadline)
     w.end_object()
     .Ok { result_json: w.finish(), events: [] }

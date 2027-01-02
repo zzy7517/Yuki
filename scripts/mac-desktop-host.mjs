@@ -7,6 +7,8 @@
  *   nsh/yuki-bootstrap         launcher the client starts
  *   host/bin/yuki-server       optional Universal (arm64 + x86_64) Blood server
  *   host/bin/libsqlite3.dylib  optional Universal SQLite >= 3.51.3 beside yuki-server
+ *   host/bin/libcrypto.3.dylib optional Universal OpenSSL 3 libcrypto beside yuki-server
+ *   host/bin/libssl.3.dylib    optional Universal OpenSSL 3 libssl beside yuki-server
  *   host/assets/               relocated Blood runtime assets (`native/server/assets/`)
  *   host/adapters/             optional verified LodyAI adapters (`codex`, `claude`)
  *   host/node/<arch>/          official Node 24.22.3 for that Mac architecture
@@ -120,6 +122,8 @@ export function hostLayout(resources) {
     bin,
     bloodServer: join(bin, "yuki-server"),
     bloodSqlite: join(bin, "libsqlite3.dylib"),
+    bloodCrypto: join(bin, "libcrypto.3.dylib"),
+    bloodSsl: join(bin, "libssl.3.dylib"),
     assets: join(host, "assets"),
     adapters: join(host, "adapters"),
     runtime: join(host, "runtime"),
@@ -1060,7 +1064,8 @@ export function createUniversalBinary(
 }
 
 /**
- * Bundle Universal `yuki-server` and optional sibling Universal `libsqlite3.dylib`
+ * Bundle Universal `yuki-server` and optional sibling Universal dylibs
+ * (`libsqlite3.dylib`, `libcrypto.3.dylib`, `libssl.3.dylib`)
  * into `Contents/Resources/host/bin/`. Keeps the existing Node 24 rollback runtime
  * untouched (`YUKI_HOST_BACKEND=node`).
  */
@@ -1068,29 +1073,51 @@ export function embedBloodBinaries({
   resources,
   bloodServer,
   bloodSqlite,
+  bloodCrypto,
+  bloodSsl,
   verifyUniversal = true,
   exec = run,
 }) {
-  if (!bloodServer && !bloodSqlite) {
-    return { bundled: false, bloodServer: null, bloodSqlite: null };
+  if (!bloodServer && !bloodSqlite && !bloodCrypto && !bloodSsl) {
+    return {
+      bundled: false,
+      bloodServer: null,
+      bloodSqlite: null,
+      bloodCrypto: null,
+      bloodSsl: null,
+    };
   }
   if (!bloodServer) {
-    throw new Error("Cannot bundle libsqlite3.dylib without yuki-server");
+    throw new Error(
+      "Cannot bundle Blood sibling dylibs (libsqlite3/libcrypto/libssl) without yuki-server",
+    );
   }
   if (!existsSync(bloodServer) || !isMachOFile(bloodServer)) {
     throw new Error(
       `Blood server binary is missing or not a Mach-O file: ${bloodServer}`,
     );
   }
-  if (bloodSqlite && (!existsSync(bloodSqlite) || !isMachOFile(bloodSqlite))) {
+  if ((bloodCrypto && !bloodSsl) || (!bloodCrypto && bloodSsl)) {
     throw new Error(
-      `Blood libsqlite3.dylib is missing or not a Mach-O file: ${bloodSqlite}`,
+      "OpenSSL 3 sibling dylibs must be bundled together (both libcrypto.3.dylib and libssl.3.dylib)",
     );
+  }
+  const optionalLibs = [
+    ["libsqlite3.dylib", bloodSqlite],
+    ["libcrypto.3.dylib", bloodCrypto],
+    ["libssl.3.dylib", bloodSsl],
+  ];
+  for (const [label, src] of optionalLibs) {
+    if (src && (!existsSync(src) || !isMachOFile(src))) {
+      throw new Error(`Blood ${label} is missing or not a Mach-O file: ${src}`);
+    }
   }
   if (verifyUniversal) {
     verifyUniversalBinary(bloodServer, { exec });
-    if (bloodSqlite) {
-      verifyUniversalBinary(bloodSqlite, { exec });
+    for (const [, src] of optionalLibs) {
+      if (src) {
+        verifyUniversalBinary(src, { exec });
+      }
     }
   }
   const layout = hostLayout(resources);
@@ -1103,16 +1130,30 @@ export function embedBloodBinaries({
     chmodSync(layout.bloodSqlite, 0o755);
     bundledSqlite = layout.bloodSqlite;
   }
+  let bundledCrypto = null;
+  if (bloodCrypto) {
+    copyFileSync(bloodCrypto, layout.bloodCrypto);
+    chmodSync(layout.bloodCrypto, 0o755);
+    bundledCrypto = layout.bloodCrypto;
+  }
+  let bundledSsl = null;
+  if (bloodSsl) {
+    copyFileSync(bloodSsl, layout.bloodSsl);
+    chmodSync(layout.bloodSsl, 0o755);
+    bundledSsl = layout.bloodSsl;
+  }
   return {
     bundled: true,
     bloodServer: layout.bloodServer,
     bloodSqlite: bundledSqlite,
+    bloodCrypto: bundledCrypto,
+    bloodSsl: bundledSsl,
   };
 }
 
 /**
- * Validate `Contents/Resources/host/bin/{yuki-server,libsqlite3.dylib}` when
- * bundled (or fail closed if `requireBlood` is set and missing).
+ * Validate `Contents/Resources/host/bin/{yuki-server,libsqlite3.dylib,libcrypto.3.dylib,libssl.3.dylib}`
+ * when bundled (or fail closed if `requireBlood` is set and missing).
  */
 export function assertEmbeddedBloodBinaries(
   bundle,
@@ -1121,15 +1162,34 @@ export function assertEmbeddedBloodBinaries(
   const layout = hostLayout(join(bundle, "Contents", "Resources"));
   const hasServer = existsSync(layout.bloodServer);
   const hasSqlite = existsSync(layout.bloodSqlite);
-  if (!hasServer && !hasSqlite) {
+  const hasCrypto = existsSync(layout.bloodCrypto);
+  const hasSsl = existsSync(layout.bloodSsl);
+  if (!hasServer && !hasSqlite && !hasCrypto && !hasSsl) {
     if (requireBlood) {
       throw new Error(`Packaged host is missing ${layout.bloodServer}`);
     }
-    return { bundled: false, bloodServer: null, bloodSqlite: null };
+    return {
+      bundled: false,
+      bloodServer: null,
+      bloodSqlite: null,
+      bloodCrypto: null,
+      bloodSsl: null,
+    };
   }
-  if (hasSqlite && !hasServer) {
+  if (!hasServer) {
+    let orphan = layout.bloodSsl;
+    if (hasSqlite) {
+      orphan = layout.bloodSqlite;
+    } else if (hasCrypto) {
+      orphan = layout.bloodCrypto;
+    }
     throw new Error(
-      `Packaged host has ${layout.bloodSqlite} without ${layout.bloodServer}`,
+      `Packaged host has ${orphan} without ${layout.bloodServer}`,
+    );
+  }
+  if (hasCrypto !== hasSsl) {
+    throw new Error(
+      `Packaged host must bundle both ${layout.bloodCrypto} and ${layout.bloodSsl} together`,
     );
   }
   if (!isMachOFile(layout.bloodServer)) {
@@ -1138,21 +1198,35 @@ export function assertEmbeddedBloodBinaries(
     );
   }
   accessSync(layout.bloodServer, constants.X_OK);
-  if (hasSqlite && !isMachOFile(layout.bloodSqlite)) {
-    throw new Error(
-      `Packaged libsqlite3.dylib is not a valid Mach-O binary: ${layout.bloodSqlite}`,
-    );
+  for (const [present, label, filePath] of [
+    [hasSqlite, "libsqlite3.dylib", layout.bloodSqlite],
+    [hasCrypto, "libcrypto.3.dylib", layout.bloodCrypto],
+    [hasSsl, "libssl.3.dylib", layout.bloodSsl],
+  ]) {
+    if (present && !isMachOFile(filePath)) {
+      throw new Error(
+        `Packaged ${label} is not a valid Mach-O binary: ${filePath}`,
+      );
+    }
   }
   if (verifyUniversal) {
     verifyUniversalBinary(layout.bloodServer, { exec });
-    if (hasSqlite) {
-      verifyUniversalBinary(layout.bloodSqlite, { exec });
+    for (const [present, , filePath] of [
+      [hasSqlite, "libsqlite3.dylib", layout.bloodSqlite],
+      [hasCrypto, "libcrypto.3.dylib", layout.bloodCrypto],
+      [hasSsl, "libssl.3.dylib", layout.bloodSsl],
+    ]) {
+      if (present) {
+        verifyUniversalBinary(filePath, { exec });
+      }
     }
   }
   return {
     bundled: true,
     bloodServer: layout.bloodServer,
     bloodSqlite: hasSqlite ? layout.bloodSqlite : null,
+    bloodCrypto: hasCrypto ? layout.bloodCrypto : null,
+    bloodSsl: hasSsl ? layout.bloodSsl : null,
   };
 }
 
@@ -1230,6 +1304,8 @@ export async function embedDesktopHost({
   cacheDir,
   bloodServer,
   bloodSqlite,
+  bloodCrypto,
+  bloodSsl,
   remoteBinsDir,
   adaptersDir,
   verifyUniversal = true,
@@ -1286,6 +1362,8 @@ export async function embedDesktopHost({
     resources,
     bloodServer,
     bloodSqlite,
+    bloodCrypto,
+    bloodSsl,
     verifyUniversal,
     exec,
   });

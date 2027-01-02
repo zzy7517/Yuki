@@ -1,4 +1,6 @@
 import { initialWireState, Wire, type WireState } from "@yuki/client-transport";
+import { createServer } from "node:http";
+import { connect as connectTcp } from "node:net";
 import {
   existsSync,
   mkdirSync,
@@ -239,6 +241,201 @@ it.skipIf(
     expect(
       await restored.wire.call("streamProbe", "watch", { value: "after" }),
     ).toMatchObject({ count: 1 });
+  },
+  30_000,
+);
+
+it.skipIf(
+  process.platform === "win32" ||
+    (process.env.YUKI_REQUIRE_BLOOD_BIN !== "1" &&
+      process.env.YUKI_TEST_SERVER_BIN === undefined &&
+      !existsSync(binary)),
+)(
+  "auto-restores surviving yuki.market-watch after sibling crash and enforces worker proxy + supervisor env stripping",
+  async ({ onTestFinished }) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "yuki-plugin-bitget-e2e-"));
+    onTestFinished(() => {
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    // Offline loopback HTTP CONNECT proxy + mock upstream (zero external internet).
+    const proxiedTargets: string[] = [];
+    const upstreamServer = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ proxied: true, path: req.url ?? "" }));
+    });
+    await new Promise<void>((resolve) => {
+      upstreamServer.listen(0, "127.0.0.1", resolve);
+    });
+    onTestFinished(async () => {
+      await new Promise<void>((resolve) => {
+        upstreamServer.close(() => {
+          resolve();
+        });
+      });
+    });
+    const upAddr = upstreamServer.address();
+    if (upAddr === null || typeof upAddr === "string") {
+      throw new Error("expected numeric upstream address");
+    }
+    const upstreamPort = upAddr.port;
+
+    const proxyServer = createServer((req, res) => {
+      proxiedTargets.push(req.url ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ proxied: true, path: req.url ?? "" }));
+    });
+    proxyServer.on("connect", (req, clientSocket, head) => {
+      proxiedTargets.push(req.url ?? "");
+      const upstream = connectTcp(upstreamPort, "127.0.0.1", () => {
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length > 0) {
+          upstream.write(head);
+        }
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      upstream.on("error", () => {
+        clientSocket.destroy();
+      });
+      clientSocket.on("error", () => {
+        upstream.destroy();
+      });
+    });
+    await new Promise<void>((resolve) => {
+      proxyServer.listen(0, "127.0.0.1", resolve);
+    });
+    onTestFinished(async () => {
+      await new Promise<void>((resolve) => {
+        proxyServer.close(() => {
+          resolve();
+        });
+      });
+    });
+    const addr = proxyServer.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("expected numeric proxy address");
+    }
+    const proxyPort = addr.port;
+    const proxyUrl = `http://127.0.0.1:${String(proxyPort)}`;
+
+    install(dataDir, "ext.one", "stats");
+    const envProbeDir = join(dataDir, "plugins", "ext.envprobe");
+    mkdirSync(envProbeDir, { recursive: true });
+    const envProbeManifest = {
+      id: "ext.envprobe",
+      name: "Env & Proxy Probe",
+      version: "1.0.0",
+      entry: "index.mjs",
+      capabilities: ["wire:ops"],
+      allowedWireTargets: ["envProbe"],
+    };
+    writeFileSync(
+      join(envProbeDir, "plugin.json"),
+      JSON.stringify(envProbeManifest),
+    );
+    writeFileSync(
+      join(envProbeDir, "index.mjs"),
+      `
+export const plugin = {
+  manifest: ${JSON.stringify(envProbeManifest)},
+  activate(ctx) {
+    ctx.registerWireOp("envProbe", "check", async () => {
+      const resp = await fetch("http://bitget-proxy-test.invalid/api/v2/spot/market/tickers");
+      const body = await resp.json();
+      return {
+        supervisor: process.env.YUKI_SUPERVISOR ?? null,
+        supervisorToken: process.env.YUKI_SUPERVISOR_TOKEN ?? null,
+        nodeUseEnvProxy: process.env.NODE_USE_ENV_PROXY ?? null,
+        body,
+      };
+    });
+  },
+};
+`,
+    );
+
+    const host = await launchStandaloneBloodHost({
+      dataDir,
+      bloodServerBin: binary,
+      forwardSignals: false,
+      env: {
+        ...process.env,
+        HTTP_PROXY: proxyUrl,
+        HTTPS_PROXY: proxyUrl,
+        http_proxy: proxyUrl,
+        https_proxy: proxyUrl,
+        ALL_PROXY: undefined,
+        all_proxy: undefined,
+        NODE_USE_ENV_PROXY: undefined,
+        NO_PROXY: "",
+        no_proxy: "",
+        YUKI_SUPERVISOR: "http://127.0.0.1:19999",
+        YUKI_SUPERVISOR_TOKEN: "secret-supervisor-token-must-be-stripped",
+      },
+    });
+    onTestFinished(async () => {
+      await host.stop();
+    });
+
+    const conn = client(host.wsUrl);
+    onTestFinished(() => {
+      conn.wire.close();
+    });
+    await conn.ready;
+
+    // 1. Verify Blood worker strips YUKI_SUPERVISOR* AND sets NODE_USE_ENV_PROXY=1 so fetch() honors HTTP_PROXY!
+    await conn.wire.call("plugins", "setEnabled", {
+      pluginId: "ext.envprobe",
+      enabled: true,
+    });
+    await vi.waitFor(() => {
+      expect(conn.state().ops).toContain("envProbe.check");
+    });
+    const probeRes = await conn.wire.call("envProbe", "check", {});
+    expect(probeRes).toMatchObject({
+      supervisor: null,
+      supervisorToken: null,
+      nodeUseEnvProxy: "1",
+      body: {
+        proxied: true,
+        path: "/api/v2/spot/market/tickers",
+      },
+    });
+    expect(
+      proxiedTargets.some((t) => t.includes("bitget-proxy-test.invalid")),
+    ).toBe(true);
+
+    // 2. Enable yuki.market-watch + ext.one -> trigger ext.one SIGKILL crash -> verify ext.one stays disabled
+    //    while surviving yuki.market-watch automatically restores and serves marketWatch.watch again!
+    await conn.wire.call("plugins", "setEnabled", {
+      pluginId: "yuki.market-watch",
+      enabled: true,
+    });
+    await conn.wire.call("plugins", "setEnabled", {
+      pluginId: "ext.one",
+      enabled: true,
+    });
+    await vi.waitFor(() => {
+      expect(conn.state().ops).toContain("marketWatch.watch");
+      expect(conn.state().ops).toContain("streamProbe.watch");
+    });
+
+    await conn.wire.call("streamProbe", "crash");
+    await vi.waitFor(() => {
+      expect(conn.state().ops).not.toContain("streamProbe.watch");
+    });
+    // Within ~2s backoff, healthy sibling yuki.market-watch auto-restores while ext.one stays disabled!
+    await vi.waitFor(
+      () => {
+        expect(conn.state().ops).toContain("marketWatch.watch");
+      },
+      { timeout: 8000 },
+    );
+    expect(conn.state().ops).not.toContain("streamProbe.watch");
+    await expect(
+      conn.wire.call("marketWatch", "watch", { symbols: [] }),
+    ).resolves.toEqual({ ok: true });
   },
   30_000,
 );

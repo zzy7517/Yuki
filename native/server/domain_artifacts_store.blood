@@ -227,20 +227,14 @@ priv fn art_dom_write(
 
     let capabilities_json = match spec.capabilities_json {
         .Some(cj) => {
-            if kind != "html" && cj != "[]" && !cj.is_empty() {
+            let validated = match art_dom_parse_and_validate_caps(cj) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(.Err { message: msg, problem_code: .Some("bad_args") }),
+            }
+            if kind != "html" && !validated.is_empty() {
                 return .Err(.Err { message: "files and supported capabilities require an HTML artifact", problem_code: .Some("bad_args") })
             }
-            let raw_caps = art_dom_parse_str_list(cj)
-            let uniq: Vec<str> = []
-            for i in 0..raw_caps.len() {
-                if !host_vec_contains_str(uniq, raw_caps[i]) { uniq.push(raw_caps[i].clone()) }
-            }
-            for i in 0..uniq.len() {
-                for j in (i + 1)..uniq.len() {
-                    if uniq[j] < uniq[i] { let t = uniq[i].clone(); uniq[i] = uniq[j].clone(); uniq[j] = t }
-                }
-            }
-            host_json_encode_str_array(uniq)
+            host_json_encode_str_array(validated)
         },
         .None => match companion_src_ver {
             .Some(sv) => sv.capabilities_json.clone(),
@@ -421,7 +415,7 @@ priv fn art_dom_write(
                     break
                 }
             }
-            if found_c.is_none() {
+            if found_c.is_none() && host_vec_contains_str(comp_paths, comp_path) {
                 if companion_src_ver is .Some(sv) {
                     if art_dom_read_safe_file(data_dir, "artifacts/${sv.artifact_id}/v${sv.version}/$comp_path", ART_DOM_MAX_TEXT_BYTES) is .Ok(cb) {
                         found_c = .Some(cb.into_str_lossy())
@@ -721,6 +715,98 @@ priv fn art_dom_write(
     let sidecar_detail = art_dom_encode_detail(final_row, versions)
     art_dom_write_meta_sidecar(data_dir, final_row.id, sidecar_detail)
     .Ok((final_row, versions, new_ver, false))
+}
+
+// ============================================================================
+// Periodic Retention & Orphaned `.staging` Cleanup Sweep (`index.ts:1836-1881`)
+// ============================================================================
+
+pub const ART_DOM_STAGING_TTL_MS: i64 = 24 * 60 * 60 * 1000
+pub const ART_DOM_DELETED_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000
+
+/// Sweeps soft-deleted artifacts older than `deleted_ttl_ms` (re-checking `deleted_at` inside
+/// a write transaction and deleting disk directories ONLY when `changes() > 0` so concurrently
+/// restored artifacts are never wiped) and removes stale `.staging/` entries older than
+/// `staging_ttl_ms`. Returns the number of expired artifacts permanently removed.
+pub fn domain_artifacts_sweep_with_ttl(
+    db: SqliteDb,
+    data_dir: str,
+    now_ms: i64,
+    staging_ttl_ms: i64,
+    deleted_ttl_ms: i64,
+) -> u64 needs { SqliteFfi, std.sys.Fs } {
+    let eff_staging_ttl = if staging_ttl_ms < 0i64 { 0i64 } else { staging_ttl_ms }
+    let eff_deleted_ttl = if deleted_ttl_ms < 0i64 { 0i64 } else { deleted_ttl_ms }
+    let staging_cut_ms = now_ms - eff_staging_ttl
+    let deleted_cut_ms = now_ms - eff_deleted_ttl
+    let arts_root = std.path.join(data_dir, "artifacts")
+    let cleaned: u64 = 0u64
+
+    let expired_ids: Vec<str> = match try {
+        let s = db.prepare("SELECT id FROM artifact WHERE deleted_at IS NOT NULL AND deleted_at < ?1;")?
+        defer s.finalize_quiet()
+        s.bind_i64(1, deleted_cut_ms)?
+        let out: Vec<str> = []
+        while s.step()? is .Row {
+            out.push(s.column_text(0)?)
+        }
+        out
+    } {
+        .Ok(ids) => ids,
+        .Err(_) => [],
+    }
+
+    for i in 0..expired_ids.len() {
+        let aid = expired_ids[i]
+        if !art_dom_is_safe_id(aid) { continue }
+        let removed_rows: i64 = match try {
+            db.with_transaction() {
+                let del = db.prepare("DELETE FROM artifact WHERE id = ?1 AND deleted_at IS NOT NULL AND deleted_at < ?2;")?
+                defer del.finalize_quiet()
+                del.bind_text(1, aid)?
+                del.bind_i64(2, deleted_cut_ms)?
+                let _ = del.step()?
+                db.query_i64("SELECT changes();")?
+            }?
+        } {
+            .Ok(n) => n,
+            .Err(_) => 0i64,
+        }
+        if removed_rows > 0i64 {
+            let art_dir = std.path.join(arts_root, aid)
+            if (try std.sys.Fs.lstat(art_dir)) is .Ok(st) && (st.kind is .Dir) {
+                art_dom_rm_tree_quiet(art_dir)
+            }
+            cleaned += 1u64
+        }
+    }
+
+    let staging_dir = std.path.join(arts_root, ".staging")
+    if (try std.sys.Fs.lstat(staging_dir)) is .Ok(st) && (st.kind is .Dir) {
+        if (try std.sys.Fs.list(staging_dir)) is .Ok(entries) {
+            for i in 0..entries.len() {
+                let name = entries[i].name
+                if name.is_empty() || name == "." || name == ".." { continue }
+                let full = std.path.join(staging_dir, name)
+                if (try std.sys.Fs.lstat(full)) is .Ok(est) {
+                    let mtime_ms = est.modified.ns / 1_000_000i64
+                    if mtime_ms < staging_cut_ms {
+                        art_dom_rm_tree_quiet(full)
+                    }
+                }
+            }
+        }
+    }
+    cleaned
+}
+
+/// Default periodic sweep using canonical 24h `.staging` TTL and 7d soft-delete retention.
+pub fn domain_artifacts_sweep(
+    db: SqliteDb,
+    data_dir: str,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi, std.sys.Fs } {
+    domain_artifacts_sweep_with_ttl(db, data_dir, now_ms, ART_DOM_STAGING_TTL_MS, ART_DOM_DELETED_TTL_MS)
 }
 
 // ============================================================================
@@ -1032,7 +1118,7 @@ priv fn art_dom_derive_message_title(text: str, kind: str) -> str {
             if heading.len() > 60 {
                 let hb = std.bytes.Bytes.with_capacity(60)
                 for j in 0u64..60u64 { hb.push_byte(heading.byte(j)) }
-                let cut = art_dom_trim_incomplete_utf8(hb.view_of())
+                let cut = host_utf8_complete_prefix_len(hb.view_of())
                 return "${heading[0..cut].trim()}..."
             }
             return heading.clone()

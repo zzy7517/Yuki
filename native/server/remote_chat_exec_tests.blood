@@ -20,7 +20,7 @@ namespace yuki_server
 // ============================================================================
 
 test "P0 remote chat/task/schedule fail closed on offline & identity-mismatch without local fallback" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
             return
@@ -242,7 +242,7 @@ test "P0 remote chat/task/schedule fail closed on offline & identity-mismatch wi
 }
 
 test "P0 remote DriverEvent decode & queued reply restoration for UUID primary and online remote SSH" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
             return
@@ -335,7 +335,7 @@ test "P0 remote DriverEvent decode & queued reply restoration for UUID primary a
 }
 
 test "P0 remote launch resolution (zero local data_dir leak), answerInput connGen rebuild, and pending_events preservation" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let remote_root = "/home/dev/.yuki-remote"
         let remote_bin = "/home/dev/.yuki-remote/versions/current/yuki-server"
         let spec = HostRemoteSshSpec {

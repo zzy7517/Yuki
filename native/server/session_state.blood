@@ -338,6 +338,9 @@ pub struct SessionEngine {
     pub supports_goal: bool
     pub subagent_calls: Map<str, str>
     pub subagent_pending_spawns: Map<str, str>
+    pub plan_tasks: Vec<SessionPlanTask> = []
+    pub turn_first_output_ms: Option<i64> = .None
+    pub turn_finished_ms: Option<i64> = .None
     priv dedupe_order: Vec<str>
     priv dedupe_ops: Map<str, str>
     priv next_turn_seq: u64
@@ -580,6 +583,8 @@ pub fn SessionEngine.begin_turn(
     eng.fold = .Some(move fold)
     eng.active_turn_id = .Some(tid.clone())
     eng.stopping_turn_id = .None
+    eng.turn_first_output_ms = .None
+    eng.turn_finished_ms = .None
     eng.phase = .Running
     eng.idle_since_ms = .None
     eng.context.start_run(tid)
@@ -979,6 +984,11 @@ pub fn SessionEngine.ingest_event(
     // Handle root lifecycle / interactive approval / context events (only after monotonic seq check).
     if filtered.agent_path.is_empty() {
         match filtered.kind {
+            .TextDelta { .. } | .ImageDelta { .. } | .Reasoning { .. } | .ToolCallStarted { .. } => {
+                if eng.turn_first_output_ms.is_none() {
+                    eng.turn_first_output_ms = .Some(filtered.received_at_ms)
+                }
+            },
             .AppRequest { request_id, kind, summary } => {
                 let _ = eng.register_approval(request_id, kind, summary, filtered.received_at_ms)
             },
@@ -988,6 +998,7 @@ pub fn SessionEngine.ingest_event(
             .ModelChanged { model } => {
                 if !model.is_empty() && model != eng.context.reading.model {
                     let _ = eng.context.remodel(model, filtered.received_at_ms)
+                    eng.context.dirty_for_save = true
                 }
             },
             .Usage { context, .. } => {
@@ -999,6 +1010,7 @@ pub fn SessionEngine.ingest_event(
                 } else {
                     let _ = eng.context.compact_now(filtered.received_at_ms)
                 }
+                eng.context.dirty_for_save = true
             },
             .CompactionEnded { completed } => {
                 if eng.context.active_run_id.is_some() {
@@ -1008,9 +1020,11 @@ pub fn SessionEngine.ingest_event(
                     }
                 } else if completed {
                     let _ = eng.context.compact_now(filtered.received_at_ms)
+                    eng.context.dirty_for_save = true
                 }
             },
             .Exited { code, reason } => {
+                eng.turn_finished_ms = .Some(filtered.received_at_ms)
                 let cur_fold = std.mem.take(mut eng.fold)
                 if cur_fold is .Some(f) {
                     let prev_s = f.last_seen_seq ?? -1
@@ -1032,6 +1046,7 @@ pub fn SessionEngine.ingest_event(
                 return .Ok
             },
             .TurnEnded { end, .. } => {
+                eng.turn_finished_ms = .Some(filtered.received_at_ms)
                 let cur_fold = std.mem.take(mut eng.fold)
                 if cur_fold is .Some(f) {
                     let prev_s = f.last_seen_seq ?? -1
@@ -1270,6 +1285,11 @@ pub fn SessionEngine.on_driver_event(
         },
         .ToolCallStarted { call_id, name, raw_input } => {
             eng.context.see_claude_boundary()
+            if (name == "TodoWrite" || name == "todo_write") && !raw_input.is_empty() {
+                if session_parse_plan_tasks(raw_input) is .Some(parsed_plan) {
+                    eng.plan_tasks = parsed_plan
+                }
+            }
             let red_in = session_redact_json_value(raw_input)
             if eng.children.observe_acp_tool(AcpToolObserveEvent {
                 root_session_id: root_nid.clone(), tool_name: name.clone(), call_id: call_id.clone(),
@@ -1298,7 +1318,7 @@ pub fn SessionEngine.on_driver_event(
                 span_id: eng.active_turn_id.clone(),
                 seq,
                 received_at_ms: at_ms,
-                kind: .ToolCallInputDelta { call_id: call_id.clone(), delta: delta.clone() },
+                kind: .ToolCallInput { call_id: call_id.clone(), input: delta.clone() },
             }
             (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
         },
@@ -1306,6 +1326,11 @@ pub fn SessionEngine.on_driver_event(
             let (tname, tinput) = match eng.fold {
                 .Some(f) => f.pending_call_info(call_id) ?? ("", "{}"),
                 .None => ("", "{}"),
+            }
+            if (tname == "TodoWrite" || tname == "todo_write") && !tinput.is_empty() {
+                if session_parse_plan_tasks(tinput) is .Some(parsed_plan) {
+                    eng.plan_tasks = parsed_plan
+                }
             }
             if !tname.is_empty() && eng.children.observe_acp_tool(AcpToolObserveEvent {
                 root_session_id: root_nid.clone(), tool_name: tname, call_id: call_id.clone(),
@@ -1361,6 +1386,24 @@ pub fn SessionEngine.on_driver_event(
                 },
             }
             (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+        },
+        .Signal { name, data } if name == "agent_image" => {
+            let cur = std.json.Cursor.new(data)
+            let img_data = acp_json_opt_str(cur, "data") ?? ""
+            if img_data.is_empty() {
+                (.Ok, false, .None, .None)
+            } else {
+                let mime = acp_json_opt_str(cur, "mimeType") ?? "image/png"
+                let sev = SessionEvent {
+                    session_id: root_nid,
+                    agent_path: [],
+                    span_id: eng.active_turn_id.clone(),
+                    seq,
+                    received_at_ms: at_ms,
+                    kind: .ImageDelta { mime_type: mime, data: img_data, message_id: .None },
+                }
+                (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+            }
         },
         .Metered { totals, meter, .. } => {
             let sev = SessionEvent {
@@ -1497,6 +1540,12 @@ pub fn SessionEngine.on_driver_event(
                 let dirty = session_apply_lody_subagent_signal(mut eng.children, root_nid, name, data, seq, at_ms)
                 return (.Ok, dirty, .None, .None)
             }
+            if name == "plan" {
+                if session_parse_plan_tasks(data) is .Some(parsed_plan) {
+                    eng.plan_tasks = parsed_plan
+                }
+                return (.Ok, false, .None, .None)
+            }
             if name == "image_block" {
                 let cur = std.json.Cursor.new(data)
                 let mime = acp_json_opt_str(cur, "mimeType") ?? "image/png"
@@ -1527,6 +1576,39 @@ pub fn SessionEngine.on_driver_event(
         },
         _ => (.Ok, false, .None, .None),
     }
+}
+
+priv fn session_parse_plan_tasks(raw: str) -> Option<Vec<SessionPlanTask>> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let bytes = host_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    let arr_opt: Option<std.json.Cursor> = match acp_json_kind_or_null(doc) {
+        .Array => .Some(doc),
+        .Object => match acp_json_opt_field(doc, "entries") {
+            .Some(e) if acp_json_kind_or_null(e) == .Array => .Some(e),
+            _ => match acp_json_opt_field(doc, "todos") {
+                .Some(t) if acp_json_kind_or_null(t) == .Array => .Some(t),
+                _ => .None,
+            },
+        },
+        _ => .None,
+    }
+    let .Some(arr) = arr_opt else { return .None }
+    let out: Vec<SessionPlanTask> = []
+    let it = arr
+    let idx: u64 = 0u64
+    while acp_json_next_elem(mut it) is .Some(el) {
+        if acp_json_kind_or_null(el) != .Object { continue }
+        let content = (acp_json_opt_str(el, "content") ?? (acp_json_opt_str(el, "title") ?? "")).trim()
+        if content.is_empty() { continue }
+        idx += 1u64
+        let id = acp_json_opt_str(el, "id") ?? "plan-$idx"
+        let status = acp_json_opt_str(el, "status") ?? "pending"
+        out.push(SessionPlanTask { id, content, status })
+    }
+    .Some(out)
 }
 
 /// Finishes the active turn in `SessionEngine` and returns the final `SessionCommitBatch`

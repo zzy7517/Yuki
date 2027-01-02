@@ -814,3 +814,82 @@ test "M-088 subsystem hardening: explicit empty envPairs never inherits host env
         assert !std.sys.Fs.exists(sentinel)?
     }
 }
+
+test "W3C-3 regression: rustAcceleration rollback traversal guard & primary UUID resolve, plus SSH terminal open gating (#29 #12/#13/#14/#17)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c3-reg")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 5000)
+
+        // 1. `rustAcceleration.rollback` rejects path traversal (`../`) with `invalid_version` (#29 #12)!
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('prim-uuid-99', 'primary', 'local', 'online', 100);
+             INSERT INTO project (id, project_mode, machine_id, name, kind, rust_acceleration, created_at, updated_at)
+               VALUES ('p-rust-1', 'local', 'prim-uuid-99', 'RustApp', 'project', 'inherit', 100, 100);
+             INSERT INTO setting (key, value, updated_at)
+               VALUES ('rustAcceleration.host.prim-uuid-99', 'true', 100);",
+        )?
+        let r_trav = domain_rust_acceleration_dispatch(
+            db, rt, "rustAcceleration", "rollback",
+            "{\"version\":\"../../../bin/sh\"}", caller, 200i64,
+        )
+        assert r_trav is .Some(.Err { problem_code: .Some("invalid_version"), .. })
+
+        // 2. `domain_rust_resolve_for_project` normalizes `"primary"` -> `prim-uuid-99` BEFORE lookups (#29 #13)!
+        let resolved = domain_rust_resolve_for_project(db, rt, "p-rust-1", .Some("primary"))
+        assert resolved.desired
+
+        // 3. SSH terminal input/resize checks `rec.open` instead of rejecting after `ssh_conn_gen` bump (#29 #17a, PM 083)!
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at)
+               VALUES ('m-ssh-1', 'ssh', 'box', 'online', 100);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at)
+               VALUES ('ssh-h1', 'm-ssh-1', 'box', '127.0.0.1', 22, 'dev', 'manual', 100, 100);
+             INSERT INTO ssh_connection (host_id, status, at)
+               VALUES ('ssh-h1', 'connected', 200);
+             INSERT INTO ssh_host_runtime (host_id, conn_gen, updated_at)
+               VALUES ('ssh-h1', 2, 200);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d-ssh-1', 'm-ssh-1', '/srv/box', 0, 100, 100);
+             INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p-ssh-1', 'local', 'm-ssh-1', 'BoxProj', 'project', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-ssh-1', 'd-ssh-1', 0);
+             INSERT INTO task (id, project_id, machine_id, title, description, status, workspace_mode, created_at, updated_at)
+               VALUES ('t-ssh-term', 'p-ssh-1', 'm-ssh-1', 'SSH Term Task', '', 'in_progress', 'local', 100, 100);",
+        )?
+        let term_scope = dws_make_scope(DwsScopeParts {
+            owner_kind: "task",
+            owner_id: "t-ssh-term",
+            directory_id: "d-ssh-1",
+            machine_id: "m-ssh-1",
+        })
+        dterm_insert(db, DtermRecord {
+            terminal_id: "term-ssh-gen1",
+            scope: term_scope,
+            machine_id: "m-ssh-1",
+            kind: "ssh",
+            cwd: "/srv/box",
+            cols: 80i64,
+            rows: 24i64,
+            started_at: 100i64,
+            open: true,
+            exit_code: .None,
+            ring_text: "",
+            ring_end: 0u64,
+            ssh_host_id: .Some("ssh-h1"),
+            ssh_conn_gen: 1u64,
+        })?
+        // Empty input returns `{ok:true}` ONLY when not falsely rejected by stale `ssh_conn_gen`!
+        let r_in = domain_terminal_dispatch(
+            db, mut rt, "taskWorkspace", "terminalInput",
+            "{\"taskId\":\"t-ssh-term\",\"directoryId\":\"d-ssh-1\",\"terminalId\":\"term-ssh-gen1\",\"data\":\"\"}",
+            caller, 300i64,
+        )
+        assert r_in is .Some(.Ok { result_json: "{\"ok\":true}", .. })
+    }
+}

@@ -439,6 +439,13 @@ priv fn driver_event_to_session_event(eng: SessionEngine, ev: DriverEvent, ring_
                 percent: .None,
             }),
         },
+        .Signal { name, data } if name == "agent_image" => {
+            let cur = std.json.Cursor.new(data)
+            let img_data = acp_json_opt_str(cur, "data") ?? ""
+            if img_data.is_empty() { return .None }
+            let mime = acp_json_opt_str(cur, "mimeType") ?? "image/png"
+            .ImageDelta { mime_type: mime, data: img_data, message_id: .None }
+        },
         .Signal { .. } | .SteerApplied { .. } => return .None,
         .Metered { totals, meter, .. } => .Metered { totals, meter: meter.clone() },
         .UsageReported { input, output, cache_read, cache_write, reasoning } => .Usage {
@@ -554,6 +561,7 @@ pub struct ApprovalNotifyPayload {
     pub call_id: str
     pub title: str
     pub form: Option<str>
+    pub options_json: Option<str> = .None
 }
 
 pub fn approval_request_notify_json(p: ApprovalNotifyPayload) -> str {
@@ -568,6 +576,7 @@ pub fn approval_request_notify_json(p: ApprovalNotifyPayload) -> str {
     w.field_str("callId", p.call_id)
     w.field_str("title", p.title)
     if p.form is .Some(form) { w.field_raw("form",form) ?? () }
+    if p.options_json is .Some(opts) && !opts.is_empty() { w.field_raw("options", opts) ?? () }
     w.end_object()
     w.finish()
 }
@@ -1308,6 +1317,17 @@ pub fn broker_ingest_driver_events(
             },
             .AppRequest { turn_id, request_id, kind, call_id, title, raw_payload } => {
                 session.pending_requests.insert(request_id.clone(), rec_json)
+                let opts_json: Option<str> = if kind != "input" && !raw_payload.is_empty() {
+                    let rb = host_str_bytes(raw_payload)
+                    let rcur = std.json.Cursor.new(rb.view_of())
+                    match try rcur.next_doc() {
+                        .Ok(.Some(rdoc)) => match acp_json_opt_field(rdoc, "options") {
+                            .Some(oc) if acp_json_kind_or_null(oc) == .Array => .Some(ext_raw(oc)),
+                            _ => .None,
+                        },
+                        _ => .None,
+                    }
+                } else { .None }
                 let note = approval_request_notify_json(ApprovalNotifyPayload {
                     conn_gen,
                     host_id: host_id.clone(),
@@ -1318,6 +1338,7 @@ pub fn broker_ingest_driver_events(
                     call_id: call_id.clone(),
                     title: title.clone(),
                     form: if kind == "input" { .Some(raw_payload.clone()) } else { .None },
+                    options_json: opts_json,
                 })
                 approvals_to_notify.push((conn_gen, note))
             },

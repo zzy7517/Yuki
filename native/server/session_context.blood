@@ -520,7 +520,7 @@ pub fn SessionContextReason.host_str(r: SessionContextReason) -> Option<str> {
         .Compacted => .Some("compacted"),
         .ModelChanged => .Some("model"),
         .Inconsistent => .Some("inconsistent"),
-        .NativeSession => .Some("unverified"),
+        .NativeSession => .Some("nativeSession"),
     }
 }
 
@@ -671,6 +671,8 @@ pub fn session_context_reason_from_db(raw: Option<str>) -> SessionContextReason 
             .ModelChanged
         } else if r == "inconsistent" {
             .Inconsistent
+        } else if r == "nativeSession" || r == "unverified" {
+            .NativeSession
         } else {
             .NativeSession
         },
@@ -968,6 +970,7 @@ pub fn session_is_gone_error(err_msg: str) -> bool {
         || lower.contains("broken pipe")
         || lower.contains("backend closed")
         || lower.contains("already exited")
+        || lower.contains("remote bridge closed")
 }
 
 /// Inline instructions fallback when a driver refuses `appendSystemPrompt` (`turns.ts` `withInstructions`).

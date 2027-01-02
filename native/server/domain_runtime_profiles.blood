@@ -144,6 +144,23 @@ priv fn rp_env_key_for_runtime(runtime: str) -> Option<str> {
     .None
 }
 
+priv fn rp_push_isolated_safe_env(mut out: Vec<str>, include_cli_overrides: bool) needs { std.sys.Env } {
+    out.push("PATH=${ac_augmented_path_env()}")
+    for name in [
+        "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    ] {
+        if std.sys.Env.var(name) is .Some(v) { out.push("$name=$v") }
+    }
+    if include_cli_overrides {
+        for name in ["CODEX_PATH", "CLAUDE_CODE_EXECUTABLE"] {
+            if std.sys.Env.var(name) is .Some(v) { out.push("$name=$v") }
+        }
+    }
+}
+
 // Both quota probes and prompt turns must use the selected account or refuse to launch.
 // Verify only profile-relative components below `data_dir` via `lstat` so macOS `/var -> /private/var`
 // or a symlinked parent above `data_dir` still works while symlinks inside `agent-profiles/` fail closed.
@@ -163,9 +180,7 @@ priv fn rp_adapter_env(data_dir: str, runtime: str, id: str) -> Option<Vec<str>>
         "XDG_CACHE_HOME=$cache",
         "YUKI_PROFILE_ID=$id",
     ]
-    for name in ["HOME", "PATH", "LANG", "TMPDIR", "CODEX_PATH", "CLAUDE_CODE_EXECUTABLE"] {
-        if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") }
-    }
+    rp_push_isolated_safe_env(mut env, true)
     .Some(env)
 }
 
@@ -194,24 +209,24 @@ pub fn domain_runtime_profiles_exec_env(
                 "XDG_CACHE_HOME=$cache",
                 "YUKI_PROFILE_ID=$id",
             ]
-            for name in ["HOME", "PATH", "LANG", "TMPDIR"] {
-                if std.sys.Env.var(name) is .Some(v) { out.push("$name=$v") }
-            }
+            rp_push_isolated_safe_env(mut out, false)
             out
         },
         .None => {
-            let base = domain_upgrade_sanitized_child_env()
-            let out: Vec<str> = Vec.with_capacity(base.len() + 2)
+            let base = host_sanitized_child_env()
+            let out: Vec<str> = Vec.with_capacity(base.len() + 3)
             for i in 0..base.len() {
                 let entry = base[i]
                 if entry.starts_with("YUKI_PROFILE_ID=")
                     || entry.starts_with("CODEX_PATH=")
                     || entry.starts_with("CLAUDE_CODE_EXECUTABLE=")
+                    || entry.starts_with("PATH=")
                 {
                     continue
                 }
                 out.push(entry.clone())
             }
+            out.push("PATH=${ac_augmented_path_env()}")
             out
         },
     }
@@ -378,7 +393,7 @@ priv fn rp_validate_label(
             problem_code: .Some("label_required"),
         })
     }
-    if label.len() > RUNTIME_PROFILE_MAX_LABEL_LEN {
+    if host_utf16_len(label) > RUNTIME_PROFILE_MAX_LABEL_LEN {
         return .Err(.Err {
             message: "Account name must be at most 64 characters.",
             problem_code: .Some("label_long"),
@@ -605,7 +620,7 @@ priv fn rp_handle_update(
     rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let profile_id = match host_json_opt_str_checked(doc, "profileId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "runtimeProfiles.update requires profileId", problem_code: .Some("invalid_args") },
@@ -704,7 +719,7 @@ priv fn rp_handle_update(
     }
 
     if shared_opt.is_some() && !is_primary {
-        rp_sync_remote_schedules_quiet(db, rt, current.machine_id)
+        rp_sync_remote_schedules_quiet(db, rt, current.machine_id, now_ms)
     }
 
     let updated = match try rp_get_living(db, current.id) {
@@ -933,25 +948,34 @@ priv fn rp_handle_delete(
         .Ok(b) => b,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if !is_primary {
+    let guard_opt: Option<DschedRemoteGuardHandle> = if !is_primary {
         if da_check_machine_online(db, rt, record.machine_id) is .Err(e) {
             return e
         }
-        if rp_check_remote_schedule_guard(db, rt, record) is .Err(e) {
-            return e
+        match rp_open_remote_schedule_guard(db, rt, record, now_ms) {
+            .Ok(g) => move g,
+            .Err(e) => return e,
         }
+    } else {
+        .None
     }
 
     let precheck: Result<Vec<str>, HostApiCallResult> = match (try db.with_transaction() {
         rp_delete_precheck_tx(db, rt, profile_id, now_ms)?
     }) {
         .Ok(r) => r,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        .Err(err) => {
+            match move guard_opt { .Some(g) => dsched_remote_guard_release_and_close(move g), .None => () }
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        },
     }
 
     let bound_ids = match precheck {
         .Ok(ids) => ids,
-        .Err(reply) => return reply,
+        .Err(reply) => {
+            match move guard_opt { .Some(g) => dsched_remote_guard_release_and_close(move g), .None => () }
+            return reply
+        },
     }
 
     for i in 0..bound_ids.len() {
@@ -959,6 +983,7 @@ priv fn rp_handle_delete(
     }
 
     let credentials_cleared = false
+    let removed_dir = false
     let cleanup_status = "unverified"
     if is_primary {
         // Cancel any active interactive login tickets for this profile before running native logout.
@@ -967,7 +992,7 @@ priv fn rp_handle_delete(
         credentials_cleared = logout_status == "cleared"
         cleanup_status = logout_status.clone()
         if credentials_cleared || force {
-            let removed_dir = rp_remove_local_dir(rt.subs.data_dir, record.runtime, record.id)
+            removed_dir = rp_remove_local_dir(rt.subs.data_dir, record.runtime, record.id)
             if !removed_dir {
                 credentials_cleared = false
                 cleanup_status = "failed"
@@ -977,15 +1002,19 @@ priv fn rp_handle_delete(
         match rp_remote_profile_remove(db, rt, record.machine_id, record.runtime, record.id, force) {
             .Ok((cleared, st)) => {
                 credentials_cleared = cleared
-                cleanup_status = st
+                cleanup_status = st.clone()
+                removed_dir = cleared || (force && st != "failed")
             },
-            .Err(e) => return e,
+            .Err(e) => {
+                match move guard_opt { .Some(g) => dsched_remote_guard_release_and_close(move g), .None => () }
+                return e
+            },
         }
     }
 
     let finalize_res = try {
         db.with_transaction() {
-            if credentials_cleared || force {
+            if removed_dir {
                 let stmt = db.prepare(
                     "UPDATE runtime_profile
                      SET deleted_at = ?1, deleting_at = NULL, cleanup_status = ?2, updated_at = ?1
@@ -1011,7 +1040,19 @@ priv fn rp_handle_delete(
         }?
     }
     if finalize_res is .Err(err) {
+        match move guard_opt { .Some(g) => dsched_remote_guard_release_and_close(move g), .None => () }
         return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    match move guard_opt {
+        .Some(g) => {
+            if removed_dir {
+                let _ = dsched_remote_guard_apply_and_close(move g)
+            } else {
+                dsched_remote_guard_release_and_close(move g)
+            }
+        },
+        .None => (),
     }
 
     if (try mcli_get_selected_profile(db, record.machine_id, record.runtime)) is .Ok(.Some(sel)) && sel == record.id {
@@ -1021,7 +1062,7 @@ priv fn rp_handle_delete(
     }
     da_invalidate_subscription_cache(db, record.machine_id, record.runtime, .Some(record.id.clone()), now_ms)
     if !is_primary {
-        rp_sync_remote_schedules_quiet(db, rt, record.machine_id)
+        rp_sync_remote_schedules_quiet(db, rt, record.machine_id, now_ms)
     }
 
     let w = std.json.Writer.with_capacity(144)
@@ -1403,7 +1444,8 @@ priv fn rp_handle_test_connection(
             problem_code: .Some("profile_storage_error"),
         }
     }
-    let (code, stdout_raw, stderr_raw) = match mcli_run_cli_probe(bin_path, ["auth", "status"], env_pairs) {
+    let status_args = da_native_auth_status_args(runtime)
+    let (code, stdout_raw, stderr_raw) = match mcli_run_cli_probe(bin_path, status_args, env_pairs) {
         .Ok(o) => o,
         .Err((ec, em)) => {
             match try mcli_save_probe_status(
@@ -1420,30 +1462,11 @@ priv fn rp_handle_test_connection(
         },
     }
 
-    let trimmed_out = stdout_raw.trim()
-    let parsed_status: Option<str> = .None
-    let account_hint: Option<str> = .None
-    let probe_detail: Option<str> = .None
-    if !trimmed_out.is_empty() && trimmed_out.byte(0) == '{' {
-        let b = host_str_bytes(trimmed_out)
-        let c = std.json.Cursor.new(b.view_of())
-        if (try c.next_doc()) is .Ok(.Some(jdoc)) {
-            parsed_status = acp_json_opt_str(jdoc, "status")
-            account_hint = acp_json_opt_str(jdoc, "account")
-            probe_detail = acp_json_opt_str(jdoc, "detail")
-        }
-    }
-    let combined_lower = host_ascii_lower("$trimmed_out ${stderr_raw.trim()}")
-    let next_state = if parsed_status == .Some("needs_login")
-        || parsed_status == .Some("logged_out")
-        || code == 2u8
-        || combined_lower.contains("needs_login")
-        || combined_lower.contains("not logged in")
-        || combined_lower.contains("login required")
-    {
-        "needs_login"
-    } else if code == 0u8 && (parsed_status.is_none() || parsed_status == .Some("ready") || parsed_status == .Some("ok")) {
+    let (auth_kind, account_hint, _, _, probe_detail) = da_classify_auth_probe_failure(code, stdout_raw, stderr_raw)
+    let next_state = if auth_kind == "logged_in" {
         "ready"
+    } else if auth_kind == "logged_out" {
+        "needs_login"
     } else {
         "failed"
     }
@@ -1499,7 +1522,7 @@ priv fn rp_handle_test_connection(
 
 priv fn rp_handle_query_quota(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs {
@@ -1551,28 +1574,38 @@ priv fn rp_handle_query_quota(
             problem_code: .Some("profile_storage_error"),
         }
     }
-    let (code, stdout_raw, stderr_raw) = match mcli_run_cli_probe(bin_path, ["quota", "--json"], env_pairs) {
+    // Verify real CLI auth status + read subscription usage cache (never invoke nonexistent `<cli> quota --json`).
+    let status_args = da_native_auth_status_args(runtime)
+    let (code, stdout_raw, stderr_raw) = match mcli_run_cli_probe(bin_path, status_args, env_pairs) {
         .Ok(o) => o,
         .Err((ec, em)) => return .Err { message: em, problem_code: .Some(ec) },
     }
-    let trimmed_out = stdout_raw.trim()
-    let status = if code == 2u8 { "needs_login" } else if code == 0u8 { "ok" } else { "failed" }
-    let plan: Option<str> = .None
-    let account_hint: Option<str> = .None
+    let (auth_kind, account_hint, auth_plan, _, auth_detail) = da_classify_auth_probe_failure(code, stdout_raw, stderr_raw)
+    let status = if auth_kind == "logged_out" { "needs_login" } else if auth_kind == "logged_in" { "ok" } else { "failed" }
+    let plan: Option<str> = auth_plan
     let pools_json = "[]"
-    let detail: Option<str> = if code != 0u8 && !stderr_raw.trim().is_empty() { .Some(stderr_raw.trim()) } else { .None }
-    if !trimmed_out.is_empty() && trimmed_out.byte(0) == '{' {
-        let b = host_str_bytes(trimmed_out)
-        let c = std.json.Cursor.new(b.view_of())
-        if (try c.next_doc()) is .Ok(.Some(jdoc)) {
-            if acp_json_opt_str(jdoc, "status") is .Some(st) { status = st }
-            plan = acp_json_opt_str(jdoc, "plan")
-            account_hint = acp_json_opt_str(jdoc, "account")
-            if acp_json_opt_str(jdoc, "detail") is .Some(d) { detail = .Some(d) }
-            if acp_json_opt_field(jdoc, "pools") is .Some(pf) {
-                let raw_pools = acp_cursor_raw_str(pf) ?? "[]"
-                if !raw_pools.is_empty() { pools_json = raw_pools }
-            }
+    let detail: Option<str> = auth_detail
+    if auth_kind != "logged_out" {
+        match da_lookup_subscription_usage(db, machine_id, runtime, profile_id) {
+            .Some(sub) => {
+                if sub.status == "ok" || sub.status == "available" {
+                    status = "ok"
+                    if sub.plan is .Some(sp) { plan = .Some(sp) }
+                    pools_json = sub.pools_json
+                    detail = .None
+                } else if sub.status == "unauthenticated" || sub.reason == .Some("needs_login") || sub.reason == .Some("not_logged_in") {
+                    status = "needs_login"
+                    if sub.reason is .Some(r) { detail = .Some(r) }
+                } else if sub.status == "unavailable" || sub.status == "failed" || sub.status == "error" {
+                    if status != "ok" { status = "failed" }
+                    if sub.reason is .Some(r) { detail = .Some(r) }
+                }
+            },
+            .None => {
+                if auth_kind == "logged_in" {
+                    da_trigger_subscription_refresh_quiet(db, mut rt, machine_id, runtime, profile_id, now_ms)
+                }
+            },
         }
     }
     let w = std.json.Writer.with_capacity(384)
@@ -1638,7 +1671,7 @@ pub fn domain_runtime_profiles_dispatch(
     }
     if action == "resolveRuntimeCli" { return .Some(rp_handle_resolve_runtime_cli(db, rt, doc, now_ms)) }
     if action == "testConnection" { return .Some(rp_handle_test_connection(db, rt, doc, now_ms)) }
-    if action == "queryQuota" { return .Some(rp_handle_query_quota(db, rt, doc, now_ms)) }
+    if action == "queryQuota" { return .Some(rp_handle_query_quota(db, mut rt, doc, now_ms)) }
     if action == "configureRuntime" { return .Some(rp_handle_configure_runtime(db, mut rt, doc, now_ms)) }
     if action == "cliInstallStart" || action == "cliInstallRetry" { return .Some(rp_handle_cli_install_start(db, rt, doc, now_ms)) }
     if action == "cliInstallPoll" { return .Some(rp_handle_cli_install_poll(db, rt, doc, now_ms)) }

@@ -3,9 +3,8 @@
  */
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
 import { DEFAULT_PORT, VERSION } from "./host-defaults";
 import { execBloodHost, resolveHostBackend } from "./blood-host-launcher";
 
@@ -55,17 +54,17 @@ function parse(argv: readonly string[]): Flags | string {
     version: false,
   };
   const words: Record<string, string> = {};
-  const one = {
-    "--port": "port",
-    "--host": "hostname",
-    "--data-dir": "dataDir",
-    "--worktrees-dir": "worktreesDir",
-    "--web-dir": "webDir",
-    "--token-file": "tokenFile",
-    "--checkout": "checkout",
-    "--relay": "relayUrl",
-    "--relay-join-secret": "relayJoinSecret",
-  } as const;
+  const one = new Map<string, string>([
+    ["--port", "port"],
+    ["--host", "hostname"],
+    ["--data-dir", "dataDir"],
+    ["--worktrees-dir", "worktreesDir"],
+    ["--web-dir", "webDir"],
+    ["--token-file", "tokenFile"],
+    ["--checkout", "checkout"],
+    ["--relay", "relayUrl"],
+    ["--relay-join-secret", "relayJoinSecret"],
+  ]);
   for (let at = 0; at < argv.length; at++) {
     const word = argv[at] ?? "";
     if (word === "--help" || word === "-h") {
@@ -85,8 +84,8 @@ function parse(argv: readonly string[]): Flags | string {
       continue;
     }
     const equals = word.indexOf("=");
-    const name = equals < 0 ? word : word.slice(0, equals);
-    const value = equals < 0 ? argv[at + 1] : word.slice(equals + 1);
+    const name = equals === -1 ? word : word.slice(0, equals);
+    const value = equals === -1 ? argv[at + 1] : word.slice(equals + 1);
     if (name === "--allow-origin") {
       if (value === undefined || value === "") {
         return `${name} needs a URL`;
@@ -97,13 +96,14 @@ function parse(argv: readonly string[]): Flags | string {
       }
       continue;
     }
-    if (!(name in one)) {
+    const targetKey = one.get(name);
+    if (targetKey === undefined) {
       return `unknown flag: ${word}`;
     }
     if (value === undefined || value === "") {
       return `${name} needs a value`;
     }
-    words[one[name as keyof typeof one]] = value;
+    words[targetKey] = value;
     if (equals === -1) {
       at += 1;
     }
@@ -134,10 +134,7 @@ function parse(argv: readonly string[]): Flags | string {
  * `nsh package` write it under its name (`apps/client/dist/<name>/`).
  */
 function builtClient(): string | undefined {
-  const root = resolve(
-    dirname(fileURLToPath(import.meta.url)),
-    "../../../apps/client/dist",
-  );
+  const root = resolve(import.meta.dirname, "../../../apps/client/dist");
   if (!existsSync(root)) {
     return undefined;
   }
@@ -153,7 +150,19 @@ function builtClient(): string | undefined {
   return (found.find((one) => one.name === "Yuki") ?? found[0])?.dir;
 }
 
-async function main(): Promise<number> {
+/**
+ * Default git working tree for self-updates and `/version` commit reporting
+ * when `--checkout` is omitted and the host is not running from a packaged app.
+ */
+function defaultCheckout(): string | undefined {
+  if (process.env.YUKI_PACKAGED === "1") {
+    return undefined;
+  }
+  const root = resolve(import.meta.dirname, "../../..");
+  return existsSync(join(root, ".git")) ? root : undefined;
+}
+
+function main(): number {
   const parsed = parse(process.argv.slice(2));
   if (typeof parsed === "string") {
     console.error(`${parsed}\n\n${HELP}`);
@@ -170,6 +179,7 @@ async function main(): Promise<number> {
   const backend = resolveHostBackend();
   const dataDir = parsed.dataDir ?? join(homedir(), ".yuki");
   const webDir = parsed.webDir ?? builtClient();
+  const checkout = parsed.checkout ?? defaultCheckout();
   return execBloodHost(backend, {
     dataDir,
     port: parsed.port ?? DEFAULT_PORT,
@@ -181,17 +191,14 @@ async function main(): Promise<number> {
     relayUrl: parsed.relayUrl,
     relayJoinSecret: parsed.relayJoinSecret,
     devbox: parsed.devbox,
-    checkout: parsed.checkout,
+    checkout,
     dev: parsed.dev,
   });
 }
 
-void main().then(
-  (code) => {
-    process.exitCode = code;
-  },
-  (error: unknown) => {
-    console.error(error instanceof Error ? error.message : error);
-    process.exitCode = 1;
-  },
-);
+try {
+  process.exitCode = main();
+} catch (error: unknown) {
+  console.error(error instanceof Error ? error.message : error);
+  process.exitCode = 1;
+}

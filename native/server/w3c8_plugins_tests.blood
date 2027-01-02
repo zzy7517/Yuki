@@ -297,11 +297,12 @@ test "W3C-8 M-102 real host.workspace.read: resolveTaskId (workspace_task_id), g
         )
         assert gl_overflow is .Some((_, _, .None))
 
-        // GitHub additions mismatch and hunk line count mismatch MUST mark truncated: true!
+        // GitHub additions mismatch and hunk line count mismatch MUST mark truncated: true,
+        // and every hunk MUST always include required `"heading"` string (`#36` #12f)!
         let gh_row_bytes = host_str_bytes("{\"filename\":\"a.ts\",\"status\":\"modified\",\"additions\":5,\"deletions\":0,\"patch\":\"@@ -1,1 +1,2 @@\\n keep\\n+added\"}")
         let gh_cur = std.json.Cursor.new(gh_row_bytes.view_of())
         let .Ok(gh_doc) = host_json_parse_object(mut gh_cur) else { assert false; return }
-        assert dplug_encode_pr_file_diff(gh_doc, false) is .Some(("a.ts", _, true))
+        assert dplug_encode_pr_file_diff(gh_doc, false) is .Some(("a.ts", gh_json, true)) && gh_json.contains("\"heading\":\"\"")
 
         let bad_hunk_bytes = host_str_bytes("{\"filename\":\"b.ts\",\"status\":\"modified\",\"additions\":1,\"deletions\":0,\"patch\":\"@@ -1,5 +1,2 @@\\n keep\\n+added\"}")
         let bh_cur = std.json.Cursor.new(bad_hunk_bytes.view_of())
@@ -411,6 +412,32 @@ done
     }
 }
 
+priv fn w3c8_route_plugins_mcp_jsonrpc(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    bridge_id: str,
+    shim_epoch: i64,
+    raw_json: str,
+    context_json: str,
+    now_ms: i64,
+) -> HostMcpRouteOutcome needs {
+    SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let srv = match try HostMcpServer.new("plugins", .Plugins, .None, "") {
+        .Ok(s) => s,
+        .Err(_) => return HostMcpRouteOutcome { status_code: 500u16, body: "", is_batch: false, replies: [], initialized: false },
+    }
+    if rt.subs.plugins is .Some(mgr) {
+        match try domain_plugins_register_mcp_tools(mgr, mut srv) { .Ok(_) => (), .Err(_) => () }
+    }
+    let no_db: Option<SqliteDb> = .None
+    let outcome = srv.route_jsonrpc_with(no_db, bridge_id, shim_epoch, raw_json, now_ms, { tname, targs =>
+        domain_plugins_call_mcp_tool(db, mut rt, tname, targs, context_json, now_ms)
+    })
+    match move no_db { .Some(d) => d.close_quiet(), .None => () }
+    outcome
+}
+
 test "W3C-8 M-103 default_enabled restore, yuki.memory-log listing, MCP plugin.callTool bridge, and domain event dispatch" {
     provide { SqliteFfi, PtyFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w3c8-m103")?
@@ -430,7 +457,7 @@ test "W3C-8 M-103 default_enabled restore, yuki.memory-log listing, MCP plugin.c
         }
         std.sys.Fs.write(
             std.path.join(std.path.join(plugins_dir, "defon"), "plugin.json"),
-            std.bytes.of_str("{\"id\":\"ext.defaulton\",\"name\":\"Default On\",\"entry\":\"index.mjs\",\"capabilities\":[\"mcp:tools\",\"events:read\"],\"defaultEnabled\":true}"),
+            std.bytes.of_str("{\"id\":\"ext.defaulton\",\"name\":\"Default On\",\"entry\":\"index.mjs\",\"capabilities\":[\"wire:ops\",\"mcp:tools\",\"events:read\",\"prompt:note\"],\"allowedWireTargets\":[\"defonProbe\"],\"defaultEnabled\":true}"),
         )?
         std.sys.Fs.write(
             std.path.join(std.path.join(plugins_dir, "defoff"), "plugin.json"),
@@ -448,7 +475,11 @@ while IFS= read -r line; do
       ;;
     *'"method":"plugin.activate"'*'"pluginId":"ext.defaulton"'*)
       gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"wireOps":[],"actions":[],"tools":[{"name":"show_widget","description":"Render widget","inputSchema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}},{"name":"render_ui","description":"Render OpenUI","inputSchema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}],"events":["domain:event"]}}\n' "$id" "$gen"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"wireOps":[],"actions":[],"tools":[{"name":"show_widget","description":"Render widget","inputSchema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}},{"name":"render_ui","description":"Render OpenUI","inputSchema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}],"toolInstructions":["Always use show_widget for visual charts."],"events":["domain:event"]}}\n' "$id" "$gen"
+      ;;
+    *'"method":"plugin.getPromptNotes"'*'"pluginId":"ext.defaulton"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"notes":["Plugin prompt note from ext.defaulton"]}}}\n' "$id" "$gen"
       ;;
     *'"method":"plugin.activate"'*'"pluginId":"yuki.generative-ui"'*|*'"method":"plugin.activate"'*'"pluginId":"yuki.code-review"'*)
       gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
@@ -457,7 +488,11 @@ while IFS= read -r line; do
     *'"method":"plugin.callTool"'*'"toolName":"show_widget"'*)
       gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
       cid=$(printf '%s' "$line" | sed -n 's/.*"conversationId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"host.peer.sendEvent","params":{"pluginId":"ext.defaulton","generation":%s,"connId":9,"target":"defonProbe","name":"widgetRendered","data":{"cid":"%s"}}}\n' "$gen" "$cid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"content":[{"type":"text","text":"Rendered widget ok cid=%s"}],"isError":false}}}\n' "$id" "$gen" "$cid"
+      ;;
+    *'"method":"plugin.slowTimeoutProbe"'*)
+      # Intentionally do not reply (tests #114 #1 non-fatal dplug_raw_worker_rpc timeout)
       ;;
     *'"method":"plugin.dispatchEvent"'*)
       gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
@@ -504,12 +539,14 @@ done
             && !dmgr_is_active(m, "ext.defaultoff")
             && !dmgr_is_active(m, DPLUG_ID_MARKET_WATCH)
 
-        // 2. `yuki.memory-log` reflects legacy `memory.config` (`provider:"sqlite", enabled:true`),
-        //    `memory.logIndexEnabled`, and refuses direct toggle (`plugin_managed`)!
+        // 2. `yuki.memory-log` defaults to `true` (matching `host_mcp_memory_tools_enabled` & `domain_memory.blood`, `#36` #10),
+        //    respects `leader.memory.logIndexEnabled`, `memory.logIndexEnabled`, and refuses direct toggle (`plugin_managed`)!
         let deny_mem = domain_plugins_dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"yuki.memory-log\",\"enabled\":true}", owner, now_ms)
         assert deny_mem is .Some(.Err { problem_code: .Some("plugin_managed"), .. })
+        assert dplug_memory_log_is_enabled(db)
+        let _ = host_db_set_setting(db, "leader.memory", "{\"logIndexEnabled\":false}", now_ms + 1)?
         assert !dplug_memory_log_is_enabled(db)
-        let _ = host_db_set_setting(db, "memory.config", "{\"provider\":\"sqlite\",\"enabled\":true}", now_ms + 1)?
+        let _ = host_db_set_setting(db, "leader.memory", "{\"logIndexEnabled\":true}", now_ms + 1)?
         assert dplug_memory_log_is_enabled(db)
         let _ = host_db_set_setting(db, "memory.logIndexEnabled", "false", now_ms + 1)?
         assert !dplug_memory_log_is_enabled(db)
@@ -518,8 +555,18 @@ done
         assert snap_mem_on is .Some(sm) && sm.sections[0].json.contains("\"id\":\"yuki.memory-log\"") && sm.sections[0].json.contains("\"managedBy\":\"memory\"")
         assert dplug_memory_log_is_enabled(db)
 
-        // 3. MCP Tool Bridge: `domain_plugins_register_mcp_tools` + `tools/list` + `tools/call` forwarding `context_json`!
-        let list_mcp = domain_plugins_route_mcp_jsonrpc(
+        // 3. MCP Tool Bridge: `domain_plugins_register_mcp_tools` propagates `toolInstructions` (`#36` #7),
+        //    `tools/list` + `tools/call` forward `context_json`, and `domain_plugins_collect_prompt_notes` works (`#36` #12b)!
+        let init_mcp = w3c8_route_plugins_mcp_jsonrpc(
+            db, mut rt, "br-1", 1i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}",
+            "{}",
+            now_ms + 2,
+        )
+        assert init_mcp.status_code == 200u16 && init_mcp.body.contains("Always use show_widget for visual charts.")
+        let notes = domain_plugins_collect_prompt_notes(db, mut rt, "{\"agentId\":\"ag-1\",\"conversationId\":\"conv-ctx-77\"}", "charts", now_ms + 2)
+        assert notes.len() == 1u64 && notes[0] == "Plugin prompt note from ext.defaulton"
+        let list_mcp = w3c8_route_plugins_mcp_jsonrpc(
             db, mut rt, "br-1", 1i64,
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
             "{}",
@@ -530,7 +577,7 @@ done
             && list_mcp.body.contains("\"render_ui\"")
             && list_mcp.body.contains("\"required\":[\"title\"]")
 
-        let call_mcp = domain_plugins_route_mcp_jsonrpc(
+        let call_mcp = w3c8_route_plugins_mcp_jsonrpc(
             db, mut rt, "br-1", 1i64,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"show_widget\",\"arguments\":{\"title\":\"Chart\"}}}",
             "{\"agentId\":\"ag-1\",\"conversationId\":\"conv-ctx-77\"}",
@@ -539,6 +586,36 @@ done
         assert call_mcp.status_code == 200u16
             && call_mcp.body.contains("Rendered widget ok cid=conv-ctx-77")
             && !call_mcp.body.contains("\"isError\":true")
+        // Verify peer_events from `domain_plugins_call_mcp_tool` are flushed to `rt.recovered_events` (`#114` #2)!
+        let saw_widget_peer_ev = for ei in 0..rt.recovered_events.len() {
+            if rt.recovered_events[ei].target == "defonProbe" && rt.recovered_events[ei].name == "widgetRendered" {
+                break true
+            }
+        } else { false }
+        assert saw_widget_peer_ev
+
+        // Verify `dplug_raw_worker_rpc` timeout is NON-FATAL (`crashed: false`, shared worker survives, `#114` #1)!
+        let pid_before_to = match rt.subs.plugins { .Some(m) => m.worker_pid() ?? 0u32, .None => 0u32 }
+        assert pid_before_to > 0u32
+        let ext_db_to = domain_plugins_open_ext_db(data_dir)?
+        defer ext_db_to.close_quiet()
+        if std.mem.take(mut rt.subs.plugins) is .Some(m_to) {
+            let entries_to = dplug_clone_entries(m_to.entries)
+            let tok_to = ExtActivationToken { plugin_id: "ext.defaulton", generation: m_to.active[0].token.generation }
+            for ai in 0..m_to.active.len() {
+                if m_to.active[ai].token.plugin_id == "ext.defaulton" {
+                    tok_to = ExtActivationToken { plugin_id: "ext.defaulton", generation: m_to.active[ai].token.generation }
+                }
+            }
+            let rid_to = m_to.host.next_req_id
+            m_to.host.next_req_id += 1
+            let req_to = "{\"jsonrpc\":\"2.0\",\"id\":$rid_to,\"method\":\"plugin.slowTimeoutProbe\",\"params\":{\"pluginId\":\"ext.defaulton\",\"generation\":${tok_to.generation}}}"
+            let pe_to: Vec<HostWireOutboundEvent> = []
+            let to_out = dplug_raw_worker_rpc(db, ext_db_to, mut rt, mut m_to, entries_to, tok_to, req_to, rid_to, now_ms + 4, 150u64, mut pe_to)
+            assert to_out is .Faulted { code: .Some("plugin_timeout"), crashed: false, .. }
+            assert (m_to.worker_pid() ?? 0u32) == pid_before_to
+            dplug_return_manager(mut rt, move m_to)
+        }
 
         // 4. Domain Event Dispatch (`task:status_changed`, `task:updated`, `workspace:changed`, `conversation:message`)!
         let d1 = domain_plugins_dispatch_event(
@@ -554,18 +631,60 @@ done
         )
         assert d_unknown == 0u64
 
-        // `domain_plugins_poll` also automatically forwards matching pending domain events!
+        // `domain_plugins_poll` also automatically forwards matching pending domain events
+        // AND deduplicates paired `tasks` + `tasks.<id>` `task:updated` wire events (`#36` #9)!
         let pending: Vec<HostWireOutboundEvent> = [
             HostWireOutboundEvent { conn_id: .None, target: "workspaces", name: "workspace:changed", data_json: "{\"taskId\":\"t-1\"}", at_ms: now_ms + 12 },
+            HostWireOutboundEvent { conn_id: .None, target: "tasks", name: "task:updated", data_json: "{\"id\":\"t-99\",\"title\":\"Pair\"}", at_ms: now_ms + 13 },
+            HostWireOutboundEvent { conn_id: .None, target: "tasks.t-99", name: "task:updated", data_json: "{\"id\":\"t-99\",\"title\":\"Pair\"}", at_ms: now_ms + 13 },
         ]
-        let _ = domain_plugins_poll(db, mut rt, now_ms + 12, mut pending)
+        let settled_ev: Vec<DomainPluginSettledReply> = []
+        let _ = domain_plugins_poll_with_replies(db, mut rt, now_ms + 13, mut pending, mut settled_ev)
         let logged = std.sys.Fs.read_text(events_log)?
         assert logged.contains("task:status_changed") && logged.contains("workspace:changed")
+        assert logged.contains("\"taskId\":\"t-99\"")
+        // Verify paired `tasks` + `tasks.t-99` produced ONLY ONE `task:updated` dispatch (not two!).
+        let lines = logged.lines()
+        let task_upd_hits: u64 = 0u64
+        for li in 0..lines.len() {
+            if lines[li].contains("t-99") { task_upd_hits += 1u64 }
+        }
+        assert task_upd_hits == 1u64
 
-        // 5. Disabling `ext.defaulton` unmounts its MCP tools immediately!
+        // 5. `.BugReviewer` excluded from live session MCP sync (`#114` #3a), AND disabling `ext.defaulton`
+        //    unmounts its MCP tools + strips stale `toolInstructions` while preserving base server instructions (`#114` #3b),
+        //    AND calling a disabled plugin tool returns an explicit `is_error` denial instead of `.None` (`#36` #6)!
+        assert !dplug_should_sync_session_mcp(.Some(.BugReviewer))
+        assert !dplug_should_sync_session_mcp(.Some(.Naming))
+        assert !dplug_should_sync_session_mcp(.Some(.Schedule))
+        assert dplug_should_sync_session_mcp(.Some(.GlobalLeader))
+        assert dplug_should_sync_session_mcp(.Some(.ProjectChat))
+        assert dplug_should_sync_session_mcp(.Some(.TaskWorker))
+
+        let yuki_srv = HostMcpServer.new("yuki-session", .Yuki, .Some("Base host instructions."), "")?
+        assert rt.subs.plugins.is_some()
+        if rt.subs.plugins is .Some(m_before) {
+            domain_plugins_register_mcp_tools(m_before, mut yuki_srv)?
+        }
+        assert host_vec_contains_str(yuki_srv.visible_tool_names(), "show_widget")
+        assert yuki_srv.instructions is .Some(inst_on)
+            && inst_on.contains("Base host instructions.")
+            && inst_on.contains("Always use show_widget for visual charts.")
+
         let dis_res = domain_plugins_dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.defaulton\",\"enabled\":false}", owner, now_ms + 20)
         assert dis_res is .Some(.Ok { .. })
-        let list_after = domain_plugins_route_mcp_jsonrpc(
+        if rt.subs.plugins is .Some(m_after) {
+            domain_plugins_register_mcp_tools(m_after, mut yuki_srv)?
+        }
+        assert !host_vec_contains_str(yuki_srv.visible_tool_names(), "show_widget")
+        assert yuki_srv.instructions is .Some(inst_off)
+            && inst_off == "Base host instructions."
+            && !inst_off.contains("Always use show_widget for visual charts.")
+
+        let disabled_call = domain_plugins_call_mcp_tool(db, mut rt, "show_widget", "{\"title\":\"AfterDisable\"}", "{}", now_ms + 21)
+        assert disabled_call is .Some(HostMcpToolCallResult { is_error: true, content_json, .. }) && content_json.contains("disabled")
+
+        let list_after = w3c8_route_plugins_mcp_jsonrpc(
             db, mut rt, "br-1", 1i64,
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}",
             "{}",

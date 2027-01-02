@@ -238,7 +238,13 @@ priv fn dsched_mcp_get_scope(db: SqliteDb, ctx: DschedMcpContext) -> Result<Dsch
             return .Err("this chat is not bound to an active code project; pass a project from list_projects")
         }
         if proj.kind == "agent_home" {
-            return .Err("this chat is not bound to an active code project; pass a project from list_projects")
+            // Regular-agent direct chats live in an `agent_home` project; treat as general chat
+            // (defense-in-depth alongside caller `is_general_chat`).
+            return .Ok(DschedAccessScope {
+                bound_project_id: .None,
+                bound_project_name: "",
+                led_project_ids: led_clone,
+            })
         }
         if proj.archived {
             return .Err("project \"${proj.name}\" is archived")
@@ -724,6 +730,15 @@ priv fn dsched_mcp_handle_list(
     HostMcpToolCallResult.ok_text(out.into_str_lossy())
 }
 
+priv fn dsched_mcp_forward_events(
+    mut rt: HostRuntimeState,
+    move events: Vec<HostWireOutboundEvent>,
+) {
+    for ev in move events {
+        rt.recovered_events.push(move ev)
+    }
+}
+
 priv fn dsched_mcp_handle_manage(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -757,7 +772,8 @@ priv fn dsched_mcp_handle_manage(
         }
         if action == "pause" {
             return match dsched_handle_pause(db, mut rt, id_doc, now_ms) {
-                .Ok { .. } => {
+                .Ok { events, .. } => {
+                    dsched_mcp_forward_events(mut rt, move events)
                     let fresh: Option<DschedRecord> = match try dsched_get(db, cur.id) { .Ok(v) => v, .Err(_) => .Some(cur) }
                     let txt = match fresh { .Some(r) => dsched_mcp_format_summary(db, r, now_ms, 3), .None => "" }
                     HostMcpToolCallResult.ok_text("Paused schedule.\n\n$txt")
@@ -768,7 +784,8 @@ priv fn dsched_mcp_handle_manage(
         if action == "resume" {
             let pol = DschedAgentPolicy { limits, allow_duplicate: true }
             return match dsched_handle_resume_policy(db, rt, id_doc, .Some(pol), now_ms) {
-                .Ok { .. } => {
+                .Ok { events, .. } => {
+                    dsched_mcp_forward_events(mut rt, move events)
                     let fresh: Option<DschedRecord> = match try dsched_get(db, cur.id) { .Ok(v) => v, .Err(_) => .Some(cur) }
                     let txt = match fresh { .Some(r) => dsched_mcp_format_summary(db, r, now_ms, 3), .None => "" }
                     HostMcpToolCallResult.ok_text("Resumed schedule.\n\n$txt")
@@ -777,7 +794,8 @@ priv fn dsched_mcp_handle_manage(
             }
         }
         return match dsched_handle_delete(db, mut rt, id_doc, now_ms) {
-            .Ok { result_json, .. } => {
+            .Ok { result_json, events } => {
+                dsched_mcp_forward_events(mut rt, move events)
                 if result_json.contains("\"deleted\":true") {
                     let nm = if cur.name.trim().is_empty() { cur.id.clone() } else { cur.name.trim() }
                     HostMcpToolCallResult.ok_text("Deleted schedule \"$nm\" (id: ${cur.id}).")
@@ -886,7 +904,8 @@ priv fn dsched_mcp_handle_manage(
             policy: .Some(DschedAgentPolicy { limits, allow_duplicate: allow_dup }),
         }
         return match dsched_handle_create_meta(db, rt, cdoc, meta, now_ms) {
-            .Ok { result_json, .. } => {
+            .Ok { result_json, events } => {
+                dsched_mcp_forward_events(mut rt, move events)
                 let created_id = match host_json_with_object(result_json, { rdoc =>
                     match acp_json_opt_field(rdoc, "schedule") {
                         .Some(sc) => acp_json_opt_str(sc, "id") ?? "",
@@ -1012,7 +1031,8 @@ priv fn dsched_mcp_handle_manage(
         let udoc = match host_json_parse_object(mut ucur) { .Ok(d) => d, .Err(m) => return HostMcpToolCallResult.err_text(m) }
         let pol = DschedAgentPolicy { limits, allow_duplicate: true }
         return match dsched_handle_update_policy(db, mut rt, udoc, .Some(pol), now_ms) {
-            .Ok { .. } => {
+            .Ok { events, .. } => {
+                dsched_mcp_forward_events(mut rt, move events)
                 let fresh: Option<DschedRecord> = match try dsched_get(db, cur.id) { .Ok(v) => v, .Err(_) => .Some(cur) }
                 let txt = match fresh { .Some(r) => dsched_mcp_format_summary(db, r, now_ms, 3), .None => "" }
                 HostMcpToolCallResult.ok_text("Updated schedule.\n\n$txt")
@@ -1052,18 +1072,27 @@ pub fn domain_schedules_mcp_call(
 /// Consumes an empty probe `HostRuntimeState` (asserting no live sessions, PTYs, or handles).
 priv fn dsched_probe_dispose_empty_rt(
     move rt: HostRuntimeState,
-) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
     let HostRuntimeState { driver_registry, sessions, subs, .. } = move rt
     let has_sessions = !sessions.is_empty()
     for sess in move sessions {
         let _ = api_reap_session(move sess, mut driver_registry, subs.data_dir, "probe", 10u64)
     }
     let HostSubsystemsState {
+        browser, channels, artifact_sharing, oauth_listeners,
         mem_db, lib_db, ext_db, plugins, ptys, magpie_probes, quota_probes, ssh_connects, model_probes, ..
     } = move subs
-    let has_subs = !ptys.is_empty() || !mem_db.is_empty() || !lib_db.is_empty() || !ext_db.is_empty()
+    let has_subs = browser.has_active_io() || channels.is_some() || !oauth_listeners.is_empty()
+        || !ptys.is_empty() || !mem_db.is_empty() || !lib_db.is_empty() || !ext_db.is_empty()
         || plugins.is_some() || !magpie_probes.is_empty() || !quota_probes.is_empty()
         || !ssh_connects.is_empty() || !model_probes.is_empty()
+    browser.dispose()
+    match move channels {
+        .Some(ch) => domain_channels_stop_all(move ch),
+        .None => (),
+    }
+    art_sharing_close(mut artifact_sharing)
+    lib_mcp_oauth_close_all(mut oauth_listeners)
     for p in move ptys {
         let HostLivePty { pty, .. } = move p
         let PtySession { .. } = move pty
@@ -1089,7 +1118,7 @@ priv fn dsched_probe_dispose_empty_rt(
 /// timeout/output helpers, and fail-closed remote schedule RPC clients.
 priv fn dsched_n4_probe_verify(
     work_dir: str,
-) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
     if dsched_effective_timeout_ms(.None) != DSCHED_DEFAULT_RUN_TIMEOUT_MS
         || dsched_format_timeout(DSCHED_DEFAULT_RUN_TIMEOUT_MS) != "1800s"
         || DSCHED_MCP_TOOLS_INSTRUCTIONS.is_empty()
@@ -1183,18 +1212,6 @@ pub fn dsched_format_timeout(timeout_ms: i64) -> str {
     }
 }
 
-/// UTF-8 codepoint-safe prefix slice of at most `max_bytes` bytes (never splits mid-codepoint).
-priv fn dsched_utf8_prefix(s: str, max_bytes: u64) -> str {
-    if s.len() <= max_bytes {
-        return s.clone()
-    }
-    let cut = max_bytes
-    while cut > 0u64 && (s.byte(cut) & 0xC0u8) == 0x80u8 {
-        cut -= 1u64
-    }
-    host_str_slice(s, 0u64, cut)
-}
-
 /// Trims schedule output and caps at 64 KiB (`DSCHED_MAX_OUTPUT_CHARS`); empty -> `.None`.
 pub fn dsched_cap_output(raw: Option<str>) -> Option<str> {
     let .Some(s) = raw else { return .None }
@@ -1202,7 +1219,7 @@ pub fn dsched_cap_output(raw: Option<str>) -> Option<str> {
     if trimmed.is_empty() {
         return .None
     }
-    .Some(dsched_utf8_prefix(trimmed, DSCHED_MAX_OUTPUT_CHARS))
+    .Some(host_utf8_prefix(trimmed, DSCHED_MAX_OUTPUT_CHARS))
 }
 
 /// Computes display title matching `apps/host/src/schedules/context.ts:titleFor`.
@@ -1217,7 +1234,7 @@ pub fn dsched_title_for(name: str, prompt: str) -> str {
         return "Scheduled run"
     }
     if line.len() > 60u64 {
-        "${dsched_utf8_prefix(line, 59u64)}…"
+        "${host_utf8_prefix(line, 59u64)}…"
     } else {
         line
     }
@@ -1246,7 +1263,7 @@ pub fn dsched_summarize_detail(text: Option<str>, fallback: str) -> str {
         return fallback.clone()
     }
     if cleaned.len() > 240u64 {
-        "${dsched_utf8_prefix(cleaned, 239u64)}…"
+        "${host_utf8_prefix(cleaned, 239u64)}…"
     } else {
         cleaned
     }
@@ -1319,7 +1336,10 @@ pub fn dsched_prepare_run_workspace(
             error: .Some("Project no longer exists or is archived"),
         }
     }
-    let cwd = dsched_resolve_effective_cwd(db, sched.project_id, sched.directory_id)
+    let cwd = match try dsched_resolve_effective_cwd(db, sched.project_id, .Some(sched.directory_id.clone()), sched.machine_id) {
+        .Ok(.Some(p)) => p,
+        _ => "",
+    }
     if cwd.is_empty() {
         return DschedPreparedWorkspace {
             status: .TargetGone, cwd: .None, repo_cwd: .None, worktree_path: .None,

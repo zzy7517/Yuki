@@ -49,6 +49,8 @@ pub struct BrokerRing {
     pub disk_bytes: u64
     pub cached_seg_file: str
     pub cached_seg_records: Vec<BrokerRecord>
+    pub active_seg_fd: i32
+    pub active_seg_file: str
     pub first_seq: i64
     pub last_seq: i64
 }
@@ -98,9 +100,20 @@ pub fn BrokerRing.new(
         disk_bytes: 0,
         cached_seg_file: "",
         cached_seg_records: [],
+        active_seg_fd: -1i32,
+        active_seg_file: "",
         first_seq: 0,
         last_seq: -1,
     }
+}
+
+priv fn broker_close_active_fd(mut ring: BrokerRing) needs { std.sys.Fs } {
+    if ring.active_seg_fd >= 0i32 {
+        let fd = std.os.from_raw(ring.active_seg_fd)
+        std.sys.Fs.close(move fd) ?? ()
+        ring.active_seg_fd = -1i32
+    }
+    ring.active_seg_file = ""
 }
 
 /// Number of records currently resident in the hot in-memory ring.
@@ -112,8 +125,6 @@ pub fn BrokerRing.len(ring: BrokerRing) -> u64 {
 /// `apps/remote/src/daemon/records.ts`, keeping `seq` dense for downstream replay.
 /// Returns `(placeholder_json, original_kind)`.
 pub fn broker_left_out_json(record_json: str, seq: i64, original_bytes: u64) -> (str, str) {
-    let rbytes = std.bytes.Bytes.with_capacity(record_json.len())
-    rbytes.push_str(record_json)
     let session_id = ""
     let agent_path_raw = "[]"
     let span_id_opt: Option<str> = .None
@@ -126,7 +137,7 @@ pub fn broker_left_out_json(record_json: str, seq: i64, original_bytes: u64) -> 
     let direction: Option<str> = .None
 
     let _parsed = try {
-        let c = std.json.Cursor.new(rbytes.view_of())
+        let c = std.json.Cursor.new(record_json)
         session_id = c.str_or("sessionId", "")?
         if c.opt_field("agentPath")? is .Some(ap) {
             let ap_raw = ap.raw()?
@@ -248,6 +259,7 @@ priv fn broker_append_disk(
 
     let wrote_ok = try {
         if !ring.journal_ready {
+            broker_close_active_fd(mut ring)
             std.sys.Fs.remove_tree(dir) ?? ()
             broker_ensure_private_dir(dir)?
             ring.journal_ready = true
@@ -260,6 +272,7 @@ priv fn broker_append_disk(
                 && ring.segments[last_idx].bytes + line_bytes > ring.segment_bytes
         }
         if need_new_seg {
+            broker_close_active_fd(mut ring)
             let seg_name = "seg-${broker_pad_seq_12(seq)}.jsonl"
             ring.segments.push(BrokerDiskSegment {
                 file: std.path.join(dir, seg_name),
@@ -270,21 +283,30 @@ priv fn broker_append_disk(
         }
         let cur_idx = ring.segments.len() - 1
         let seg_file = ring.segments[cur_idx].file.clone()
-        let fd = try {
-            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(seg_file), std.sys.OpenHow.Append, BROKER_FILE_MODE)?
-        } catch {
-            err => fail io_err("ring.open_seg", err),
+        if ring.active_seg_fd < 0i32 || ring.active_seg_file != seg_file {
+            broker_close_active_fd(mut ring)
+            let fd = try {
+                std.sys.Fs.open_mode_os(std.path.OsPath.from_str(seg_file), std.sys.OpenHow.Append, BROKER_FILE_MODE)?
+            } catch {
+                err => fail io_err("ring.open_seg", err),
+            }
+            ring.active_seg_fd = std.os.into_raw(move fd)
+            ring.active_seg_file = seg_file.clone()
         }
+        let fd = std.os.from_raw(ring.active_seg_fd)
         let werr: Option<ServerError> = try {
             std.sys.Fs.write_all(fd, line.view_of())?
             .None
         } catch {
             err => .Some(io_err("ring.write_seg", err)),
         }
-        std.sys.Fs.close(move fd) ?? ()
         if werr is .Some(err) {
+            std.sys.Fs.close(move fd) ?? ()
+            ring.active_seg_fd = -1i32
+            ring.active_seg_file = ""
             fail err
         }
+        ring.active_seg_fd = std.os.into_raw(move fd)
         ring.segments[cur_idx].last_seq = seq
         ring.segments[cur_idx].bytes += line_bytes
         ring.disk_bytes += line_bytes
@@ -304,8 +326,9 @@ priv fn broker_append_disk(
     }
 
     if !wrote_ok {
-        // Disk write failure: drop stale disk segment metadata so `first_seq` cannot
-        // falsely advertise unpersisted holes after hot memory evicts.
+        // Disk write failure: close any active FD and drop stale disk segment metadata so
+        // `first_seq` cannot falsely advertise unpersisted holes after hot memory evicts.
+        broker_close_active_fd(mut ring)
         ring.segments = []
         ring.disk_bytes = 0
         ring.cached_seg_file = ""
@@ -337,6 +360,9 @@ priv fn broker_append_disk(
         if ring.cached_seg_file == oldest_file {
             ring.cached_seg_file = ""
             ring.cached_seg_records = []
+        }
+        if ring.active_seg_file == oldest_file {
+            broker_close_active_fd(mut ring)
         }
         std.sys.Fs.remove(oldest_file) ?? ()
         dropped = true
@@ -455,10 +481,8 @@ priv fn broker_find_first_after_in_vec(
 }
 
 priv fn broker_parse_record_seq(line: str) -> i64 {
-    let b = std.bytes.Bytes.with_capacity(line.len())
-    b.push_str(line)
     try {
-        std.json.Cursor.new(b.view_of()).i64_or("seq", -1)?
+        std.json.Cursor.new(line).i64_or("seq", -1)?
     } catch {
         std.json.Bad { .. } => -1,
     }
@@ -475,11 +499,7 @@ priv fn broker_load_segment(file: str) -> Vec<BrokerRecord> needs { std.sys.Fs }
     for i in 0..text.len() {
         if text.byte(i) == '\n' {
             if i > start {
-                let lb = std.bytes.Bytes.with_capacity(i - start)
-                for j in start..i {
-                    lb.push_byte(text.byte(j))
-                }
-                let line = lb.into_str_lossy()
+                let line = text[start..i].clone()
                 let seq = broker_parse_record_seq(line)
                 if seq >= 0 {
                     let sz = line.len() + 16
@@ -490,11 +510,7 @@ priv fn broker_load_segment(file: str) -> Vec<BrokerRecord> needs { std.sys.Fs }
         }
     }
     if start < text.len() {
-        let lb = std.bytes.Bytes.with_capacity(text.len() - start)
-        for j in start..text.len() {
-            lb.push_byte(text.byte(j))
-        }
-        let line = lb.into_str_lossy()
+        let line = text[start..text.len()].clone()
         let seq = broker_parse_record_seq(line)
         if seq >= 0 {
             let sz = line.len() + 16
@@ -563,8 +579,9 @@ pub fn BrokerRing.all(ring: BrokerRing) -> Vec<BrokerRecord> needs { std.sys.Fs 
     out
 }
 
-/// Drops all memory buffers and removes this ring's private UUID journal directory from disk.
+/// Drops all memory buffers, closes any open WAL segment FD, and removes this ring's private UUID journal directory from disk.
 pub fn BrokerRing.forget(mut ring: BrokerRing) needs { std.sys.Fs } {
+    broker_close_active_fd(mut ring)
     ring.records = []
     ring.head = 0
     ring.mem_bytes = 0

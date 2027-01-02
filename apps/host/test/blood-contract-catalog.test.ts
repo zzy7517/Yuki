@@ -1054,7 +1054,9 @@ describe.skipIf(!hasBloodBin)(
           throw new Error("Missing native child stream target");
         }
         const childTarget = detail.streamTarget;
-        expect(childTarget).toBe(`${sessTarget}.nativeChild.explorer`);
+        expect(childTarget).toBe(
+          `${sessTarget}.nativeChild.h_6578706c6f726572`,
+        );
         const unsubChild = client.wire.subscribe(childTarget);
         try {
           await waitUntil(

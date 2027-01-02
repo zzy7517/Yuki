@@ -508,10 +508,16 @@ pub fn wire_event_matches_filter(name: str, filter: Option<str>) -> bool {
     ws_contains_substr(ws_to_ascii_lower(name), needle)
 }
 
+priv struct WireTargetRingBuf {
+    slots: Vec<HostWireOutboundEvent>
+    head: u64
+}
+
 /// Per-target bounded event replay ring with strictly increasing per-target `at` timestamps.
+/// Uses an O(1) circular buffer per target (in-place overwrite on wraparound, zero O(capacity) copies).
 pub struct WireEventRing {
     priv capacity: u64
-    priv rings: Map<str, Vec<HostWireOutboundEvent>>
+    priv rings: Map<str, WireTargetRingBuf>
     priv last_at: Map<str, i64>
 }
 
@@ -534,7 +540,11 @@ pub fn WireEventRing.push(
 ) -> HostWireOutboundEvent {
     let prev_at = ring.last_at.get_view(target) ?? 0i64
     let at_ms = if now_ms > prev_at { now_ms } else { prev_at + 1i64 }
-    ring.last_at.insert(target.clone(), at_ms)
+    if ring.last_at.index_of_str_opt(target) is .Some(at_idx) {
+        ring.last_at.with_value_mut(at_idx, { mut v => v = at_ms })
+    } else {
+        ring.last_at.insert(target.clone(), at_ms)
+    }
     let ev = HostWireOutboundEvent {
         target: target.clone(),
         name: name.clone(),
@@ -542,32 +552,30 @@ pub fn WireEventRing.push(
         at_ms,
     }
     if retain {
-        let buf = match ring.rings.remove(target) {
-            .Some(existing) => existing,
-            .None => [],
-        }
-        buf.push(HostWireOutboundEvent {
+        let cap = ring.capacity
+        let item_opt: Option<HostWireOutboundEvent> = .Some(HostWireOutboundEvent {
             target: target.clone(),
             name: name.clone(),
             data_json: data_json.clone(),
             at_ms,
         })
-        if buf.len() > ring.capacity {
-            let start = buf.len() - ring.capacity
-            let trimmed: Vec<HostWireOutboundEvent> = Vec.with_capacity(ring.capacity)
-            for i in start..buf.len() {
-                let item = buf[i]
-                trimmed.push(HostWireOutboundEvent {
-                    target: item.target.clone(),
-                    name: item.name.clone(),
-                    data_json: item.data_json.clone(),
-                    at_ms: item.at_ms,
-                })
-            }
-            ring.rings.insert(target.clone(), move trimmed)
-        } else {
-            ring.rings.insert(target.clone(), move buf)
+        let r_idx = match ring.rings.index_of_str_opt(target) {
+            .Some(i) => i,
+            .None => ring.rings.put(target.clone(), WireTargetRingBuf { slots: [], head: 0u64 }),
         }
+        ring.rings.with_value_mut(r_idx, { mut buf =>
+            if move std.mem.replace(mut item_opt, .None) is .Some(item) {
+                if buf.slots.len() < cap {
+                    buf.slots.push(move item)
+                } else {
+                    let pos = buf.head % buf.slots.len()
+                    if (try buf.slots.set(pos, move item)) is .Ok(_) {
+                        let next_head = pos + 1u64
+                        buf.head = if next_head >= buf.slots.len() { 0u64 } else { next_head }
+                    }
+                }
+            }
+        })
     }
     ev
 }
@@ -580,8 +588,22 @@ pub fn WireEventRing.tail(
 ) -> Vec<HostWireOutboundEvent> {
     let out: Vec<HostWireOutboundEvent> = []
     let .Some(buf) = ring.rings.get_view(target) else { return out }
-    for i in 0..buf.len() {
-        let ev = buf[i]
+    let n = buf.slots.len()
+    if n == 0u64 { return out }
+    let head = buf.head % n
+    for i in head..n {
+        let ev = buf.slots[i]
+        if wire_event_matches_filter(ev.name, filter) {
+            out.push(HostWireOutboundEvent {
+                target: ev.target.clone(),
+                name: ev.name.clone(),
+                data_json: ev.data_json.clone(),
+                at_ms: ev.at_ms,
+            })
+        }
+    }
+    for i in 0..head {
+        let ev = buf.slots[i]
         if wire_event_matches_filter(ev.name, filter) {
             out.push(HostWireOutboundEvent {
                 target: ev.target.clone(),

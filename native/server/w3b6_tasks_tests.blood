@@ -1445,3 +1445,424 @@ test "W3B6 Phase 0 Track C: TaskSwarmCoordinator MCP role, GlobalLeader draft_ta
         assert sw_use_json.contains("\"model\":\"gpt-5-mini\"")
     }
 }
+
+test "W3B6 regression: Bug Review prepare/restore/settle/timeout, skipBugReview restore, setParent sibling, setSettings null, UTF-8 title, board waitPeriods/runFinishedAt, archiver (#37)" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-reg1")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let _ = try std.sys.Fs.make_dir_all(repo_dir)
+        w3b6_init_git_repo(repo_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Dev', 'claude', 'sonnet', 'm1', 100, 100),
+                      ('a2', 'Rev', 'codex', 'gpt-5', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d1', 'm1', '${repo_dir}', 1, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);",
+        )?
+
+        // 1. tasks.setSettings preserves explicit `null` in `defaultBugReviewerByHost` (#37 #26)!
+        let r_set1 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "setSettings",
+            "{\"defaultBugReviewer\":{\"agentId\":\"a2\"},\"defaultBugReviewerByHost\":{\"m1\":null}}",
+            caller, 1100i64,
+        )
+        assert r_set1 is .Some(.Ok { .. })
+        let by_host_raw = dt_read_setting_json(db, "tasks.defaultBugReviewerByHost")? ?? ""
+        assert by_host_raw.contains("\"m1\":null")
+        assert dt_br_read_default_reviewer_json(db, "m1")?.is_none()
+
+        // 2. Bug Review prepare (parent worktree), tamper revert, settle, timeout & skipBugReview (#37 #1, #27)!
+        let r_br = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"todo\",\"tasks\":[{\"title\":\"BR Parent\",\"assignee\":\"a1\",\"bugReview\":{\"enabled\":true,\"assignee\":\"a2\",\"maxRounds\":2}}]}",
+            caller, 1200i64,
+        )
+        let parent_tid = match r_br { .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json), _ => "" }
+        assert !parent_tid.is_empty()
+        let rev_tid = dt_br_review_task_of(db, parent_tid)? ?? ""
+        assert !rev_tid.is_empty()
+        // Populate parent's `task_workspace.path` to `repo_dir` (companion subtask has `path = NULL`).
+        let uws = db.prepare("UPDATE task_workspace SET path = ?1, base_commit = (SELECT 'HEAD') WHERE task_id = ?2;")?
+        defer uws.finalize_quiet()
+        uws.bind_text(1, repo_dir)?
+        uws.bind_text(2, parent_tid)?
+        let _ = uws.step()?
+        let exec_run_id = host_sql_query_opt_text_1(db, "SELECT id FROM task_run WHERE task_id = ?1 LIMIT 1;", parent_tid)? ?? ""
+        let br_start = db.with_transaction() {
+            dt_finish_task_run_tx(db, parent_tid, exec_run_id, "completed", .None, .Some("done impl"), .Some("in_review"), 1300i64)?
+        }?
+        assert br_start.bug_review_started
+        let br_run_id = br_start.review_run_id ?? ""
+
+        // `domain_tasks_prepare_bug_review_turn` MUST resolve parent `repo_dir` and populate `snapshot_json`!
+        let .Ok(prep) = domain_tasks_prepare_bug_review_turn(db, mut rt, rev_tid, "m1", false, 1310i64)? else {
+            fail ServerError.Assertion { detail: "prepare_bug_review_turn failed" }
+        }
+        assert prep.parent_task_id == parent_tid
+        assert prep.cwd == repo_dir
+        assert prep.prompt.contains("submit_bug_review")
+        assert host_sql_query_opt_text_1(db, "SELECT snapshot_json FROM task_bug_review WHERE task_id = ?1;", parent_tid)?.is_some()
+
+        // Simulate reviewer mutating `a.txt` and submitting a clean verdict; settle MUST restore `a.txt`!
+        let a_file = std.path.join(repo_dir, "a.txt")
+        let _ = try std.sys.Fs.write(a_file, std.bytes.of_str("TAMPERED-BY-REVIEWER\n"))
+        let _ = db.with_transaction() {
+            dt_br_submit_verdict_tx(db, rev_tid, "{\"verdict\":\"clean\",\"summary\":\"looks good\",\"findings\":[]}", 1320i64)?
+        }?
+        let settle_evs = domain_tasks_settle_bug_review_run(db, mut rt, rev_tid, br_run_id, "completed", .None, 1330i64)
+        assert !settle_evs.is_empty()
+        let restored_txt = std.sys.Fs.read_text(a_file)?
+        assert restored_txt == "initial-content\n"
+        assert db.query_text("SELECT status FROM task WHERE id = '$parent_tid';")? == "in_review"
+        assert db.query_text("SELECT status FROM task WHERE id = '$rev_tid';")? == "done"
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE task_id = '$parent_tid' AND archived = 0;")? >= 1
+
+        // 3. `tasks.skipBugReview` restores reviewer tampering BEFORE clearing `snapshot_json` (#37 #27)!
+        let r_br2 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"todo\",\"tasks\":[{\"title\":\"BR Skip\",\"assignee\":\"a1\",\"bugReview\":{\"enabled\":true,\"assignee\":\"a2\"}}]}",
+            caller, 1400i64,
+        )
+        let p2 = match r_br2 { .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json), _ => "" }
+        let r2 = dt_br_review_task_of(db, p2)? ?? ""
+        let uws2 = db.prepare("UPDATE task_workspace SET path = ?1 WHERE task_id = ?2;")?
+        defer uws2.finalize_quiet()
+        uws2.bind_text(1, repo_dir)?
+        uws2.bind_text(2, p2)?
+        let _ = uws2.step()?
+        let _ = db.with_transaction() { dt_br_begin_tx(db, p2, "ready", 1410i64)? }?
+        assert domain_tasks_prepare_bug_review_turn(db, mut rt, r2, "m1", false, 1420i64)? is .Ok(_)
+        let _ = try std.sys.Fs.write(a_file, std.bytes.of_str("TAMPERED-BEFORE-SKIP\n"))
+        let skip_res = domain_tasks_dispatch(db, mut rt, "tasks", "skipBugReview", "{\"taskId\":\"$p2\"}", caller, 1430i64)
+        assert skip_res is .Some(.Ok { .. })
+        assert std.sys.Fs.read_text(a_file)? == "initial-content\n"
+        // Tamper revert comment must be logged exactly once (not duplicated by skipBugReview).
+        assert db.query_i64("SELECT COUNT(*) FROM task_activity WHERE task_id = '$p2' AND json_extract(data, '$.code') = 'bug_review_write_reverted';")? == 1
+        // Calling skipBugReview on an already-passed Bug Review must reject with `no_bug_review` before reaping/restoring.
+        let skip_passed = domain_tasks_dispatch(db, mut rt, "tasks", "skipBugReview", "{\"taskId\":\"$parent_tid\"}", caller, 1435i64)
+        assert skip_passed is .Some(.Err { problem_code: .Some("no_bug_review"), .. })
+
+        // 3b. `domain_tasks_sweep_bug_review_timeouts` restores tampered worktree and settles expired review (#37 #1)!
+        let r_create3 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"todo\",\"tasks\":[{\"title\":\"Timeout Target\",\"assignee\":\"a1\",\"bugReview\":{\"enabled\":true,\"assignee\":\"a2\"}}]}",
+            caller, 1440i64,
+        )
+        let p3 = match r_create3 { .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json), _ => "" }
+        let r3 = dt_br_review_task_of(db, p3)? ?? ""
+        let uws3 = db.prepare("UPDATE task_workspace SET path = ?1 WHERE task_id = ?2;")?
+        defer uws3.finalize_quiet()
+        uws3.bind_text(1, repo_dir)?
+        uws3.bind_text(2, p3)?
+        let _ = uws3.step()?
+        let _ = db.with_transaction() { dt_br_begin_tx(db, p3, "ready", 1450i64)? }?
+        assert domain_tasks_prepare_bug_review_turn(db, mut rt, r3, "m1", false, 1460i64)? is .Ok(_)
+        db.exec("UPDATE task_run SET status = 'running', started_at = 1460 WHERE task_id = '$r3' AND role = 'bug_review';")?
+        let _ = try std.sys.Fs.write(a_file, std.bytes.of_str("TAMPERED-BEFORE-TIMEOUT\n"))
+        let timeout_evs = domain_tasks_sweep_bug_review_timeouts(db, mut rt, 1460i64 + 700_000i64)
+        assert !timeout_evs.is_empty()
+        assert std.sys.Fs.read_text(a_file)? == "initial-content\n"
+        assert host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", p3)? == .Some("in_review")
+
+        // 4. `tasks.setParent` rejects reparenting a sibling under a parent that has a Bug-Reviewed subtask (#37 #28)!
+        let r_group = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"backlog\",\"tasks\":[{\"title\":\"Group Parent\",\"assignee\":\"a1\"},{\"title\":\"Sibling\",\"assignee\":\"a1\"}]}",
+            caller, 1500i64,
+        )
+        assert r_group is .Some(.Ok { .. })
+        let grp_id = host_sql_query_opt_text_1(db, "SELECT id FROM task WHERE title = ?1 LIMIT 1;", "Group Parent")? ?? ""
+        let sib_id = host_sql_query_opt_text_1(db, "SELECT id FROM task WHERE title = ?1 LIMIT 1;", "Sibling")? ?? ""
+        // Move `parent_tid` (which has non-cancelled bug review) under `grp_id`, then try moving `sib_id` under `grp_id`.
+        let mp1 = domain_tasks_dispatch(db, mut rt, "tasks", "setParent", "{\"taskId\":\"$parent_tid\",\"parent\":\"$grp_id\"}", caller, 1510i64)
+        assert mp1 is .Some(.Ok { .. })
+        let mp2 = domain_tasks_dispatch(db, mut rt, "tasks", "setParent", "{\"taskId\":\"$sib_id\",\"parent\":\"$grp_id\"}", caller, 1520i64)
+        assert mp2 is .Some(.Err { .. })
+
+        // 5. UTF-8 char-boundary truncation in `tasks.createSubtask` (#37 #55)!
+        db.exec("UPDATE task SET status = 'todo' WHERE id = '$sib_id';")?
+        let sub_conv_id = match host_sql_query_opt_text_1(db, "SELECT id FROM conversation WHERE task_id = ?1 LIMIT 1;", sib_id)? {
+            .Some(cid) => cid,
+            .None => {
+                db.exec(
+                    "INSERT INTO conversation (id, project_id, kind, name, steward_id, task_id, scope, created_at, updated_at)
+                       VALUES ('conv-sub-utf8', 'p1', 'group', 'UTF8 Sub', 'a1', '$sib_id', 'task', 1600, 1600);",
+                )?
+                "conv-sub-utf8"
+            },
+        }
+        let cjk_desc = "修复多字节中文任务标题截断导致乱码的严重回归问题并且验证超过六十四字节边界绝不会切碎字符"
+        let r_sub = domain_tasks_dispatch(
+            db, mut rt, "tasks", "createSubtask",
+            "{\"conversationId\":${std.json.encode<str>(sub_conv_id)},\"expectedAgentId\":\"a1\",\"description\":${std.json.encode<str>(cjk_desc)},\"clientMutationId\":\"cmid-utf8-sub-1\"}",
+            caller, 1610i64,
+        )
+        let sub_tid = match r_sub { .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json), _ => "" }
+        assert !sub_tid.is_empty()
+        let sub_title = host_sql_query_opt_text_1(db, "SELECT title FROM task WHERE id = ?1;", sub_tid)? ?? ""
+        assert sub_title.ends_with("...")
+        assert !sub_title.contains("\u{FFFD}")
+
+        // 6. Board `tasks.list` includes `runFinishedAt` and `waitPeriods` (#37 #25)!
+        let r_list = domain_tasks_dispatch(db, mut rt, "tasks", "list", "{}", caller, 1700i64)
+        let list_json = match r_list { .Some(.Ok { result_json, .. }) => result_json, _ => "" }
+        assert list_json.contains("\"runFinishedAt\":1300")
+        assert list_json.contains("\"waitPeriods\":[{\"status\":\"in_review\"")
+
+        // 7. `domain_tasks_run_archiver` archives stale `done` tasks & prunes 30d settled questions (#37 #23)!
+        let _ = domain_tasks_dispatch(db, mut rt, "tasks", "setSettings", "{\"archiveAfterDays\":3}", caller, 1800i64)
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, created_at, updated_at)
+               VALUES ('t-stale', 'Old Done', '', 'done', 'a1', 'p1', 100, 100);
+             INSERT INTO task_question (id, task_id, agent_id, prompt, options, status, revision, created_at, updated_at)
+               VALUES ('tq-31d', 't-stale', 'a1', 'old?', '[]', 'answered', 1, 100, 100);",
+        )?
+        let far_now = 100i64 + 35i64 * 86_400_000i64
+        let arch_evs = domain_tasks_run_archiver(db, far_now)
+        assert !arch_evs.is_empty()
+        assert host_sql_query_opt_i64_1(db, "SELECT archived_at FROM task WHERE id = ?1;", "t-stale")?.is_some()
+        assert db.query_i64("SELECT COUNT(*) FROM task_question WHERE id = 'tq-31d';")? == 0
+    }
+}
+
+test "W3B6 regression: leader_outbox flush reply, message_worker wake, ask_user cancel+block+inbox, draft_task runtime/thinkingLevel/inbox, finish_task reactToResults (#37 #2/#3/#21/#22/#23/#24, #29 #5/#6)" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-reg2")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('a-lead', 'Leader', 'claude', 'opus', 'm1', 100, 100),
+                      ('a-codex', 'CodexWorker', 'codex', 'gpt-5', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p-home', 'm1', 'Home', 'agent_home', 100, 100),
+                      ('p-code', 'm1', 'Code', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d1', 'm1', '${tmp.path()}', 0, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-code', 'd1', 0);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, created_at, updated_at)
+               VALUES ('c-door', 'p-home', 'group', 'Global Leader', 'a-lead', 'free', 100, 100),
+                      ('c-free', 'p-home', 'group', 'Free Chat', 'a-lead', 'free', 100, 100);
+             INSERT INTO setting (key, value, updated_at)
+               VALUES ('leader.globalChat', '\"c-door\"', 100),
+                      ('tasks.reactToResults', 'true', 100);",
+        )?
+
+        // 1. Survey tool alignment includes memory_sql_query & memory_hot_cache_list
+        assert dt_orch_is_leader_survey_tool("memory_sql_query")
+        assert dt_orch_is_leader_survey_tool("memory_hot_cache_list")
+
+        // 2. `draft_task` resolves explicit `runtime` + `thinkingLevel`, writes inbox draft & emits events!
+        let guard = DtWorkerMessageGuard.new()
+        let budget = DtLeaderRoundBudget.new(3i64)
+        let leader_ctx = DtTaskMcpContext {
+            role: .GlobalLeader,
+            conversation_id: "c-door",
+            agent_id: "a-lead",
+            task_id: .None,
+            run_id: .None,
+            turn_id: "turn-1",
+            wave_seq: .None,
+            chain_depth: 0i64,
+            reverse_senders: [],
+            now_ms: 2000i64,
+        }
+        let r_draft = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, leader_ctx, "draft_task",
+            "{\"title\":\"Codex Job\",\"description\":\"Run tests\",\"project\":\"Code\",\"runtime\":\"codex\",\"thinkingLevel\":\"high\"}",
+        )
+        assert !r_draft.is_error
+        let draft_data = host_sql_query_opt_text_1(db, "SELECT data FROM message WHERE kind = 'task_draft' AND conversation_id = ?1 LIMIT 1;", "c-door")? ?? ""
+        assert draft_data.contains("\"assignee\":\"a-codex\"")
+        assert draft_data.contains("\"thinkingLevel\":\"high\"")
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE kind = 'draft' AND archived = 0;")? == 1
+        assert !rt.recovered_events.is_empty()
+
+        // 3. Seed two active workers (`t-w1`, `t-w2`) and verify `message_worker` queues continuation `task_run` + events!
+        db.exec(
+            "INSERT INTO task (id, title, description, status, created_by_agent, assignee_agent, origin_conversation_id, project_id, machine_id, created_at, updated_at)
+               VALUES ('t-w1', 'Worker One', 'd1', 'in_progress', 'a-lead', 'a-codex', 'c-free', 'p-code', 'm1', 2100, 2100),
+                      ('t-w2', 'Worker Two', 'd2', 'in_progress', 'a-lead', 'a-codex', 'c-door', 'p-code', 'm1', 2100, 2100);
+             INSERT INTO conversation (id, project_id, kind, name, task_id, scope, created_at, updated_at)
+               VALUES ('chat-t-w1', 'p-code', 'group', 'Worker One', 't-w1', 'task', 2100, 2100),
+                      ('chat-t-w2', 'p-code', 'group', 'Worker Two', 't-w2', 'task', 2100, 2100);
+             INSERT INTO task_run (id, task_id, machine_id, status, role, created_at)
+               VALUES ('r-w1', 't-w1', 'm1', 'running', 'executor', 2100),
+                      ('r-w2-prev', 't-w2', 'm1', 'completed', 'executor', 2100);",
+        )?
+        rt.recovered_events.clear()
+        let w1_ctx = DtTaskMcpContext {
+            role: .TaskWorker,
+            conversation_id: "chat-t-w1",
+            agent_id: "a-codex",
+            task_id: .Some("t-w1"),
+            run_id: .Some("r-w1"),
+            turn_id: "r-w1",
+            wave_seq: .None,
+            chain_depth: 0i64,
+            reverse_senders: [],
+            now_ms: 2200i64,
+        }
+        let r_mw = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, w1_ctx, "message_worker",
+            "{\"task\":\"t-w2\",\"body\":\"Please check the schema\"}",
+        )
+        assert !r_mw.is_error
+        let w2_wake = host_sql_query_opt_text_1(
+            db,
+            "SELECT continues_run_id FROM task_run WHERE task_id = ?1 AND status = 'queued' ORDER BY rowid DESC LIMIT 1;",
+            "t-w2",
+        )?
+        assert w2_wake == .Some("r-w2-prev")
+
+        // 4. `ask_user` cancels prior pending question, blocks task, writes compatible activity & syncs inbox!
+        let r_q1 = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, w1_ctx, "ask_user",
+            "{\"question\":\"Which port?\",\"options\":[\"8080\",\"9090\"]}",
+        )
+        assert !r_q1.is_error
+        assert db.query_text("SELECT status FROM task WHERE id = 't-w1';")? == "blocked"
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE task_id = 't-w1' AND kind = 'question' AND archived = 0;")? == 1
+        // Calling `ask_user` from a NEW run cancels prior pending question instead of hitting UNIQUE constraint!
+        let w1_ctx2 = DtTaskMcpContext {
+            role: .TaskWorker, conversation_id: "chat-t-w1", agent_id: "a-codex",
+            task_id: .Some("t-w1"), run_id: .Some("r-w1-2"), turn_id: "r-w1-2",
+            wave_seq: .None, chain_depth: 0i64, reverse_senders: [], now_ms: 2250i64,
+        }
+        db.exec("INSERT INTO task_run (id, task_id, machine_id, status, role, created_at) VALUES ('r-w1-2', 't-w1', 'm1', 'running', 'executor', 2240);")?
+        let r_q2 = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, w1_ctx2, "ask_user",
+            "{\"question\":\"Confirm TLS?\"}",
+        )
+        assert !r_q2.is_error
+        assert db.query_i64("SELECT COUNT(*) FROM task_question WHERE task_id = 't-w1' AND status = 'pending';")? == 1
+
+        // 5. `report_to_leader` + `domain_tasks_flush_leader_outbox` enqueues queued leader reply onto `rt.pending_replies`!
+        let r_rep = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, w1_ctx2, "report_to_leader",
+            "{\"report\":\"Progress update for leader\"}",
+        )
+        assert !r_rep.is_error
+        let flush_evs = domain_tasks_flush_leader_outbox(db, mut rt, true, 5000i64)
+        assert !flush_evs.is_empty()
+        assert !rt.pending_replies.is_empty()
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-door' AND author = 'agent' AND status = 'queued';")? == 1
+
+        // 6. `finish_task` with `reactToResults=true` enqueues maker reaction reply onto `rt.pending_replies`!
+        rt.pending_replies.clear()
+        db.exec("UPDATE task SET status = 'in_progress' WHERE id = 't-w1';")?
+        let r_fin = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, w1_ctx2, "finish_task",
+            "{\"summary\":\"Completed all checks\",\"status\":\"in_review\"}",
+        )
+        assert !r_fin.is_error
+        assert !rt.pending_replies.is_empty()
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-free' AND author = 'agent' AND status = 'queued';")? == 1
+    }
+}
+
+test "W3B6 wave2 regression (#156 #4): flat-batch board projection parity (ancestor waitingOn, nearest via, nextAction, omitted null fields, waitPeriods)" {
+    provide { SqliteFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-proj-batch")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'm1', 'Demo', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d1', 'm1', '/tmp/d1', 0, 100, 100), ('d2', 'm1', '/tmp/d2', 0, 100, 100);
+             INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, parent_id, pinned, created_at, updated_at)
+               VALUES ('t-dep-1', 1, 'Dep One', 'big desc', 'in_progress', 'a1', 'p1', NULL, 1, 100, 100),
+                      ('t-dep-2', 2, 'Dep Two', '', 'cancelled', 'a1', 'p1', NULL, 0, 100, 100),
+                      ('t-parent', 3, 'Parent Plan', '', 'in_progress', 'a1', 'p1', NULL, 0, 100, 200),
+                      ('t-child', 4, 'Child Task', '', 'in_progress', 'a1', 'p1', 't-parent', 0, 100, 300),
+                      ('t-done', 5, 'Done Task', '', 'done', 'a1', 'p1', 't-parent', 1, 100, 400),
+                      ('t-rev-sub', 6, 'BugRev Sub', '', 'in_review', 'a1', 'p1', NULL, 0, 100, 500);
+             INSERT INTO task_workspace (task_id, directory_id, position)
+               VALUES ('t-child', 'd2', 1), ('t-child', 'd1', 0);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, review_task_id, phase, round, max_rounds, updated_at)
+               VALUES ('t-child', '{}', 'a1', 't-rev-sub', 'reviewing', 1, 2, 500);
+             -- Parent waits on #1 and #2; child ALSO directly waits on #1 (nearest depth wins -> via:null for #1, via:3 for #2!).
+             INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at)
+               VALUES ('t-parent', 't-dep-1', 1, 100),
+                      ('t-parent', 't-dep-2', 1, 100),
+                      ('t-child', 't-dep-1', 1, 100);
+             INSERT INTO task_run (id, task_id, status, role, created_at, started_at, finished_at)
+               VALUES ('r-old', 't-done', 'failed', 'executor', 110, 110, 120),
+                      ('r-new', 't-done', 'completed', 'executor', 200, 210, 350),
+                      ('r-open', 't-child', 'running', 'executor', 250, 260, NULL);
+             INSERT INTO task_activity (id, task_id, kind, actor, body, data, created_at)
+               VALUES ('act-1', 't-done', 'status', 'agent', NULL, '{\"from\":\"in_progress\",\"to\":\"in_review\"}', 250),
+                      ('act-2', 't-done', 'status', 'user', NULL, '{\"from\":\"in_review\",\"to\":\"done\"}', 390),
+                      ('act-3', 't-child', 'comment', 'user', 'hi', '{}', 280);",
+        )?
+
+        let raw = dt_snapshot_board_list_filtered(db, "exclude", .Some("p1"))?
+        let arr = std.json.Value.parse(raw)?
+        // Find t-child (updated_at=300, index 2 after t-rev-sub=500, t-done=400)
+        let rev_sub = arr.at(0)?
+        let done_t = arr.at(1)?
+        let child_t = arr.at(2)?
+        let parent_t = arr.at(3)?
+        let dep1_t = arr.at(5)?
+
+        assert rev_sub.get("id")?.as_str() == .Some("t-rev-sub")
+        assert rev_sub.get("bugReviewTargetId")?.as_str() == .Some("t-child")
+
+        assert done_t.get("id")?.as_str() == .Some("t-done")
+        assert done_t.get("completedAt")?.as_i64() == .Some(390i64)
+        assert done_t.get("runFinishedAt")?.as_i64() == .Some(350i64)
+        assert done_t.get("pinned")?.as_bool() == .Some(false)
+        assert done_t.get("nextAction")?.as_str() == .Some("done")
+        assert done_t.get("waitPeriods")?.at(0)?.get("status")?.as_str() == .Some("in_review")
+        assert done_t.get("waitPeriods")?.at(0)?.get("end")?.as_i64() == .Some(390i64)
+
+        assert child_t.get("id")?.as_str() == .Some("t-child")
+        // Null completedAt / runFinishedAt MUST be omitted (not serialized as null)!
+        assert (try child_t.get("completedAt")).is_err()
+        assert (try child_t.get("runFinishedAt")).is_err()
+        assert child_t.get("comments")?.as_i64() == .Some(1i64)
+        assert child_t.get("lastActivityAt")?.as_i64() == .Some(280i64)
+        assert child_t.get("directoryIds")?.at(0)?.as_str() == .Some("d1")
+        assert child_t.get("directoryIds")?.at(1)?.as_str() == .Some("d2")
+        // Inherited waitingOn: #1 has direct via:null (nearest depth), #2 has via:3 (from parent #3) -> nextAction="queued"!
+        assert child_t.get("nextAction")?.as_str() == .Some("queued")
+        assert child_t.get("waitingOn")?.at(0)?.get("number")?.as_i64() == .Some(1i64)
+        assert child_t.get("waitingOn")?.at(0)?.get("via")?.is_null() == true
+        assert child_t.get("waitingOn")?.at(1)?.get("number")?.as_i64() == .Some(2i64)
+        assert child_t.get("waitingOn")?.at(1)?.get("via")?.as_i64() == .Some(3i64)
+        assert child_t.get("waitingOn")?.at(1)?.get("state")?.as_str() == .Some("cancelled")
+
+        // Parent has 2 non-cancelled children (t-child + t-done), 1 done.
+        assert parent_t.get("subtasks")?.get("total")?.as_i64() == .Some(2i64)
+        assert parent_t.get("subtasks")?.get("done")?.as_i64() == .Some(1i64)
+
+        // Dep1 blocks both t-parent and t-child (both open, non-archived) -> downstreamBlockCount == 2!
+        assert dep1_t.get("id")?.as_str() == .Some("t-dep-1")
+        assert dep1_t.get("downstreamBlockCount")?.as_i64() == .Some(2i64)
+        assert dep1_t.get("pinned")?.as_bool() == .Some(true)
+    }
+}

@@ -122,6 +122,8 @@ priv fn host_parse_driver_event(
             let raw_data = match try acp_cursor_raw_str(dcur) { .Ok(s) => s, .Err(_) => "{}" }
             .Signal { name: "steer_receipt", data: raw_data }
         }
+    } else if !kind.is_empty() && acp_json_opt_field(pcur, "data") is .Some(dc) {
+        .Signal { name: kind, data: ext_raw(dc) }
     } else {
         return .None
     }

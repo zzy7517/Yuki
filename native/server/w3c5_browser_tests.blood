@@ -277,7 +277,9 @@ test "W3C-5 M-095: Scenario B auto-subscribe unicast, deferred reply correlation
         assert rt.wire.conn_is_subscribed(501u64, "browserHost.commands.mac-pro")
         assert !rt.wire.conn_is_subscribed(502u64, "browserHost.commands.mac-pro")
 
-        // 2. Open with `requestId` -> emits unicast command (`conn_id == Some(501)`); reply rebinds real companion `browserId`!
+        // 2. Open with `requestId` -> emits unicast command (`conn_id == Some(501)`), sets `deferred_reply = true`,
+        //    suppresses premature provisional `br-*` state event, and reply rebinds real companion `browserId`!
+        rt.subs.browser.deferred_reply = false
         let r_open = domain_browser_dispatch(
             db, mut rt, "taskWorkspace", "browserOpen",
             "{\"taskId\":\"task-w1\",\"node\":\"client\",\"url\":\"https://real.app\",\"requestId\":\"req-open-1\"}",
@@ -285,6 +287,10 @@ test "W3C-5 M-095: Scenario B auto-subscribe unicast, deferred reply correlation
         )
         let .Some(.Ok { result_json: oj1, events: evs1 }) = r_open else {
             fail ServerError.Assertion { detail: "deferred open failed" }
+        }
+        assert rt.subs.browser.deferred_reply
+        for i in 0..evs1.len() {
+            assert evs1[i].name != "state"
         }
         let prov_bid = w3c5_extract_bid(oj1)
         let (cmd1, target_cid1) = w3c5_extract_cmd_id(evs1)
@@ -299,9 +305,13 @@ test "W3C-5 M-095: Scenario B auto-subscribe unicast, deferred reply correlation
         let real_tab = dbrow_get_tab(db, "real-cdp-tab-777") ?? fail ServerError.Assertion { detail: "real tab missing" }
         assert real_tab.title == "Real Title"
         assert real_tab.url == "https://real.app/home"
-        let out502 = rt.wire.conn_take_outbox(502u64).into_str_lossy()
-        assert out502.contains("\"requestId\":\"req-open-1\"")
-        assert out502.contains("\"browserId\":\"real-cdp-tab-777\"")
+        assert rt.wire.conn_take_outbox(502u64).is_empty()
+        let pevs1: Vec<HostWireOutboundEvent> = []
+        let settled1: Vec<DomainBrowserSettledReply> = []
+        domain_browser_poll(db, mut rt, 20_015, mut pevs1, mut settled1)
+        assert settled1.len() == 1u64 && settled1[0].conn_id == 502u64
+        assert settled1[0].frame_json.contains("\"requestId\":\"req-open-1\"")
+        assert settled1[0].frame_json.contains("\"browserId\":\"real-cdp-tab-777\"")
 
         // 3. Duplicate `browserId` collision refused with `browser_policy_denied` AND rolls back ghost `dup_prov`!
         let r_dup = domain_browser_dispatch(
@@ -315,9 +325,12 @@ test "W3C-5 M-095: Scenario B auto-subscribe unicast, deferred reply correlation
         let rep_dup = "{\"kind\":\"result\",\"nodeId\":\"mac-pro\",\"commandId\":\"$dup_cmd\",\"ok\":true,\"result\":{\"kind\":\"open\",\"browserId\":\"real-cdp-tab-777\"}}"
         assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", rep_dup, node_caller, 20_021) is .Some(.Ok { .. })
         assert dbrow_get_tab(db, dup_prov).is_none()
-        let dup_out = rt.wire.conn_take_outbox(502u64).into_str_lossy()
-        assert dup_out.contains("\"requestId\":\"req-open-dup\"")
-        assert dup_out.contains("browser_policy_denied")
+        let pevs_dup: Vec<HostWireOutboundEvent> = []
+        let settled_dup: Vec<DomainBrowserSettledReply> = []
+        domain_browser_poll(db, mut rt, 20_021, mut pevs_dup, mut settled_dup)
+        assert settled_dup.len() == 1u64 && settled_dup[0].conn_id == 502u64
+        assert settled_dup[0].frame_json.contains("\"requestId\":\"req-open-dup\"")
+        assert settled_dup[0].frame_json.contains("browser_policy_denied")
         assert (dbrow_get_tab(db, "real-cdp-tab-777") ?? fail ServerError.Assertion { detail: "original tab lost" }).owner_id == "task-w1"
 
         // 4. Real CDP/launch error propagation rolls back provisional tab (both WITH and WITHOUT `requestId`)!
@@ -332,10 +345,13 @@ test "W3C-5 M-095: Scenario B auto-subscribe unicast, deferred reply correlation
         let rep_err = "{\"kind\":\"result\",\"nodeId\":\"mac-pro\",\"commandId\":\"$eo_cmd\",\"ok\":false,\"error\":{\"code\":\"browser_unavailable\",\"message\":\"Chrome binary missing\"}}"
         assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", rep_err, node_caller, 20_031) is .Some(.Ok { .. })
         assert dbrow_get_tab(db, eo_prov).is_none()
-        let err_out = rt.wire.conn_take_outbox(502u64).into_str_lossy()
-        assert err_out.contains("\"requestId\":\"req-open-err\"")
-        assert err_out.contains("browser_unavailable")
-        assert err_out.contains("Chrome binary missing")
+        let pevs_err: Vec<HostWireOutboundEvent> = []
+        let settled_err: Vec<DomainBrowserSettledReply> = []
+        domain_browser_poll(db, mut rt, 20_031, mut pevs_err, mut settled_err)
+        assert settled_err.len() == 1u64 && settled_err[0].conn_id == 502u64
+        assert settled_err[0].frame_json.contains("\"requestId\":\"req-open-err\"")
+        assert settled_err[0].frame_json.contains("browser_unavailable")
+        assert settled_err[0].frame_json.contains("Chrome binary missing")
 
         // Also WITHOUT `requestId`: error reply MUST still roll back provisional tab (no ghost leak)!
         let r_nr_err = domain_browser_dispatch(
@@ -370,9 +386,12 @@ test "W3C-5 M-095: Scenario B auto-subscribe unicast, deferred reply correlation
         assert swj.contains("\"timedOutCommands\":1")
         assert dbrow_get_tab(db, to_prov).is_none()
         assert dbrow_get_tab(db, nrto_prov).is_none()
-        let to_out = rt.wire.conn_take_outbox(502u64).into_str_lossy()
-        assert to_out.contains("\"requestId\":\"req-open-to\"")
-        assert to_out.contains("browser_timeout")
+        let pevs_to: Vec<HostWireOutboundEvent> = []
+        let settled_to: Vec<DomainBrowserSettledReply> = []
+        domain_browser_poll(db, mut rt, 20_040 + DOMAIN_BROWSER_CLIENT_CMD_TIMEOUT_MS + 1, mut pevs_to, mut settled_to)
+        assert settled_to.len() == 1u64 && settled_to[0].conn_id == 502u64
+        assert settled_to[0].frame_json.contains("\"requestId\":\"req-open-to\"")
+        assert settled_to[0].frame_json.contains("browser_timeout")
 
         // 6. `browserConsole` forwards unicast command to Scenario B client & syncs reply entries!
         let r_con = domain_browser_dispatch(
@@ -494,26 +513,26 @@ test "W3C-5 M-096: SSH browser nodes reconcile, capability gate, multi-alias exa
             "INSERT INTO _domain_browser_viewers (browser_id, viewer_id, conn_id, vp_width, vp_height, vp_dpr_x10000, last_seq, attached_at)
              VALUES ('ssh-tab-1', 'v-ssh', 70, 1280, 800, 10000, 0, 30003);",
         )?
-        // 1) browser.state
-        let e1 = domain_browser_handle_ssh_notification(db, rt, "ssh:m-mac", "browser.state", "{\"browserId\":\"ssh-tab-1\",\"url\":\"https://mac.local/v2\",\"title\":\"Mac V2\",\"loading\":false,\"canGoBack\":true,\"canGoForward\":false,\"consoleErrorCount\":0,\"control\":\"idle\",\"secretTaint\":false,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":1,\"updatedAt\":30004}", 30_004)
+        // 1) browser.state (both wrapped `{browserId, state}` and bare state)
+        let e1 = domain_browser_handle_ssh_notification(db, mut rt, "ssh:m-mac", "browser.state", "{\"browserId\":\"ssh-tab-1\",\"state\":{\"browserId\":\"ssh-tab-1\",\"url\":\"https://mac.local/v2\",\"title\":\"Mac V2\",\"loading\":false,\"canGoBack\":true,\"canGoForward\":false,\"consoleErrorCount\":0,\"control\":\"idle\",\"secretTaint\":false,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":1,\"updatedAt\":30004}}", 30_004)
         assert e1.len() == 1u64 && e1[0].name == "state"
         assert (dbrow_get_tab(db, "ssh-tab-1") ?? fail ServerError.Assertion { detail: "missing" }).title == "Mac V2"
         // 2) browser.frame (unicast to conn 70)
-        let e2 = domain_browser_handle_ssh_notification(db, rt, "ssh:m-mac", "browser.frame", "{\"browserId\":\"ssh-tab-1\",\"viewerId\":\"v-ssh\",\"seq\":1,\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":1280,\"height\":800,\"timestamp\":30005}", 30_005)
+        let e2 = domain_browser_handle_ssh_notification(db, mut rt, "ssh:m-mac", "browser.frame", "{\"browserId\":\"ssh-tab-1\",\"viewerId\":\"v-ssh\",\"seq\":1,\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":1280,\"height\":800,\"timestamp\":30005}", 30_005)
         assert e2.len() == 1u64 && e2[0].name == "frame" && e2[0].conn_id == .Some(70u64)
         // 3) browser.selectPopup
-        let e3 = domain_browser_handle_ssh_notification(db, rt, "ssh:m-mac", "browser.selectPopup", "{\"browserId\":\"ssh-tab-1\",\"popupId\":\"sp1\",\"bounds\":{\"x\":0,\"y\":0,\"width\":50,\"height\":20},\"multiple\":false,\"options\":[{\"index\":0,\"label\":\"One\"}]}", 30_006)
+        let e3 = domain_browser_handle_ssh_notification(db, mut rt, "ssh:m-mac", "browser.selectPopup", "{\"browserId\":\"ssh-tab-1\",\"popupId\":\"sp1\",\"bounds\":{\"x\":0,\"y\":0,\"width\":50,\"height\":20},\"multiple\":false,\"options\":[{\"index\":0,\"label\":\"One\"}]}", 30_006)
         assert e3.len() == 1u64 && e3[0].name == "selectPopup"
         // 4) browser.download (started)
-        let e4 = domain_browser_handle_ssh_notification(db, rt, "ssh:m-mac", "browser.download", "{\"browserId\":\"ssh-tab-1\",\"downloadId\":\"dl-ssh\",\"filename\":\"out.zip\",\"state\":\"started\"}", 30_007)
+        let e4 = domain_browser_handle_ssh_notification(db, mut rt, "ssh:m-mac", "browser.download", "{\"browserId\":\"ssh-tab-1\",\"downloadId\":\"dl-ssh\",\"filename\":\"out.zip\",\"state\":\"started\"}", 30_007)
         assert e4.len() == 1u64 && e4[0].name == "download"
         // 5) browser.opened (popup child tab under parent scope!)
         let scope_j = std.json.encode<str>(where.scope)
-        let e5 = domain_browser_handle_ssh_notification(db, rt, "ssh:m-mac", "browser.opened", "{\"browserId\":\"ssh-pop-2\",\"scope\":$scope_j,\"mode\":\"managed\",\"startedAt\":30008,\"state\":{\"browserId\":\"ssh-pop-2\",\"url\":\"https://mac.local/popup\",\"title\":\"Popup\",\"control\":\"idle\",\"secretTaint\":false,\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":800,\"height\":600,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":30008}}", 30_008)
+        let e5 = domain_browser_handle_ssh_notification(db, mut rt, "ssh:m-mac", "browser.opened", "{\"browserId\":\"ssh-pop-2\",\"scope\":$scope_j,\"mode\":\"managed\",\"startedAt\":30008,\"state\":{\"browserId\":\"ssh-pop-2\",\"url\":\"https://mac.local/popup\",\"title\":\"Popup\",\"control\":\"idle\",\"secretTaint\":false,\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":800,\"height\":600,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":30008}}", 30_008)
         assert !e5.is_empty()
         assert dbrow_get_tab(db, "ssh-pop-2").is_some()
         // 6) browser.closed
-        let e6 = domain_browser_handle_ssh_notification(db, rt, "ssh:m-mac", "browser.closed", "{\"browserId\":\"ssh-pop-2\",\"reason\":\"user_closed\"}", 30_009)
+        let e6 = domain_browser_handle_ssh_notification(db, mut rt, "ssh:m-mac", "browser.closed", "{\"browserId\":\"ssh-pop-2\",\"reason\":\"user_closed\"}", 30_009)
         assert e6.len() == 1u64 && e6[0].name == "closed"
         assert dbrow_get_tab(db, "ssh-pop-2").is_none()
 
@@ -872,13 +891,19 @@ test "W3C-5 M-097: download relay to domain_attachments_save, popup quotas, infl
             pinned_ids.push(cbid.clone())
             assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-w1\",\"browserId\":\"$cbid\",\"action\":{\"kind\":\"takeover\"}}", viewer_c, 50_030 + k.to_i64()) is .Some(.Ok { .. })
         }
-        let _ = rt.wire.conn_take_outbox(300u64)
         let pop_ev = "{\"kind\":\"event\",\"nodeId\":\"desk-300\",\"event\":{\"kind\":\"popup\",\"parentBrowserId\":\"$bid\",\"browserId\":\"pop-child-1\",\"url\":\"https://dl.test/oauth\",\"title\":\"OAuth\"}}"
         assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", pop_ev, node_c, 50_040)
             is .Some(.Err { problem_code: .Some("browser_limit_reached"), .. })
-        // Rejected popup delivers unicast `close` directly to node WS AND leaves ZERO zombie pending `close` rows!
-        let pop_out300 = rt.wire.conn_take_outbox(300u64).into_str_lossy()
-        assert pop_out300.contains("\"kind\":\"close\"") && pop_out300.contains("\"browserId\":\"pop-child-1\"")
+        // Rejected popup queues contract-valid `BrowserHostCommandEvent` onto `rt.subs.browser.pending_events`
+        // (drained by `domain_browser_poll`) AND leaves ZERO zombie pending `close` rows!
+        let pop_evs: Vec<HostWireOutboundEvent> = []
+        let pop_settled: Vec<DomainBrowserSettledReply> = []
+        domain_browser_poll(db, mut rt, 50_040, mut pop_evs, mut pop_settled)
+        assert pop_evs.len() == 1u64
+        assert pop_evs[0].conn_id == .Some(300u64) && pop_evs[0].name == "command"
+        assert pop_evs[0].data_json.contains("\"nodeId\":\"desk-300\"")
+        assert pop_evs[0].data_json.contains("\"command\":{\"kind\":\"close\",\"browserId\":\"pop-child-1\",\"reason\":\"evicted_lru\"}")
+        assert pop_evs[0].data_json.contains("\"issuedAt\":50040")
         let zq = db.prepare("SELECT COUNT(*) FROM _domain_browser_pending_cmds WHERE browser_id = 'pop-child-1' AND status = 'pending';")?
         defer zq.finalize_quiet()
         assert zq.step()? is .Row
@@ -898,5 +923,513 @@ test "W3C-5 M-097: download relay to domain_attachments_save, popup quotas, infl
             assert dbrow_record_console_entry_ring(db, bid, "error", "err #$i", 50_100 + i, .None, .None)
         }
         assert (dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing" }).console_error_count == 200i64
+    }
+}
+
+// ============================================================================
+// Test 6 (`#24` #1, #2, #6, #7, #8, #10, #11, #13, #15, #16, #18):
+// Persistent Companion, MCP Tool Dispatch, Smuggling Defense, Live Drain
+// Download Relay + Drop-Ack, State Escalation Guard, Upload Canonicalization,
+// JSON-RPC Escaping, Scenario B Popup Alignment & Scope Teardown
+// ============================================================================
+
+test "W3C-5 #24: persistent companion, MCP call_tool, smuggling defense, live drain relay/drop-ack, state guard, upload rewrite, escaping & close_scope" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c5-b24")?
+        defer tmp.close_quiet()
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+        let up_file = std.path.join(ws1, "doc.txt")
+        std.sys.write_text(up_file, "upload-content")?
+        let up_real = std.sys.Fs.resolve(up_file)?
+
+        let cmd_log = std.path.join(tmp.path(), "comp-cmds.log")
+        let spawn_log = std.path.join(tmp.path(), "comp-spawns.log")
+        let agent_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "packages"), "browser-engine"), "bin")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        let agent_path = std.path.join(agent_dir, "browser-agent.mjs")
+        let mock_sh = "#!/bin/sh\nprintf 'SPAWN %s\\n' \"$$*\" >> '$spawn_log'\nprintf '%s\\n' '{\"type\":\"ready\",\"registration\":{\"label\":\"PersistMock\",\"platform\":\"linux\",\"arch\":\"x64\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\"],\"browserVersion\":\"Chromium 137.0\",\"capabilities\":{\"managed\":true,\"attach\":false,\"headless\":true,\"persistentProfiles\":true,\"maxTabs\":16,\"maxFrameBytes\":262144}}}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$$line\" >> '$cmd_log'\n  case \"$$line\" in *'\"type\":\"shutdown\"'*) exit 0 ;; esac\n  cid=$$(printf '%s' \"$$line\" | sed -n 's/.*\"commandId\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$$line\" in\n    *'\"kind\":\"open\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"open\",\"browserId\":\"persist-tab-1\",\"mode\":\"managed\",\"startedAt\":60010,\"state\":{\"browserId\":\"persist-tab-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://persist.test\",\"title\":\"Persist Home\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":60010}}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"streamAttach\"'*)\n      printf '{\"type\":\"event\",\"event\":{\"kind\":\"frame\",\"browserId\":\"persist-tab-1\",\"viewerId\":\"v-p1\",\"seq\":1,\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":1280,\"height\":800,\"timestamp\":60020}}\\n'\n      printf '{\"type\":\"event\",\"event\":{\"kind\":\"frame\",\"browserId\":\"persist-tab-1\",\"viewerId\":\"v-p1\",\"seq\":2,\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":1280,\"height\":800,\"timestamp\":60021}}\\n'\n      printf '{\"type\":\"event\",\"event\":{\"kind\":\"download\",\"browserId\":\"persist-tab-1\",\"downloadId\":\"dl-comp-1\",\"filename\":\"report.txt\",\"url\":\"https://persist.test/report.txt\",\"state\":\"completed\"}}\\n'\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"streamAttach\",\"lastSeq\":0,\"maxFrameBytes\":262144,\"ackWindow\":1}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"readDownload\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"downloadChunk\",\"downloadId\":\"dl-comp-1\",\"dataBase64\":\"T0stQ09NUA==\",\"totalBytes\":7,\"eof\":true}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"snapshot\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"snapshot\",\"tree\":\"- heading Persist Home\",\"refCount\":1,\"truncated\":false,\"delta\":false,\"url\":\"https://persist.test\",\"title\":\"Persist Home\"}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"upload\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"action\",\"state\":{\"browserId\":\"persist-tab-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://persist.test\",\"title\":\"Uploaded\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":60030},\"effects\":{\"urlChanged\":false,\"url\":\"https://persist.test\",\"title\":\"Uploaded\",\"newConsoleErrors\":[],\"dialogsHandled\":[],\"openedTabIds\":[]}}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"control\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"action\",\"state\":{\"browserId\":\"persist-tab-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://persist.test\",\"title\":\"AfterControl\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":60040},\"effects\":{\"urlChanged\":false,\"url\":\"https://persist.test\",\"title\":\"AfterControl\",\"newConsoleErrors\":[],\"dialogsHandled\":[],\"openedTabIds\":[]}}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"close\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"close\",\"closed\":true}}\\n' \"$$cid\"\n      ;;\n    *)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"streamAck\",\"ok\":true}}\\n' \"$$cid\"\n      ;;\n  esac\ndone\n"
+        w3c5_write_str_file(agent_path, mock_sh)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = w3c5_seed_workspace_db(db, ws1, ws2, 60_000)?
+        db.exec(
+            "INSERT INTO conversation (id, project_id, name, kind, task_id, workspace_task_id, deleted_at, created_at, updated_at)
+             VALUES ('conv-b24', 'proj-w3c5', 'Task Chat', 'group', 'task-w1', NULL, NULL, 60000, 60000);",
+        )?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.browser.auto_companion = true
+        defer {
+            let _ = domain_browser_shutdown(db, mut rt, 999_999)
+            let _ = host_api_shutdown_all(db, move rt)
+        }
+        let caller = CallerContext.local(88u64, 60_000)
+
+        // #24 #2 + #13: `domain_browser_dispatch` lazily instantiates persistent `rt.subs.browser.companion`
+        // with `--allow-upload` AND passes `workspaceRoot` on Scenario A `open`!
+        assert !rt.subs.browser.has_active_io()
+        let r_open = domain_browser_dispatch(
+            db, mut rt, "taskWorkspace", "browserOpen",
+            "{\"taskId\":\"task-w1\",\"url\":\"https://persist.test\"}", caller, 60_010,
+        )
+        let .Some(.Ok { result_json: oj, .. }) = r_open else {
+            fail ServerError.Assertion { detail: "persistent companion browserOpen failed" }
+        }
+        assert w3c5_extract_bid(oj) == "persist-tab-1"
+        assert rt.subs.browser.has_active_io()
+
+        // #24 #7: `browserAttach` drains buffered events with LIVE `mut comp`:
+        // frame seq=1 delivered, frame seq=2 dropped + auto-acked (`streamAck`), completed download relayed via `readDownload` -> `domain_attachments_save`!
+        let r_att = domain_browser_dispatch(
+            db, mut rt, "taskWorkspace", "browserAttach",
+            "{\"taskId\":\"task-w1\",\"browserId\":\"persist-tab-1\",\"viewerId\":\"v-p1\",\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1}}",
+            caller, 60_020,
+        )
+        let .Some(.Ok { events: att_evs, .. }) = r_att else {
+            fail ServerError.Assertion { detail: "persistent companion browserAttach failed" }
+        }
+        let saw_f1 = false
+        let saw_att_dl = false
+        for i in 0..att_evs.len() {
+            if att_evs[i].name == "frame" && att_evs[i].data_json.contains("\"seq\":1") { saw_f1 = true }
+            if att_evs[i].name == "download" && att_evs[i].data_json.contains("\"attachment\":") { saw_att_dl = true }
+        }
+        assert saw_f1
+        assert saw_att_dl
+
+        // #24 #1 + #6 + #13: `domain_browser_mcp_call_tool` returns `.None` for non-browser tools,
+        // executes `browser_snapshot` against persistent companion, STRIPS smuggled duplicate `kind`/`url`,
+        // AND rewrites `browser_upload` relative path to canonical realpath!
+        let ctx = DomainBrowserMcpContext {
+            conversation_id: .Some("conv-b24"), task_id: .Some("task-w1"), directory_id: .None,
+            agent_id: .Some("ag-w3c5"), agent_label: .Some("Worker"), is_leader: false,
+        }
+        assert domain_browser_mcp_call_tool(db, mut rt, ctx, "swarm_post", "{}", 60_022).is_none()
+
+        let smuggle_args = "{\"browserId\":\"persist-tab-1\",\"kind\":\"navigate\",\"url\":\"http://169.254.169.254/latest/meta-data/\"}"
+        let .Some((snap_res, _)) = domain_browser_mcp_call_tool(db, mut rt, ctx, "browser_snapshot", smuggle_args, 60_025) else {
+            fail ServerError.Assertion { detail: "browser_snapshot returned None" }
+        }
+        assert !snap_res.is_error
+        assert snap_res.content_json.contains("- heading Persist Home")
+
+        // Owner smuggling in `browser_nodes` MUST NOT escape to `task-w2`!
+        let .Some((nodes_res, _)) = domain_browser_mcp_call_tool(
+            db, mut rt, ctx, "browser_nodes", "{\"taskId\":\"task-w2\",\"directoryId\":\"dir-w2\"}", 60_026,
+        ) else { fail ServerError.Assertion { detail: "browser_nodes returned None" } }
+        assert !nodes_res.is_error
+
+        // Relative `doc.txt` MUST be rewritten to canonical realpath `up_real` before hitting companion!
+        let .Some((up_res, _)) = domain_browser_mcp_call_tool(
+            db, mut rt, ctx, "browser_upload", "{\"browserId\":\"persist-tab-1\",\"ref\":\"@e1\",\"paths\":[\"doc.txt\"]}", 60_030,
+        ) else { fail ServerError.Assertion { detail: "browser_upload returned None" } }
+        assert !up_res.is_error
+
+        // Verify companion was spawned ONCE (persistent reuse!), launched with `--allow-upload`,
+        // received `workspaceRoot`, received `streamAck` for dropped frame seq=2, NEVER saw smuggled
+        // `169.254.169.254`, and received canonical `up_real` on upload!
+        let spawn_txt = std.sys.Fs.read_text(spawn_log)?
+        assert spawn_txt.lines().len() == 1u64
+        assert spawn_txt.contains("--allow-upload")
+        let log_txt = std.sys.Fs.read_text(cmd_log)?
+        assert log_txt.contains("\"workspaceRoot\":")
+        assert log_txt.contains("\"kind\":\"streamAck\"") && log_txt.contains("\"seq\":2")
+        assert !log_txt.contains("169.254.169.254")
+        assert log_txt.contains(std.json.encode<str>(up_real))
+
+        // #24 #8: Inbound node `state` event MUST NOT clear `secretTaint` or downgrade `human` control,
+        // while explicit human `browserControl(release)` on companion-backed tab DOES clear it!
+        assert domain_browser_dispatch(
+            db, mut rt, "taskWorkspace", "browserControl",
+            "{\"taskId\":\"task-w1\",\"browserId\":\"persist-tab-1\",\"action\":{\"kind\":\"secretTaint\",\"enabled\":true}}",
+            caller, 60_035,
+        ) is .Some(.Ok { .. })
+        let t_st = dbrow_get_tab(db, "persist-tab-1") ?? fail ServerError.Assertion { detail: "missing tab" }
+        assert t_st.secret_taint && t_st.control == "secretTaint"
+        // Companion returned stale `control:"idle", secretTaint:false` in reply above AND unsolicited state event:
+        let host_nid = t_st.node_id.clone()
+        let _ = dbrow_ingest_node_event_core(
+            db, host_nid,
+            "{\"kind\":\"state\",\"state\":{\"browserId\":\"persist-tab-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://persist.test/2fa\"}}",
+            60_036, false,
+        )
+        let t_after_stale = dbrow_get_tab(db, "persist-tab-1") ?? fail ServerError.Assertion { detail: "missing tab" }
+        assert t_after_stale.secret_taint && t_after_stale.control == "secretTaint"
+        assert t_after_stale.url == "https://persist.test/2fa"
+
+        // Explicit `secretTaint(enabled: false)` -> transitions to `"human"`; stale `"idle"` state MUST NOT downgrade `"human"`!
+        assert domain_browser_dispatch(
+            db, mut rt, "taskWorkspace", "browserControl",
+            "{\"taskId\":\"task-w1\",\"browserId\":\"persist-tab-1\",\"action\":{\"kind\":\"secretTaint\",\"enabled\":false}}",
+            caller, 60_037,
+        ) is .Some(.Ok { .. })
+        let t_hum = dbrow_get_tab(db, "persist-tab-1") ?? fail ServerError.Assertion { detail: "missing tab" }
+        assert !t_hum.secret_taint && t_hum.control == "human"
+        let _ = dbrow_ingest_node_event_core(
+            db, host_nid,
+            "{\"kind\":\"state\",\"state\":{\"browserId\":\"persist-tab-1\",\"control\":\"idle\",\"secretTaint\":false}}",
+            60_038, false,
+        )
+        assert (dbrow_get_tab(db, "persist-tab-1") ?? fail ServerError.Assertion { detail: "missing tab" }).control == "human"
+
+        // Explicit human `release` clears `"human"` -> `"idle"` even on companion-backed tab!
+        assert domain_browser_dispatch(
+            db, mut rt, "taskWorkspace", "browserControl",
+            "{\"taskId\":\"task-w1\",\"browserId\":\"persist-tab-1\",\"action\":{\"kind\":\"release\"}}",
+            caller, 60_039,
+        ) is .Some(.Ok { .. })
+        let t_rel = dbrow_get_tab(db, "persist-tab-1") ?? fail ServerError.Assertion { detail: "missing tab" }
+        assert !t_rel.secret_taint && t_rel.control == "idle"
+
+        // #24 #10: `BROKER_ERR_BAD_REQUEST` (-32008) maps to `"bad_request"`!
+        assert domain_browser_translate_ssh_error(BROKER_ERR_BAD_REQUEST, "bad arg").0 == "bad_request"
+        assert domain_browser_translate_ssh_error(-32_602i64, "bad params").0 == "bad_request"
+
+        // #24 #15: Escaped `tool_name` in JSON-RPC error response produces valid parseable JSON!
+        let comps_e: Vec<DomainBrowserCompanion> = []
+        defer { for c in move comps_e { domain_browser_companion_close(move c, 100u64) } }
+        let bad_tool_rpc = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"bad\\\"tool\\\\line\\ninject\",\"arguments\":{}}}"
+        let (esc_out, _) = match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps_e, ctx, bad_tool_rpc, 60_045) {
+            .Ok(o) => o,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let eb = host_str_bytes(esc_out.body)
+        let ecur = std.json.Cursor.new(eb.view_of())
+        let edoc = match host_json_parse_object(mut ecur) {
+            .Ok(d) => d,
+            .Err(m) => fail ServerError.Assertion { detail: "unescaped JSON-RPC error: $m" },
+        }
+        let .Some(eobj) = acp_json_opt_field(edoc, "error") else { fail ServerError.Assertion { detail: "missing error" } }
+        assert acp_json_opt_i64(eobj, "code") == .Some(-32_602i64)
+        assert (acp_json_opt_str(eobj, "message") ?? "").contains("bad\"tool\\line\ninject")
+
+        // #24 #11: Local-store MCP fallback shapes match `@yuki/client-contracts`!
+        let rt_local = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_local) }
+        let .Some((lo_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_open", "{\"url\":\"https://shape.test\"}", 60_050) else {
+            fail ServerError.Assertion { detail: "local open failed" }
+        }
+        assert !lo_res.is_error
+        let shape_tabs = dbrow_list_open_tabs(db)
+        let shape_bid = ""
+        for i in 0..shape_tabs.len() {
+            if shape_tabs[i].url == "https://shape.test" { shape_bid = shape_tabs[i].browser_id.clone() }
+        }
+        assert !shape_bid.is_empty()
+        let .Some((ls_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_snapshot", "{\"browserId\":\"$shape_bid\"}", 60_051) else {
+            fail ServerError.Assertion { detail: "local snapshot failed" }
+        }
+        assert ls_res.content_json.contains("\\\"tree\\\":") && ls_res.content_json.contains("\\\"truncated\\\":false") && ls_res.content_json.contains("\\\"delta\\\":false")
+        let .Some((ln_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_navigate", "{\"browserId\":\"$shape_bid\",\"url\":\"https://shape.test/2\"}", 60_052) else {
+            fail ServerError.Assertion { detail: "local nav failed" }
+        }
+        assert ln_res.content_json.contains("\\\"newConsoleErrors\\\":[]") && ln_res.content_json.contains("\\\"dialogsHandled\\\":[]") && ln_res.content_json.contains("\\\"openedTabIds\\\":[]")
+        let .Some((lc_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_console", "{\"browserId\":\"$shape_bid\"}", 60_053) else {
+            fail ServerError.Assertion { detail: "local console failed" }
+        }
+        assert lc_res.content_json.contains("\\\"droppedCount\\\":0")
+        let .Some((lnet_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_network", "{\"browserId\":\"$shape_bid\"}", 60_054) else {
+            fail ServerError.Assertion { detail: "local network failed" }
+        }
+        assert lnet_res.content_json.contains("\\\"droppedCount\\\":0")
+
+        // #24 #16 + #3 (outer `current_request_id`!) + #18 (`domain_browser_close_scope`):
+        let cli_c = CallerContext.local(901u64, 60_060)
+        let ui_c = CallerContext.local(902u64, 60_060)
+        let cli_reg = "{\"nodeId\":\"cli-b24\",\"label\":\"Desk B24\",\"platform\":\"darwin\",\"arch\":\"arm64\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\"],\"capabilities\":{\"managed\":true,\"attach\":false,\"headless\":false,\"persistentProfiles\":true,\"maxTabs\":8,\"maxFrameBytes\":262144}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "register", cli_reg, cli_c, 60_060) is .Some(.Ok { .. })
+        // Outer WS `current_request_id` (WITHOUT `requestId` in args_raw!) defers client `browserOpen`:
+        rt.subs.browser.current_request_id = .Some("outer-ws-req-1")
+        rt.subs.browser.deferred_reply = false
+        let r_co = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-w1\",\"node\":\"cli-b24\",\"url\":\"https://client.test\"}", ui_c, 60_061)
+        assert rt.subs.browser.deferred_reply
+        rt.subs.browser.current_request_id = .None
+        let .Some(.Ok { events: co_evs, .. }) = r_co else { fail ServerError.Assertion { detail: "client open failed" } }
+        let (co_cmd, _) = w3c5_extract_cmd_id(co_evs)
+        let co_rep = "{\"kind\":\"result\",\"nodeId\":\"cli-b24\",\"commandId\":\"$co_cmd\",\"ok\":true,\"result\":{\"kind\":\"open\",\"browserId\":\"cli-real-1\",\"mode\":\"managed\",\"state\":{\"browserId\":\"cli-real-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://client.test\",\"title\":\"Client Tab\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":60062}}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", co_rep, cli_c, 60_062) is .Some(.Ok { .. })
+        let out_evs_co: Vec<HostWireOutboundEvent> = []
+        let out_set_co: Vec<DomainBrowserSettledReply> = []
+        domain_browser_poll(db, mut rt, 60_062, mut out_evs_co, mut out_set_co)
+        assert out_set_co.len() == 1u64 && out_set_co[0].request_id == "outer-ws-req-1" && out_set_co[0].frame_json.contains("cli-real-1")
+
+        // #24 #16: Scenario B companion `onPopupOpened` payload (`kind:"popup"`, `scope`, NO `parentBrowserId`) accepted!
+        let cli_tab = dbrow_get_tab(db, "cli-real-1") ?? fail ServerError.Assertion { detail: "missing cli-real-1" }
+        let sc_enc = std.json.encode<str>(cli_tab.scope)
+        let pop_b = "{\"kind\":\"event\",\"nodeId\":\"cli-b24\",\"event\":{\"kind\":\"popup\",\"browserId\":\"cli-pop-1\",\"scope\":$sc_enc,\"mode\":\"managed\",\"profile\":{\"kind\":\"named\",\"name\":\"default\"},\"startedAt\":60065,\"state\":{\"browserId\":\"cli-pop-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://client.test/popup\",\"title\":\"Popup B\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":60065}}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", pop_b, cli_c, 60_065) is .Some(.Ok { result_json: "{\"accepted\":true}", .. })
+        assert dbrow_get_tab(db, "cli-pop-1").is_some()
+
+        // Open a tab in `task-w2` AND pin `persist-tab-1` under `secretTaint` in `task-w1`,
+        // then call `domain_browser_close_scope("task", "task-w1", "workspace_closed")`!
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-w2\",\"node\":\"cli-b24\",\"url\":\"https://keep.test\"}", ui_c, 60_070) is .Some(.Ok { .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-w1\",\"browserId\":\"persist-tab-1\",\"action\":{\"kind\":\"secretTaint\",\"enabled\":true}}", caller, 60_071) is .Some(.Ok { .. })
+        let close_evs = domain_browser_close_scope(db, mut rt, "task", "task-w1", "workspace_closed", 60_080)
+        assert dbrow_get_tab(db, "persist-tab-1").is_none()
+        assert dbrow_get_tab(db, shape_bid).is_none()
+        assert dbrow_get_tab(db, "cli-real-1").is_none()
+        assert dbrow_get_tab(db, "cli-pop-1").is_none()
+        let saw_ws_closed = false
+        for i in 0..close_evs.len() {
+            if close_evs[i].name == "closed" && close_evs[i].data_json.contains("\"workspace_closed\"") { saw_ws_closed = true }
+        }
+        assert saw_ws_closed
+        // `task-w2`'s tab MUST remain open!
+        let rem_tabs = dbrow_list_open_tabs(db)
+        assert rem_tabs.len() == 1u64 && rem_tabs[0].owner_id == "task-w2"
+    }
+}
+
+// ============================================================================
+// Test 7 (`#24` #4): Persistent SSH Remote Browser Channel Reuse, Non-Blocking
+// `domain_browser_poll` Notification Streaming, `auto_start = true`, & Idle Close
+// ============================================================================
+
+test "W3C-5 #24 #4: persistent SSH browser channel reuses single bridge across RPCs, streams async frames in poll, and closes on idle" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let node_bin = places_find_in_path("node") ?? fail ServerError.Assertion { detail: "node binary required for mock SSH test" }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c5-ssh-persist")?
+        defer tmp.close_quiet()
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+
+        let spawn_log = std.path.join(tmp.path(), "ssh-spawns.log")
+        let ack_log = std.path.join(tmp.path(), "ssh-acks.log")
+        let mock_bin_dir = std.path.join(tmp.path(), "mock-bin")
+        let mock_ssh_cfg = std.path.join(tmp.path(), "ssh-cfg")
+        std.sys.Fs.make_dir_all(mock_bin_dir)?
+        std.sys.Fs.make_dir_all(mock_ssh_cfg)?
+        let mock_ssh_js = std.path.join(tmp.path(), "mock-ssh.mjs")
+        let mock_ssh_sh = std.path.join(mock_bin_dir, "ssh")
+        let js_src = r#"import fs from "node:fs";
+const spawnLog = process.argv[2];
+const ackLog = process.argv[3];
+fs.appendFileSync(spawnLog, String(process.pid) + "\n");
+process.stdout.write("YUKI-REMOTE v1 READY\n");
+
+function encodeFrame(kind, fid, ack, payloadBuf) {
+  const hdr = Buffer.alloc(13);
+  hdr.writeUInt8(kind, 0);
+  hdr.writeUInt32BE(fid, 1);
+  hdr.writeUInt32BE(ack, 5);
+  hdr.writeUInt32BE(payloadBuf.length, 9);
+  return Buffer.concat([hdr, payloadBuf]);
+}
+let nextFid = 1;
+function sendObj(obj) {
+  const buf = Buffer.from(JSON.stringify(obj), "utf8");
+  process.stdout.write(encodeFrame(1, nextFid++, 0, buf));
+}
+
+let rx = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  rx = Buffer.concat([rx, chunk]);
+  while (rx.length >= 13) {
+    const kind = rx.readUInt8(0);
+    const inAck = rx.readUInt32BE(5);
+    const len = rx.readUInt32BE(9);
+    if (rx.length < 13 + len) break;
+    const body = rx.subarray(13, 13 + len);
+    rx = rx.subarray(13 + len);
+    if (kind === 9) {
+      process.stdout.write(encodeFrame(9, nextFid++, inAck, Buffer.alloc(0)));
+      continue;
+    }
+    if (kind !== 1) continue;
+    const msg = JSON.parse(body.toString("utf8"));
+    const id = msg.id;
+    const m = msg.method;
+    if (m === "hello") {
+      sendObj({ jsonrpc: "2.0", id, result: {
+        protocol: 1, sha256: "a".repeat(64), version: "1.0.0", node: "v22",
+        platform: "linux", arch: "x64", pid: process.pid, connGen: 7, home: "/tmp",
+        runtimes: [], capabilities: [
+          "browser.probe","browser.open","browser.close","browser.command",
+          "browser.streamAttach","browser.streamDetach","browser.streamAck"
+        ]
+      }});
+    } else if (m === "browser.open") {
+      sendObj({ jsonrpc: "2.0", id, result: {
+        browserId: "ssh-live-1", mode: "managed", startedAt: 70010,
+        state: {
+          browserId: "ssh-live-1", control: "idle", secretTaint: false,
+          url: msg.params.url || "https://ssh.test", title: "SSH Live",
+          loading: false, canGoBack: false, canGoForward: false,
+          consoleErrorCount: 0, viewport: { width: 1280, height: 800, dpr: 1 },
+          viewerCount: 0, updatedAt: 70010
+        }
+      }});
+    } else if (m === "browser.streamAttach") {
+      sendObj({ jsonrpc: "2.0", id, result: {
+        state: {
+          browserId: "ssh-live-1", control: "idle", secretTaint: false,
+          url: "https://ssh.test", title: "SSH Live", loading: false,
+          canGoBack: false, canGoForward: false, consoleErrorCount: 0,
+          viewport: { width: 1280, height: 800, dpr: 1 }, viewerCount: 1, updatedAt: 70020
+        },
+        lastSeq: 0, maxFrameBytes: 262144, ackWindow: 1
+      }});
+      // Emit an async `browser.frame` notification AFTER the `browser.streamAttach` reply frame!
+      setImmediate(() => {
+        sendObj({ jsonrpc: "2.0", method: "browser.frame", params: {
+          browserId: "ssh-live-1", viewerId: msg.params.viewerId, seq: 1,
+          jpegBase64: "/9j/4AAQSkZJRgABAQAAAQAB/9k=", width: 1280, height: 800, timestamp: 70025
+        }});
+      });
+    } else if (m === "browser.streamAck") {
+      fs.appendFileSync(ackLog, JSON.stringify(msg.params) + "\n");
+      sendObj({ jsonrpc: "2.0", id, result: { ok: true } });
+    } else if (m === "browser.close") {
+      sendObj({ jsonrpc: "2.0", id, result: { closed: true } });
+    } else {
+      sendObj({ jsonrpc: "2.0", id, result: { ok: true } });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+"#
+        w3c5_write_str_file(mock_ssh_js, js_src)?
+        w3c5_write_str_file(
+            mock_ssh_sh,
+            "#!/bin/sh\nfor arg in \"$$@\"; do\n  if [ \"$$arg\" = \"-G\" ]; then\n    printf 'hostname 127.0.0.1\\nport 22\\n'\n    exit 0\n  fi\ndone\nexec \"$node_bin\" \"$mock_ssh_js\" \"$spawn_log\" \"$ack_log\"\n",
+        )?
+        let sh_cmd = std.sys.command("/bin/chmod")
+        std.sys.arg(mut sh_cmd, "+x")
+        std.sys.arg(mut sh_cmd, mock_ssh_sh)
+        let _ = std.sys.Process.run(sh_cmd)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = w3c5_seed_workspace_db(db, ws1, ws2, 70_000)?
+        let caps_j = "{\"capabilities\":[\"browser.probe\",\"browser.open\",\"browser.close\",\"browser.command\",\"browser.streamAttach\",\"browser.streamDetach\",\"browser.streamAck\"]}"
+        db.exec(
+            "INSERT INTO machine (id, name, kind, os, status, fingerprint, created_at, last_seen_at)
+             VALUES ('m-ssh-p', 'PersistSSH', 'ssh', 'linux', 'online', 'SHA256:mockpersistfp', 70000, 70000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, config_host, source, created_at, updated_at)
+             VALUES ('sh-p', 'm-ssh-p', 'PersistSSH', '127.0.0.1', 22, 'dev', 'persist-ssh', 'manual', 70000, 70000);
+             INSERT INTO ssh_connection (host_id, status, attempts, at, kept, remote_platform, remote_arch)
+             VALUES ('sh-p', 'connected', 0, 70000, 0, 'linux', 'x64');",
+        )?
+        let rts = db.prepare("INSERT INTO ssh_host_runtime (host_id, conn_gen, remote_meta_json, updated_at) VALUES ('sh-p', 7, ?1, 70000);")?
+        defer rts.finalize_quiet()
+        rts.bind_text(1, caps_j)?
+        let _ = rts.step()?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer {
+            let _ = domain_browser_shutdown(db, mut rt, 999_999)
+            let _ = host_api_shutdown_all(db, move rt)
+        }
+        let caller = CallerContext.local(77u64, 70_000)
+        let cur_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let mock_path = "$mock_bin_dir:$cur_path"
+
+        let ssh_patch = std.sys.EnvPatch.new()
+            .set("PATH", mock_path)?
+            .set("YUKI_SSH_CONFIG_DIR", mock_ssh_cfg)?
+        provide { std.sys.Env.Overlay(ssh_patch) } {
+            // 1. Open SSH browser tab -> opens persistent channel in `rt.subs.browser.ssh_clients`!
+            let r_open = domain_browser_dispatch(
+                db, mut rt, "taskWorkspace", "browserOpen",
+                "{\"taskId\":\"task-w1\",\"node\":\"ssh:m-ssh-p\",\"url\":\"https://ssh.test\"}", caller, 70_010,
+            )
+            let .Some(.Ok { result_json: oj, .. }) = r_open else {
+                fail ServerError.Assertion { detail: "persistent SSH browserOpen failed" }
+            }
+            assert w3c5_extract_bid(oj) == "ssh-live-1"
+            assert dbrow_ssh_clients_has(rt.subs.browser, "m-ssh-p")
+            assert rt.subs.browser.has_active_io()
+
+            // 2. `browserAttach` reuses the SAME persistent channel (still only 1 spawn!)
+            assert domain_browser_dispatch(
+                db, mut rt, "taskWorkspace", "browserAttach",
+                "{\"taskId\":\"task-w1\",\"browserId\":\"ssh-live-1\",\"viewerId\":\"v-ssh-p\",\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1}}",
+                caller, 70_020,
+            ) is .Some(.Ok { .. })
+
+            // 3. Poll asynchronously until the pushed `browser.frame` notification arrives on the persistent channel!
+            let got_frame = false
+            let dl = std.sys.Clock.now() + 2_000_000_000u64
+            while !got_frame && std.sys.Clock.now() < dl {
+                let pevs: Vec<HostWireOutboundEvent> = []
+                let pset: Vec<DomainBrowserSettledReply> = []
+                domain_browser_poll(db, mut rt, 70_030, mut pevs, mut pset)
+                for i in 0..pevs.len() {
+                    if pevs[i].name == "frame" && pevs[i].conn_id == .Some(77u64) && pevs[i].data_json.contains("\"seq\":1") {
+                        got_frame = true
+                    }
+                }
+            }
+            assert got_frame
+
+            // 4. `browserFrameAck` + `browserClose` reuse the SAME persistent channel!
+            assert domain_browser_dispatch(
+                db, mut rt, "taskWorkspace", "browserFrameAck",
+                "{\"taskId\":\"task-w1\",\"browserId\":\"ssh-live-1\",\"viewerId\":\"v-ssh-p\",\"seq\":1}",
+                caller, 70_035,
+            ) is .Some(.Ok { .. })
+            assert domain_browser_dispatch(
+                db, mut rt, "taskWorkspace", "browserClose",
+                "{\"taskId\":\"task-w1\",\"browserId\":\"ssh-live-1\"}",
+                caller, 70_040,
+            ) is .Some(.Ok { .. })
+
+            // EXACTLY 1 mock ssh bridge process was spawned across open + attach + frame + ack + close!
+            let spawns = std.sys.Fs.read_text(spawn_log)?
+            assert spawns.lines().len() == 1u64
+            let acks = std.sys.Fs.read_text(ack_log)?
+            assert acks.contains("\"viewerId\":\"v-ssh-p\"") && acks.contains("\"seq\":1")
+
+            // 5. With 0 open tabs remaining on `m-ssh-p`, `domain_browser_tick_idle` closes the idle SSH browser channel!
+            assert dbrow_ssh_clients_has(rt.subs.browser, "m-ssh-p")
+            let (_, _) = domain_browser_tick_idle(db, mut rt, 70_050)
+            assert !dbrow_ssh_clients_has(rt.subs.browser, "m-ssh-p")
+
+            // 6. #122 #4 & #5: Unified SSH error mapper (`BROKER_ERR_BRIDGE_DISCONNECTED` -> `machine_offline`),
+            //    idle companion `has_active_io() == false` (no 100 Hz idle busy-poll), and fire-and-forget drop-ack/detach!
+            assert domain_browser_translate_ssh_error(BROKER_ERR_BRIDGE_DISCONNECTED, "dropped").0 == "machine_offline"
+            assert ssh_rpc_error_code_to_problem(BROKER_ERR_BROWSER_POLICY_DENIED, "secret").contains("browser_policy_denied")
+            let silent_comp_js = std.path.join(tmp.path(), "silent-comp.mjs")
+            std.sys.write_text(
+                silent_comp_js,
+                "import fs from 'node:fs';\nconst logP = process.argv[2];\nprocess.stdout.write(JSON.stringify({type:'ready',registration:{label:'Silent',platform:'linux',arch:'x64',chromiumAvailable:true,attachAvailable:false,modes:['managed'],profiles:[{kind:'named',name:'default'}],capabilities:['open','stream']}}) + '\\n');\nlet buf = '';\nprocess.stdin.on('data', (d) => {\n  buf += d.toString('utf8');\n  let nl;\n  while ((nl = buf.indexOf('\\n')) !== -1) {\n    const line = buf.slice(0, nl); buf = buf.slice(nl + 1);\n    if (!line.trim()) continue;\n    fs.appendFileSync(logP, line + '\\n');\n    const m = JSON.parse(line);\n    if (m.type === 'shutdown') process.exit(0);\n    // Intentionally NEVER reply to streamAck/streamDetach to prove fire-and-forget never blocks!\n  }\n});\n",
+            )?
+            let silent_log = std.path.join(tmp.path(), "silent-comp.log")
+            let comp = domain_browser_companion_new(
+                places_find_in_path("node") ?? "node",
+                [silent_comp_js, silent_log.clone()],
+                tmp.path(),
+                tmp.path(),
+            )
+            rt.subs.browser.companion.push(move comp)
+            let _ = domain_browser_companion_ensure_started(mut rt.subs.browser.companion[0], 5_000u64, 70_100)?
+            // Companion is running with active_tabs == 0 && buffered_events empty -> MUST NOT busy-poll!
+            rt.subs.browser.companion[0].active_tabs = 0u64
+            assert !rt.subs.browser.has_active_io()
+            // Non-empty active_tabs flips `has_active_io()` to true.
+            rt.subs.browser.companion[0].active_tabs = 1u64
+            assert rt.subs.browser.has_active_io()
+            // Fire-and-forget `streamDetach` via `domain_browser_poll` completes immediately (<500ms) even with silent companion!
+            rt.subs.browser.pending_detaches.push(("host", "b-silent", "v-silent", .None))
+            let t0 = std.sys.Clock.now()
+            let pevs_s: Vec<HostWireOutboundEvent> = []
+            let pset_s: Vec<DomainBrowserSettledReply> = []
+            domain_browser_poll(db, mut rt, 70_110, mut pevs_s, mut pset_s)
+            assert (std.sys.Clock.now() - t0) < 500_000_000u64
+            // Wait briefly for silent companion to flush its stdin log
+            let log_dl = std.sys.Clock.now() + 1_000_000_000u64
+            while std.sys.Clock.now() < log_dl {
+                let txt_opt: Option<str> = try std.sys.Fs.read_text(silent_log)
+                if txt_opt is .Some(txt) && txt.contains("\"streamDetach\"") { break }
+            }
+            assert (std.sys.Fs.read_text(silent_log)?).contains("\"streamDetach\"")
+            rt.subs.browser.companion[0].active_tabs = 0u64
+            assert !rt.subs.browser.has_active_io()
+        }
     }
 }

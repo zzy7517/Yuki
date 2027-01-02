@@ -190,15 +190,7 @@ priv fn lib_dom_mcp_clean_about(raw: Option<str>) -> Option<str> {
     }
     let line = out.into_str_lossy().trim().clone()
     if line.is_empty() { return .None }
-    if line.len() <= LIB_DOM_MCP_ABOUT_MAX {
-        return .Some(line)
-    }
-    let cut = LIB_DOM_MCP_ABOUT_MAX
-    // Trim incomplete UTF-8 at cut boundary
-    while cut > 0 && (line.byte(cut) & 0xC0u8) == 0x80u8 {
-        cut -= 1
-    }
-    .Some(line[0..cut].trim().clone())
+    .Some(host_utf8_prefix(line, LIB_DOM_MCP_ABOUT_MAX).trim().clone())
 }
 
 priv fn lib_dom_mcp_merge_secret_map(
@@ -483,7 +475,7 @@ priv fn lib_dom_mcp_probe_server(
     db: SqliteDb,
     row: LibDomMcpRow,
     now_ms: i64,
-) -> (str, Vec<LibMcpRemoteTool>) needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> (str, Vec<LibMcpRemoteTool>) needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     if !row.enabled {
@@ -619,14 +611,145 @@ priv fn lib_dom_mcp_encode_tool_views(
     w.finish()
 }
 
+priv struct LibDomMcpRuntimeState {
+    health_json: Option<str>
+    checking: bool
+    running: bool
+    retry_at: Option<i64>
+    sync_errors: Vec<(str, str)>
+}
+
+priv fn lib_dom_mcp_runtime_state_empty() -> LibDomMcpRuntimeState {
+    LibDomMcpRuntimeState {
+        health_json: .None,
+        checking: false,
+        running: false,
+        retry_at: .None,
+        sync_errors: [],
+    }
+}
+
+priv fn lib_dom_mcp_runtime_setting_key(server_id: str) -> str {
+    "mcp.runtime.$server_id"
+}
+
+priv fn lib_dom_mcp_load_runtime_state(db: SqliteDb, server_id: str) -> LibDomMcpRuntimeState needs { SqliteFfi } {
+    let raw = match try host_db_get_setting(db, lib_dom_mcp_runtime_setting_key(server_id)) {
+        .Ok(.Some(s)) if !s.value.is_empty() => s.value,
+        _ => return lib_dom_mcp_runtime_state_empty(),
+    }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try c.next_doc() else { return lib_dom_mcp_runtime_state_empty() }
+    let health_json: Option<str> = match acp_json_opt_field(doc, "health") {
+        .Some(hf) if acp_json_kind_or_null(hf) == .Object => match try hf.raw() {
+            .Ok(r) => {
+                let hb = std.bytes.Bytes.with_capacity(r.len)
+                hb.push_bytes(r)
+                .Some(hb.into_str_lossy())
+            },
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+    let checking = acp_json_opt_bool(doc, "checking") ?? false
+    let running = acp_json_opt_bool(doc, "running") ?? false
+    let retry_at: Option<i64> = match acp_json_opt_field(doc, "retryAt") {
+        .Some(rf) => match try rf.as_i64() { .Ok(v) => .Some(v), .Err(_) => .None },
+        .None => .None,
+    }
+    let sync_errors: Vec<(str, str)> = match acp_json_opt_field(doc, "syncErrors") {
+        .Some(sf) if acp_json_kind_or_null(sf) == .Object => match try sf.raw() {
+            .Ok(r) => {
+                let sb = std.bytes.Bytes.with_capacity(r.len)
+                sb.push_bytes(r)
+                lib_dom_parse_json_str_map(sb.into_str_lossy())
+            },
+            .Err(_) => [],
+        },
+        _ => [],
+    }
+    LibDomMcpRuntimeState { health_json, checking, running, retry_at, sync_errors }
+}
+
+priv fn lib_dom_mcp_save_runtime_state(
+    db: SqliteDb,
+    server_id: str,
+    st: LibDomMcpRuntimeState,
+    now_ms: i64,
+) needs { SqliteFfi } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"health\":")
+    match st.health_json {
+        .Some(hj) => out.push_str(hj),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"checking\":")
+    out.push_str(if st.checking { "true" } else { "false" })
+    out.push_str(",\"running\":")
+    out.push_str(if st.running { "true" } else { "false" })
+    out.push_str(",\"retryAt\":")
+    match st.retry_at {
+        .Some(ra) => out.push_i64(ra),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"syncErrors\":")
+    out.push_str(lib_dom_encode_str_map(st.sync_errors))
+    out.push_byte('}')
+    match try host_db_set_setting(db, lib_dom_mcp_runtime_setting_key(server_id), out.into_str_lossy(), now_ms) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn lib_dom_mcp_clear_runtime_state(db: SqliteDb, server_id: str) needs { SqliteFfi } {
+    match try host_sql_exec_1_text(db, "DELETE FROM setting WHERE key = ?1;", lib_dom_mcp_runtime_setting_key(server_id)) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn lib_dom_mcp_health_is_ok(health_json: str) -> bool {
+    let b = host_str_bytes(health_json)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try c.next_doc() else { return false }
+    (acp_json_opt_str(doc, "state") ?? "") == "ok"
+}
+
+priv fn lib_dom_mcp_is_writable_runtime(runtime: str) -> bool {
+    let rt = host_ascii_lower(runtime)
+    rt == "claude" || rt == "codex" || rt == "cursor" || rt == "pi"
+        || rt == "opencode" || rt == "antigravity" || rt == "gemini"
+        || rt == "grok" || rt == "qwen" || rt == "codebuddy"
+        || rt == "devin" || rt == "factory" || rt == "kimi"
+        || rt == "qoder" || rt == "omp"
+}
+
 /// Encodes an exact `McpServerView` — NEVER emits env values, header values, or OAuth tokens!
-priv fn lib_dom_mcp_encode_view_with_errors(
+priv fn lib_dom_mcp_encode_view_full(
     db: SqliteDb,
     row: LibDomMcpRow,
-    health_json_opt: Option<str>,
-    sync_errors: Vec<(str, str)>,
+    now_ms: i64,
+    health_override: Option<str>,
+    sync_errors_override: Option<Vec<(str, str)>>,
+    native_origins: Vec<LibMcpRuntimeOrigin>,
+    diff_entries: Vec<LibMcpDiscoveredEntry>,
 ) -> str needs { SqliteFfi } fails { ServerError } {
     let synced = lib_dom_mcp_synced_runtimes(db, row.id)?
+    let rt_st = lib_dom_mcp_load_runtime_state(db, row.id)
+    let effective_health: Option<str> = match health_override {
+        .Some(h) => .Some(h.clone()),
+        .None => rt_st.health_json,
+    }
+    let effective_sync_errors: Vec<(str, str)> = match sync_errors_override {
+        .Some(se) => {
+            let copy: Vec<(str, str)> = []
+            for i in 0..se.len() {
+                let (k, v) = se[i]
+                copy.push((k.clone(), v.clone()))
+            }
+            copy
+        },
+        .None => rt_st.sync_errors,
+    }
     let auth_state = if row.transport == "stdio" {
         "none"
     } else if row.has_auth {
@@ -649,6 +772,14 @@ priv fn lib_dom_mcp_encode_view_with_errors(
         for i in 0..row.headers.len() {
             let (k, _) = row.headers[i]
             header_names.push(k.clone())
+        }
+    }
+    let merged_agents: Vec<str> = []
+    for a in row.agents { merged_agents.push(a.clone()) }
+    for no in native_origins {
+        let rt_tag = "runtime:${no.runtime}"
+        if !host_vec_contains_str(merged_agents, rt_tag) {
+            merged_agents.push(rt_tag)
         }
     }
 
@@ -690,7 +821,7 @@ priv fn lib_dom_mcp_encode_view_with_errors(
     out.push_str(",\"headerNames\":")
     out.push_str(host_json_encode_str_array(header_names))
     out.push_str(",\"agents\":")
-    out.push_str(host_json_encode_str_array(row.agents))
+    out.push_str(host_json_encode_str_array(merged_agents))
     out.push_str(",\"disabledTools\":")
     out.push_str(host_json_encode_str_array(row.disabled_tools))
     out.push_str(",\"auth\":")
@@ -701,36 +832,72 @@ priv fn lib_dom_mcp_encode_view_with_errors(
         .None => out.push_str("null"),
     }
     out.push_str(",\"health\":")
-    match health_json_opt {
+    match effective_health {
         .Some(hj) => out.push_str(hj),
         .None => out.push_str("null"),
     }
-    let sign_in_json = match try host_sql_exists_1(
-        db,
-        "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;",
-        row.id,
-    ) {
-        .Ok(true) => "{\"state\":\"waiting\"}",
-        _ => "null",
+    let sign_in_waiting: bool = match try {
+        let ps = db.prepare(
+            "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 AND (expires_at = 0 OR expires_at > ?2) LIMIT 1;",
+        )?
+        defer ps.finalize_quiet()
+        ps.bind_text(1, row.id)?
+        ps.bind_i64(2, now_ms)?
+        ps.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
     }
-    out.push_str(",\"checking\":false,\"running\":false,\"retryAt\":null,\"signIn\":")
+    let sign_in_json = if sign_in_waiting { "{\"state\":\"waiting\"}" } else { "null" }
+    out.push_str(",\"checking\":")
+    out.push_str(if rt_st.checking { "true" } else { "false" })
+    out.push_str(",\"running\":")
+    out.push_str(if rt_st.running { "true" } else { "false" })
+    out.push_str(",\"retryAt\":")
+    match rt_st.retry_at {
+        .Some(ra) => out.push_i64(ra),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"signIn\":")
     out.push_str(sign_in_json)
     out.push_str(",\"updatedAt\":")
     out.push_i64(row.updated_at)
-    out.push_str(",\"origin\":\"catalog\",\"nativeRuntimes\":[],\"diffRuntimes\":[],\"syncedRuntimes\":")
+    out.push_str(",\"origin\":\"catalog\",\"nativeRuntimes\":[")
+    for ni in 0..native_origins.len() {
+        if ni > 0 { out.push_byte(',') }
+        let no = native_origins[ni]
+        out.push_str(lib_dom_mcp_encode_native_origin(no.runtime, no.file_path, no.name))
+    }
+    out.push_str("],\"diffRuntimes\":[")
+    for di in 0..diff_entries.len() {
+        if di > 0 { out.push_byte(',') }
+        out.push_str(lib_dom_mcp_encode_runtime_diff(diff_entries[di]))
+    }
+    out.push_str("],\"syncedRuntimes\":")
     out.push_str(host_json_encode_str_array(synced))
     out.push_str(",\"syncErrors\":")
-    out.push_str(lib_dom_encode_str_map(sync_errors))
+    out.push_str(lib_dom_encode_str_map(effective_sync_errors))
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+priv fn lib_dom_mcp_encode_view_with_errors(
+    db: SqliteDb,
+    row: LibDomMcpRow,
+    now_ms: i64,
+    health_json_opt: Option<str>,
+    sync_errors: Vec<(str, str)>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    lib_dom_mcp_encode_view_full(db, row, now_ms, health_json_opt, .Some(sync_errors.clone()), [], [])?
 }
 
 priv fn lib_dom_mcp_encode_view_plain(
     db: SqliteDb,
     row: LibDomMcpRow,
+    now_ms: i64,
     health_json_opt: Option<str>,
 ) -> str needs { SqliteFfi } fails { ServerError } {
-    lib_dom_mcp_encode_view_with_errors(db, row, health_json_opt, [])?
+    lib_dom_mcp_encode_view_full(db, row, now_ms, health_json_opt, .None, [], [])?
 }
 
 // A path alone does not establish ownership after a user edits a managed entry.
@@ -769,7 +936,8 @@ priv fn lib_dom_mcp_sync_applied_rows(
     now_ms: i64,
     mut undos: Vec<LibDomFileUndo>,
 ) -> Vec<(str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
-    let native_targets = lib_dom_mcp_native_targets(db)
+    let home_opt = lib_dom_effective_home(db)
+    let native_targets = lib_dom_all_mcp_targets(home_opt)
     let sync_errors: Vec<(str, str)> = []
     let existing_applied = lib_dom_mcp_list_applied_for_server(db, server_id)?
 
@@ -779,8 +947,27 @@ priv fn lib_dom_mcp_sync_applied_rows(
             let a = agents[i]
             if a.starts_with("runtime:") && a.len() > 8 {
                 let rt_name = a[8..a.len()].clone()
-                let seen = for w in wanted_rts { if w == rt_name { break true } } else { false }
-                if !seen { wanted_rts.push(rt_name) }
+                if !host_vec_contains_str(wanted_rts, rt_name) {
+                    wanted_rts.push(rt_name)
+                }
+            } else if !a.is_empty() {
+                // Legacy agent IDs resolve to their owning runtime on the primary machine.
+                let rt_opt: Option<str> = match try {
+                    let s = db.prepare("SELECT runtime FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+                    defer s.finalize_quiet()
+                    s.bind_text(1, a)?
+                    let row_rt: Option<str> = match s.step()? {
+                        .Row => .Some(s.column_text(0)?),
+                        .Done => .None,
+                    }
+                    row_rt
+                } {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+                if rt_opt is .Some(rt_name) && !rt_name.is_empty() && !host_vec_contains_str(wanted_rts, rt_name) {
+                    wanted_rts.push(rt_name)
+                }
             }
         }
     }
@@ -821,7 +1008,7 @@ priv fn lib_dom_mcp_sync_applied_rows(
                 if t.format == "toml" {
                     lib_mcp_mutate_toml_file(t.runtime, t.file_path, rec.server_name, .None)?
                 } else {
-                    lib_mcp_mutate_json_file(t.file_path, rec.server_name, .None)?
+                    lib_mcp_mutate_json_file_for(t.runtime, t.file_path, rec.server_name, .None)?
                 }
                 .None
             } catch {
@@ -849,20 +1036,23 @@ priv fn lib_dom_mcp_sync_applied_rows(
         let cur_target = lib_dom_mcp_find_native_target(native_targets, rt_name)
         match cur_target {
             .None => {
-                // No explicit native config env var set (e.g. unit tests without CLAUDE_CONFIG_DIR/CODEX_HOME):
-                // track runtime assignment in SQLite without touching live user home configs!
-                let ins = db.prepare(
-                    "INSERT INTO mcp_applied (runtime, server_name, server_id, file_path, updated_at)
-                     VALUES (?1, ?2, ?3, '', ?4)
-                     ON CONFLICT(runtime, server_name) DO UPDATE SET
-                       server_id = excluded.server_id, updated_at = excluded.updated_at;",
-                )?
-                defer ins.finalize_quiet()
-                ins.bind_text(1, rt_name)?
-                ins.bind_text(2, server_name)?
-                ins.bind_text(3, server_id)?
-                ins.bind_i64(4, now_ms)?
-                let _ = ins.step()?
+                // Never insert dummy `mcp_applied` rows for read-only runtimes (e.g. `vibe`)
+                // or when a real home / native target set is configured. Only fall back to
+                // SQLite-only tracking in completely isolated offline sandboxes with zero targets.
+                if home_opt.is_none() && native_targets.is_empty() && lib_dom_mcp_is_writable_runtime(rt_name) {
+                    let ins = db.prepare(
+                        "INSERT INTO mcp_applied (runtime, server_name, server_id, file_path, updated_at)
+                         VALUES (?1, ?2, ?3, '', ?4)
+                         ON CONFLICT(runtime, server_name) DO UPDATE SET
+                           server_id = excluded.server_id, updated_at = excluded.updated_at;",
+                    )?
+                    defer ins.finalize_quiet()
+                    ins.bind_text(1, rt_name)?
+                    ins.bind_text(2, server_name)?
+                    ins.bind_text(3, server_id)?
+                    ins.bind_i64(4, now_ms)?
+                    let _ = ins.step()?
+                }
             },
             .Some(t) => {
                 let owner_opt: Option<LibDomMcpAppliedRow> = for fa in fresh_applied {
@@ -904,7 +1094,7 @@ priv fn lib_dom_mcp_sync_applied_rows(
                     if t.format == "toml" {
                         lib_mcp_mutate_toml_file(t.runtime, t.file_path, server_name, .Some(lib_mcp_clone_def(def)))?
                     } else {
-                        lib_mcp_mutate_json_file(t.file_path, server_name, .Some(lib_mcp_clone_def(def)))?
+                        lib_mcp_mutate_json_file_for(t.runtime, t.file_path, server_name, .Some(lib_mcp_clone_def(def)))?
                     }
                     .None
                 } catch {
@@ -1024,7 +1214,7 @@ pub fn domain_library_dispatch(
     args_raw: str,
     _caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "mcp" && target != "skills" {
         return .None
     }
@@ -1046,14 +1236,14 @@ pub fn domain_library_dispatch(
     let data_dir = rt.subs.data_dir.clone()
     if target == "mcp" {
         if action == "add" { return .Some(lib_dom_mcp_handle_add(db, doc, now_ms)) }
-        if action == "update" { return .Some(lib_dom_mcp_handle_update(db, doc, now_ms)) }
-        if action == "remove" { return .Some(lib_dom_mcp_handle_remove(db, doc, now_ms)) }
+        if action == "update" { return .Some(lib_dom_mcp_handle_update(db, mut rt, doc, now_ms)) }
+        if action == "remove" { return .Some(lib_dom_mcp_handle_remove(db, mut rt, doc, now_ms)) }
         if action == "check" { return .Some(lib_dom_mcp_handle_check(db, doc, now_ms)) }
         if action == "tools" { return .Some(lib_dom_mcp_handle_tools(db, doc, now_ms)) }
         if action == "reconnect" { return .Some(lib_dom_mcp_handle_reconnect(db, doc, now_ms)) }
-        if action == "login" { return .Some(lib_dom_mcp_handle_login(db, doc, now_ms)) }
-        if action == "completeLogin" { return .Some(lib_dom_mcp_handle_complete_login(db, doc, now_ms)) }
-        if action == "logout" { return .Some(lib_dom_mcp_handle_logout(db, doc, now_ms)) }
+        if action == "login" { return .Some(lib_dom_mcp_handle_login(db, mut rt, doc, now_ms)) }
+        if action == "completeLogin" { return .Some(lib_dom_mcp_handle_complete_login(db, mut rt, doc, now_ms)) }
+        if action == "logout" { return .Some(lib_dom_mcp_handle_logout(db, mut rt, doc, now_ms)) }
         if action == "market" { return .Some(lib_dom_mcp_handle_market(db, data_dir, doc, now_ms)) }
         return .None
     }
@@ -1089,10 +1279,10 @@ pub fn domain_library_project_state(
     rt: HostRuntimeState,
     target: str,
     _compact: bool,
-    _now_ms: i64,
+    now_ms: i64,
 ) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     if target == "mcp" {
-        let (list_json, unread_json) = match try lib_dom_mcp_project_full_state(db) {
+        let (list_json, unread_json) = match try lib_dom_mcp_project_full_state(db, now_ms) {
             .Ok(p) => p,
             .Err(_) => return .None,
         }

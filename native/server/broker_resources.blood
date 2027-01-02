@@ -745,12 +745,3 @@ pub fn broker_resources_with_disk(
     w.end_object()
     w.finish()
 }
-
-pub fn broker_resources(
-    mut baseline: BrokerResourceBaseline,
-    sessions: Map<str, BrokerSession>,
-    now_ms: i64,
-    now_ns: u64,
-) -> str needs { PtyFfi, std.sys.Fs } fails { ServerError } {
-    broker_resources_with_disk(mut baseline, sessions, "", now_ms, now_ns)?
-}

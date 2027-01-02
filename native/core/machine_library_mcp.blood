@@ -144,7 +144,15 @@ pub fn mcp_strip_jsonc(src: [u16], mut dst: [u16]) -> u32 {
                 }
                 p += 1
             }
-            if !found { at = len }
+            if !found {
+                // Preserve the malformed suffix so callers' JSON parsers refuse to overwrite.
+                while at < len {
+                    dst[out] = src[at]
+                    out += 1
+                    at += 1
+                }
+                break
+            }
         } else if ch == 44 {
             let look = ml_mcp_skip_jsonc_comments(src, at + 1)
             if look >= len || (src[look] != 125 && src[look] != 93) {
@@ -924,7 +932,8 @@ priv fn ml_mcp_classify_toml_header(raw: [u16], start: u64, end: u64, server_nam
                 }
                 at += 1
             }
-            if at < inner_e { at += 1 }
+            if at >= inner_e { return 0 }
+            at += 1
         } else {
             let b_start = at
             while at < inner_e && ml_mcp_is_toml_bare(raw[at]) { at += 1 }

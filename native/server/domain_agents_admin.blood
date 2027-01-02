@@ -120,7 +120,7 @@ pub fn da_create_remote_agent_home(
     agent_id: str,
     runtime: str,
 ) -> Result<str, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
@@ -547,9 +547,102 @@ pub fn da_classify_auth_probe_failure(
 
 /// Probes real CLI auth status & usage for `agents.runtimeAccount` / `runtimeAdmin(account)`,
 /// strictly respecting `profileId` isolated storage when provided.
+pub struct DaSubscriptionUsage {
+    pub status: str
+    pub plan: Option<str>
+    pub rate_limited: bool
+    pub reason: Option<str>
+    pub pools_json: str
+    pub windows_json: str
+}
+
+/// Reads the cached subscription usage reading for `(machine_id, runtime, profile_id_opt)`
+/// from `subscription_machine_cache` (`subscription_probe.blood` / `domain_subscription.blood`).
+pub fn da_lookup_subscription_usage(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+    profile_id_opt: Option<str>,
+) -> Option<DaSubscriptionUsage> needs { SqliteFfi } {
+    let raw_opt: Option<str> = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT readings_json FROM subscription_machine_cache WHERE machine_id = ?1 LIMIT 1;",
+        machine_id,
+    ) {
+        .Ok(.Some(v)) if !v.trim().is_empty() => .Some(v),
+        _ => {
+            let is_primary = match try host_sql_is_primary_machine(db, machine_id) { .Ok(b) => b, .Err(_) => false }
+            if is_primary && machine_id != "primary" {
+                match try host_sql_query_opt_text_1(
+                    db,
+                    "SELECT readings_json FROM subscription_machine_cache WHERE machine_id = ?1 LIMIT 1;",
+                    "primary",
+                ) {
+                    .Ok(.Some(v)) if !v.trim().is_empty() => .Some(v),
+                    _ => .None,
+                }
+            } else { .None }
+        },
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let jb = host_str_bytes(raw)
+    let jc = std.json.Cursor.new(jb.view_of())
+    let .Ok(.Some(arr)) = (try jc.next_doc()) else { return .None }
+    if acp_json_kind_or_null(arr) != .Array { return .None }
+    let it = arr
+    while acp_json_next_elem(mut it) is .Some(el) {
+        if acp_json_kind_or_null(el) != .Object { continue }
+        if acp_json_opt_str(el, "source") != .Some(runtime.clone()) { continue }
+        let r_pid = acp_json_opt_str(el, "profileId")
+        if r_pid != profile_id_opt { continue }
+        let status = acp_json_opt_str(el, "status") ?? "idle"
+        if status == "idle" { return .None }
+        let pools_json = "[]"
+        let windows_json = "[]"
+        if acp_json_opt_field(el, "pools") is .Some(pf) {
+            if (try acp_cursor_raw_str(pf)) is .Ok(pr) && !pr.is_empty() {
+                pools_json = pr
+            }
+            windows_json = da_pools_to_usage_windows(pf)
+        }
+        return .Some(DaSubscriptionUsage {
+            status,
+            plan: acp_json_opt_str(el, "plan"),
+            rate_limited: acp_json_bool_or(el, "rateLimited", false),
+            reason: acp_json_opt_str(el, "reason"),
+            pools_json,
+            windows_json,
+        })
+    }
+    .None
+}
+
+/// Triggers a non-blocking `subscription.refresh` for `(machine_id, runtime, profile_id_opt)`
+/// so `subscription_machine_cache` populates via the real subscription probe pipeline (never `<cli> quota --json`).
+pub fn da_trigger_subscription_refresh_quiet(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    machine_id: str,
+    runtime: str,
+    profile_id_opt: Option<str>,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("machineId", machine_id)
+    w.field_str("source", runtime)
+    if profile_id_opt is .Some(pid) && !pid.is_empty() {
+        w.field_str("profileId", pid)
+    }
+    w.end_object()
+    let _ = domain_subscription_dispatch(
+        db, mut rt, "subscription", "refresh", w.finish(), CallerContext.local(0u64, now_ms), now_ms,
+    )
+}
+
 pub fn da_probe_runtime_account(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     machine_id: str,
     item: DaRuntimeCatalogItem,
     profile_id_opt: Option<str>,
@@ -612,38 +705,34 @@ pub fn da_probe_runtime_account(
                 },
             }
 
-            // 2. Probe real usage via CLI `quota --json` (when not logged out).
+            // 2. Read real usage from `subscription_machine_cache` (populated by `subscription_probe.blood`),
+            //    kicking a non-blocking refresh when signed in and uncached instead of invoking nonexistent `<cli> quota --json`.
             if auth_kind == "logged_out" {
                 usage_kind = "reauth_required"
                 usage_reason = .Some("not_logged_in")
-            } else if mcli_run_cli_probe(bin_path, ["quota", "--json"], env_pairs) is .Ok((qcode, qout, _)) {
-                let qt = qout.trim()
-                if !qt.is_empty() && qt.byte(0) == '{' {
-                    let qb = host_str_bytes(qt)
-                    let qc = std.json.Cursor.new(qb.view_of())
-                    if (try qc.next_doc()) is .Ok(.Some(qdoc)) {
-                        let qst = acp_json_opt_str(qdoc, "status") ?? (if qcode == 0u8 { "ok" } else { "failed" })
-                        if qst == "needs_login" || qcode == 2u8 {
-                            usage_kind = "reauth_required"
-                            usage_reason = .Some("needs_login")
-                        } else if qst == "ok" || qst == "available" {
+            } else {
+                match da_lookup_subscription_usage(db, machine_id, item.id, profile_id_opt) {
+                    .Some(sub) => {
+                        if sub.status == "ok" || sub.status == "available" {
                             usage_kind = "available"
                             usage_reason = .None
-                            usage_plan = match acp_json_opt_str(qdoc, "plan") { .Some(v) => .Some(v), .None => auth_plan.clone() }
-                            usage_email = match acp_json_opt_str(qdoc, "account") {
-                                .Some(v) => .Some(v),
-                                .None => match acp_json_opt_str(qdoc, "email") { .Some(v) => .Some(v), .None => auth_email.clone() },
-                            }
-                            usage_rate_limited = acp_json_bool_or(qdoc, "rateLimited", false)
-                            if acp_json_opt_field(qdoc, "windows") is .Some(wf) {
-                                if (try acp_cursor_raw_str(wf)) is .Ok(wr) && !wr.is_empty() {
-                                    usage_windows_json = wr
-                                }
-                            } else if acp_json_opt_field(qdoc, "pools") is .Some(pf) {
-                                usage_windows_json = da_pools_to_usage_windows(pf)
-                            }
+                            usage_plan = match sub.plan { .Some(v) => .Some(v), .None => auth_plan.clone() }
+                            usage_email = auth_email.clone()
+                            usage_rate_limited = sub.rate_limited
+                            usage_windows_json = sub.windows_json
+                        } else if sub.status == "unauthenticated" || sub.reason == .Some("needs_login") || sub.reason == .Some("not_logged_in") {
+                            usage_kind = "reauth_required"
+                            usage_reason = match sub.reason { .Some(r) => .Some(r), .None => .Some("needs_login") }
+                        } else if sub.status == "unavailable" || sub.status == "failed" || sub.status == "error" {
+                            usage_kind = "unavailable"
+                            usage_reason = match sub.reason { .Some(r) => .Some(r), .None => .Some("usage_unavailable") }
                         }
-                    }
+                    },
+                    .None => {
+                        if auth_kind == "logged_in" {
+                            da_trigger_subscription_refresh_quiet(db, mut rt, machine_id, item.id, profile_id_opt, now_ms)
+                        }
+                    },
                 }
             }
         } else {
@@ -749,6 +838,7 @@ pub struct DaAdminTicket {
     pub child_start: u64
     pub exit_code: Option<i32>
     pub job_id: Option<str>
+    pub waiter_id: Option<str> = .None
     pub url: Option<str>
     pub code: Option<str>
     pub instructions: Option<str>
@@ -823,6 +913,7 @@ pub fn da_admin_save_ticket(data_dir: str, t: DaAdminTicket) -> Result<(), str> 
     w.field_i64("childPid", t.child_pid.to_i64())
     w.field_u64("childStart", t.child_start)
     host_json_write_opt_str(mut w, "jobId", t.job_id)
+    host_json_write_opt_str(mut w, "waiterId", t.waiter_id)
     host_json_write_opt_str(mut w, "url", t.url)
     host_json_write_opt_str(mut w, "code", t.code)
     host_json_write_opt_str(mut w, "instructions", t.instructions)
@@ -871,6 +962,7 @@ pub fn da_admin_load_ticket_from_path(path: str) -> Option<DaAdminTicket> needs 
         child_pid: (acp_json_opt_i64(doc, "childPid") ?? 0i64).to_i32(),
         child_start: acp_json_opt_u64(doc, "childStart") ?? 0u64,
         job_id: acp_json_opt_str(doc, "jobId"),
+        waiter_id: acp_json_opt_str(doc, "waiterId"),
         url: acp_json_opt_str(doc, "url"),
         code: acp_json_opt_str(doc, "code"),
         instructions: acp_json_opt_str(doc, "instructions"),
@@ -1001,9 +1093,7 @@ priv fn da_extract_https_url(text: str) -> Option<str> {
     if n < 8u64 { return .None }
     let i: u64 = 0u64
     while i + 8u64 <= n {
-        if host_starts_with(host_str_slice(text, i, i + 8u64), "https://")
-            || (i + 7u64 <= n && host_starts_with(host_str_slice(text, i, i + 7u64), "http://"))
-        {
+        if host_str_eq_at(text, i, "https://") || host_str_eq_at(text, i, "http://") {
             let end = i
             while end < n {
                 let c = text.byte(end)
@@ -1013,7 +1103,7 @@ priv fn da_extract_https_url(text: str) -> Option<str> {
                 end += 1u64
             }
             if end > i + 8u64 {
-                return .Some(host_str_slice(text, i, end))
+                return .Some(text[i..end].clone())
             }
         }
         i += 1u64
@@ -1048,7 +1138,11 @@ priv fn da_parse_pty_output_into_ticket(mut t: DaAdminTicket, chunk: str) {
     let clean = da_strip_ansi_basic(chunk)
     let combined = "${t.output_tail}$clean"
     if combined.len() > DA_ADMIN_OUTPUT_TAIL_CAP {
-        t.output_tail = host_str_slice(combined, combined.len() - DA_ADMIN_OUTPUT_TAIL_CAP, combined.len())
+        let start = combined.len() - DA_ADMIN_OUTPUT_TAIL_CAP
+        while start < combined.len() && !combined.is_char_boundary(start) {
+            start += 1u64
+        }
+        t.output_tail = combined[start..combined.len()].clone()
     } else {
         t.output_tail = combined
     }
@@ -1325,7 +1419,7 @@ pub fn da_handle_runtime_account_v2(
         }
     }
     let pid_opt: Option<str> = match profile_opt { .Some(p) => .Some(p.id), .None => .None }
-    let account_json = da_probe_runtime_account(db, rt, machine_id, item, pid_opt, now_ms)
+    let account_json = da_probe_runtime_account(db, mut rt, machine_id, item, pid_opt, now_ms)
     .Ok { result_json: "{\"account\":$account_json}", events: [] }
 }
 
@@ -1432,7 +1526,7 @@ pub fn da_handle_runtime_admin_v2(
 
     // Account query.
     if req_action == "account" {
-        let acct = da_probe_runtime_account(db, rt, machine_id, item, profile_id_opt, now_ms)
+        let acct = da_probe_runtime_account(db, mut rt, machine_id, item, profile_id_opt, now_ms)
         return .Ok { result_json: "{\"kind\":\"account\",\"account\":$acct}", events: [] }
     }
 
@@ -1464,7 +1558,7 @@ pub fn da_handle_runtime_admin_v2(
                 let plan: Vec<str> = ["Download $runtime ${spec.version} for ${spec.platform}-${spec.arch}.", "Verify SHA-256 ${spec.sha256} before installation."]
                 (move plan, "managed")
             } else {
-                adapter_runtime_admin_plan(runtime, machine_id, profile_id_opt, rt.subs.data_dir, vendor_cli)
+                adapter_runtime_admin_plan(runtime, "primary", profile_id_opt, rt.subs.data_dir, vendor_cli)
             }
             let w = std.json.Writer.with_capacity(256)
             w.begin_object()
@@ -1474,7 +1568,7 @@ pub fn da_handle_runtime_admin_v2(
             w.end_object()
             return .Ok { result_json: w.finish(), events: [] }
         }
-        let (installed, latest, available) = adapter_runtime_admin_check(runtime, machine_id, rt.subs.data_dir, vendor_cli)
+        let (installed, latest, available) = adapter_runtime_admin_check(runtime, "primary", rt.subs.data_dir, vendor_cli)
         let w = std.json.Writer.with_capacity(160)
         w.begin_object()
         w.field_str("kind", "update")
@@ -1537,6 +1631,7 @@ pub fn da_handle_runtime_admin_v2(
                         child_pid: 0i32, exit_code: .None,
                         child_start: 0u64,
                         job_id: .Some(job.job_id),
+                        waiter_id: .Some(waiter),
                         url: .None,
                         code: .None,
                         instructions: .Some("Installing $runtime ${job.version}..."),
@@ -1585,6 +1680,9 @@ pub fn da_handle_runtime_admin_v2(
         }
         if profile_opt is .Some(prof) {
             match try rp_prepare_local_dir(rt.subs.data_dir, prof.runtime, prof.id) { .Ok(_) | .Err(_) => () }
+            if prof.shared_host_assets {
+                match try rp_sync_shared_host_assets(rt.subs.data_dir, prof.runtime, prof.id, true, .None) { .Ok(_) | .Err(_) => () }
+            }
         }
         let .Some(env_pairs) = domain_runtime_profiles_exec_env(rt.subs.data_dir, runtime, profile_id_opt, .Some(bin_path.clone())) else {
             return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"profile_storage_error\"}", events: [] }
@@ -1705,7 +1803,8 @@ priv fn da_handle_admin_ticket_op(
     // Cancel flow.
     if req_action == "cancel" {
         if t.job_id is .Some(jid) {
-            let _ = mcli_flight_cancel(db, jid, "", true, now_ms)
+            let cancel_all = t.waiter_id.is_none()
+            let _ = mcli_flight_cancel(db, jid, t.waiter_id ?? "", cancel_all, now_ms)
         }
         da_admin_cleanup_ticket_process(t)
         da_admin_delete_ticket_file(rt.subs.data_dir, t.ticket)

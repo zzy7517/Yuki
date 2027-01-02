@@ -669,7 +669,7 @@ priv fn dssh_add_host_tx(
     if dssh_find_endpoint(db, fields.host, fields.port, fields.username, false)? is .Some(existing) {
         return (existing, true)
     }
-    let label = dssh_truncate_utf8(label_raw.trim(), DSSH_MAX_LABEL_BYTES)
+    let label = host_utf8_prefix(label_raw.trim(), DSSH_MAX_LABEL_BYTES)
     let display = dssh_display_name(label, fields.username, fields.host)
     if dssh_find_endpoint(db, fields.host, fields.port, fields.username, true)? is .Some(forgotten) {
         {

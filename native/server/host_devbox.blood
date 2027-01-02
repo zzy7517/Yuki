@@ -25,6 +25,9 @@ pub const HOST_DEVBOX_HTTP_TIMEOUT_MS: u64 = 5_000
 priv const HOST_DEVBOX_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_840
 priv const HOST_DEVBOX_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_841
 priv const HOST_DEVBOX_TOKEN_WAKE: u64 = 9_223_372_036_854_775_842
+priv const HOST_DEVBOX_CTL_FD_BASE: u64 = 4_000_000_000u64
+priv const HOST_DEVBOX_CTL_FD_MAX: u64 = 5_000_000_000u64
+priv const HOST_DEVBOX_CTL_TIMEOUT_MS: i64 = 4_000i64
 priv const HOST_DEVBOX_MAX_EARLY_FRAMES: u64 = 64
 
 /// Configuration for the Devbox private Unix socket bridge (`yuki-server devbox-serve`).
@@ -34,7 +37,7 @@ pub struct HostDevboxConfig {
     pub host_ws_url: str
     pub host_auth_token: Option<str> = .None
     pub auth_token: Option<str> = .None
-    pub host_name: str = "devbox"
+    pub host_name: str = ""
     pub ready_file: Option<str> = .None
     pub max_conns: u64 = HOST_DEVBOX_MAX_CONNS
     pub max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
@@ -42,6 +45,43 @@ pub struct HostDevboxConfig {
     pub idle_timeout_ms: u64 = HOST_DEVBOX_DEFAULT_IDLE_MS
     pub expected_peer_uid: Option<u32> = .None
     pub allow_insecure_loopback_relay: bool = false
+}
+
+/// Pre-bound private Unix socket listener returned by `host_devbox_prebind` so `host_boot_server`
+/// can fail synchronously before publishing `--ready-file` on bind/permission/stale-file errors.
+pub struct HostDevboxPrebound {
+    pub listener_fd: i32
+    pub socket_path: str
+    pub socket_id: std.sys.FileId
+    pub socket_mode: u16
+}
+
+/// Validates `<data_dir>` permissions, stale socket safety, and binds `<data_dir>/host.sock`
+/// synchronously before spawning the background Devbox event loop.
+pub fn host_devbox_prebind(
+    data_dir: str,
+    socket_path_opt: Option<str> = .None,
+) -> HostDevboxPrebound needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } fails { ServerError } {
+    host_devbox_check_dir(data_dir)?
+    let socket_path = match socket_path_opt {
+        .Some(p) => p.clone(),
+        .None => std.path.join(data_dir, "host.sock"),
+    }
+    host_devbox_validate_socket_path(data_dir, socket_path, std.os.UNIX_PATH_MAX)?
+    host_devbox_prepare_stale_socket(socket_path)?
+    let (listener_fd, socket_id, socket_mode) = host_devbox_bind_socket(socket_path)?
+    HostDevboxPrebound {
+        listener_fd,
+        socket_path,
+        socket_id,
+        socket_mode,
+    }
+}
+
+/// Closes and unlinks a pre-bound Devbox Unix socket if the caller aborts before passing it to `host_devbox_serve`.
+pub fn host_devbox_release_prebound(move prebound: HostDevboxPrebound) needs { std.sys.Fs, std.sys.Net } {
+    host_fd_close(prebound.listener_fd)
+    unlink_owned_socket(prebound.socket_path, prebound.socket_id) ?? ()
 }
 
 // ============================================================================
@@ -402,12 +442,283 @@ priv fn devbox_finish_tcp_connect(fd: i32) -> bool needs { std.sys.Net } {
     ok
 }
 
+priv enum DevboxCtlKind {
+    PhoneInvite {
+        inv: UnifiedPairingInvite
+        inv_tok: str
+        pnonce: str
+        expires_at: i64
+        live_url: str
+        live_epoch: i64
+    }
+    RotateInstall {
+        req_id: str
+    }
+    RelayReconfigure
+}
+
+priv struct DevboxCtlPending {
+    ctl_fd: i32
+    client_fd: i32
+    connecting: bool
+    outbox: std.bytes.Bytes
+    inbox: std.bytes.Bytes
+    deadline_ms: i64
+    kind: DevboxCtlKind
+}
+
+priv fn devbox_watch_ctl(mut poll: std.sys.Poller, p: DevboxCtlPending) -> bool needs { std.sys.Poll } {
+    let want_w = p.connecting || p.outbox.len() > 0u64
+    let want_r = !p.connecting
+    let interest = if want_w && want_r {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_w {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let tok = HOST_DEVBOX_CTL_FD_BASE + p.ctl_fd.to_u64()
+    devbox_watch_token(mut poll, p.ctl_fd, tok, interest)
+}
+
+/// Starts a non-blocking NDJSON request to `<data_dir>/relay-bridge.ctl` on `host_devbox_serve`'s Poller.
+/// Returns `.Ok(false)` when no `relay-bridge.ctl` exists, `.Ok(true)` when queued non-blockingly,
+/// or `.Err(reason)` when `relay-bridge.ctl` exists but dialing failed (fail-closed!).
+priv fn devbox_start_ctl_call(
+    mut poll: std.sys.Poller,
+    mut ctl_pending: Map<i32, DevboxCtlPending>,
+    data_dir: str,
+    op_body_without_braces: str,
+    client_fd: i32,
+    move kind: DevboxCtlKind,
+    timeout_ms: i64,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let .Some((port, token)) = host_relay_ctl_read_endpoint(data_dir) else {
+        return .Ok(false)
+    }
+    let started = match try std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port)) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("relay bridge control unreachable"),
+    }
+    let (ctl_fd, connecting) = match move started {
+        .Connected { fd } => {
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let raw = std.os.into_raw(move fd)
+            if !nb_ok {
+                host_fd_close(raw)
+                return .Err("relay bridge control nonblocking failed")
+            }
+            (raw, false)
+        },
+        .InProgress { fd } => (std.os.into_raw(move fd), true),
+    }
+    let req = std.bytes.Bytes.with_capacity(op_body_without_braces.len() + token.len() + 32u64)
+    req.push_str("{\"token\":")
+    req.push_str(std.json.encode<str>(token))
+    if !op_body_without_braces.is_empty() {
+        req.push_byte(',')
+        req.push_str(op_body_without_braces)
+    }
+    req.push_str("}\n")
+    let p = DevboxCtlPending {
+        ctl_fd,
+        client_fd,
+        connecting,
+        outbox: move req,
+        inbox: std.bytes.Bytes.with_capacity(512),
+        deadline_ms: now_ms + timeout_ms,
+        kind: move kind,
+    }
+    if !p.connecting {
+        if !devbox_flush_outbox(p.ctl_fd, mut p.outbox) {
+            host_fd_close(p.ctl_fd)
+            return .Err("relay bridge control write failed")
+        }
+    }
+    if !devbox_watch_ctl(mut poll, p) {
+        host_fd_close(p.ctl_fd)
+        return .Err("relay bridge control watch failed")
+    }
+    ctl_pending.insert(ctl_fd, move p)
+    .Ok(true)
+}
+
+priv fn devbox_cancel_ctl_for_client(
+    mut poll: std.sys.Poller,
+    mut ctl_pending: Map<i32, DevboxCtlPending>,
+    client_fd: i32,
+) needs { std.sys.Net, std.sys.Poll } {
+    let cfds = ctl_pending.keys()
+    for i in 0..cfds.len() {
+        let fd = cfds[i]
+        let matched = match ctl_pending.get_view(fd) {
+            .Some(p) => p.client_fd == client_fd,
+            .None => false,
+        }
+        if matched {
+            if ctl_pending.remove(fd) is .Some(p) {
+                std.sys.Poll.deregister(mut poll, p.ctl_fd) ?? ()
+                host_fd_close(p.ctl_fd)
+            }
+        }
+    }
+}
+
+priv fn devbox_complete_ctl_call(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    identity: HostRelayIdentity,
+    config: HostDevboxConfig,
+    mut conns: Map<i32, DevboxClientConn>,
+    mut upstream_to_client: Map<i32, i32>,
+    mut ctl_pending: Map<i32, DevboxCtlPending>,
+    move pending: DevboxCtlPending,
+    resp_line_opt: Option<str>,
+    now_ms: i64,
+) needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, pending.ctl_fd) ?? ()
+    host_fd_close(pending.ctl_fd)
+    let .Some(conn) = conns.remove(pending.client_fd) else { return }
+    let keep = true
+    match move pending.kind {
+        .PhoneInvite { inv, inv_tok, pnonce, expires_at, live_url, live_epoch } => {
+            conn.waiting_ctl = false
+            let eff_url = live_url
+            let eff_epoch = live_epoch
+            let ok_ack = match resp_line_opt {
+                .Some(resp_json) => {
+                    let rb = host_str_bytes(resp_json)
+                    let rc = std.json.Cursor.new(rb.view_of())
+                    match try rc.next_doc() {
+                        .Ok(.Some(rdoc)) => {
+                            if acp_json_bool_or(rdoc, "ok", false) {
+                                if acp_json_opt_str(rdoc, "url") is .Some(u) {
+                                    if !u.is_empty() { eff_url = u }
+                                }
+                                if acp_json_opt_i64(rdoc, "relayEpoch") is .Some(ep) {
+                                    if ep > 0i64 { eff_epoch = ep }
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        _ => false,
+                    }
+                },
+                .None => false,
+            }
+            if !ok_ack {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "relay invite failed\n")
+                conn.handled = true
+            } else if (try device_store_create_invite(db, inv, now_ms)) is .Err(_) {
+                devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "text/plain", "invite persist failed\n")
+                conn.handled = true
+            } else {
+                let uri = host_relay_encode_pairing_uri(
+                    identity,
+                    config.host_name,
+                    pnonce,
+                    expires_at,
+                    eff_url,
+                    eff_epoch,
+                    inv_tok,
+                )
+                devbox_write_http(mut conn.outbox, 200u16, "OK", "text/plain", "$uri\n")
+                conn.handled = true
+            }
+        },
+        .RotateInstall { req_id } => {
+            if !conn.closing && conn.e2ee_authed {
+                let rw = std.json.Writer.with_capacity(256)
+                rw.begin_object()
+                rw.field_str("type", "e2ee-rotate-credential-result")
+                rw.field_str("reqId", req_id)
+                match resp_line_opt {
+                    .Some(resp_json) => {
+                        let rb = host_str_bytes(resp_json)
+                        let rc = std.json.Cursor.new(rb.view_of())
+                        let rdoc_opt: Option<std.json.Cursor> = match try rc.next_doc() {
+                            .Ok(d) => d,
+                            .Err(_) => .None,
+                        }
+                        match rdoc_opt {
+                            .Some(rdoc) => {
+                                let committed = acp_json_bool_or(rdoc, "committed", false)
+                                let res_exp = acp_json_opt_i64(rdoc, "expiresAt") ?? 0i64
+                                let res_err = acp_json_opt_str(rdoc, "error") ?? "relay did not commit rotation"
+                                rw.field_bool("ok", committed)
+                                rw.field_bool("committed", committed)
+                                if committed {
+                                    rw.field_i64("expiresAt", res_exp)
+                                } else {
+                                    rw.field_str("error", res_err)
+                                }
+                            },
+                            .None => {
+                                rw.field_bool("ok", false)
+                                rw.field_str("error", "malformed relay control response")
+                            },
+                        }
+                    },
+                    .None => {
+                        rw.field_bool("ok", false)
+                        rw.field_str("error", "relay control is not connected")
+                    },
+                }
+                rw.end_object()
+                if !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, rw.finish(), config.max_outbox_bytes) {
+                    keep = false
+                }
+            }
+        },
+        .RelayReconfigure => {
+            conn.waiting_ctl = false
+            devbox_write_http(
+                mut conn.outbox,
+                200u16,
+                "OK",
+                "text/plain",
+                "Relay configured. Run yuki-devbox pair once connected.\n",
+            )
+            conn.handled = true
+        },
+    }
+    if keep && conn.outbox.len() > 0u64 {
+        keep = devbox_flush_outbox(conn.fd, mut conn.outbox)
+    }
+    if keep && conn.mode == .Http && conn.handled && conn.outbox.len() == 0u64 {
+        keep = false
+    }
+    if keep && conn.closing && conn.outbox.len() == 0u64 {
+        keep = false
+    }
+    if keep {
+        let want_w = conn.outbox.len() > 0u64
+        let want_r = if conn.mode == .Http { !conn.handled && !conn.waiting_ctl } else { !conn.closing }
+        keep = devbox_watch_fd(mut poll, conn.fd, want_w, want_r)
+    }
+    if keep {
+        conns.insert(conn.fd, move conn)
+    } else {
+        devbox_cancel_ctl_for_client(mut poll, mut ctl_pending, conn.fd)
+        devbox_close_client(mut poll, move conn, mut upstream_to_client)
+    }
+}
+
 priv struct DevboxClientConn {
     fd: i32
     mode: DevboxClientMode
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
     handled: bool
+    waiting_ctl: bool
     closing: bool
     frag: RelayWsFragmenter
     e2ee: Vec<HostRelayE2eeSession>
@@ -433,6 +744,7 @@ priv fn DevboxClientConn.new(fd: i32, now_ms: i64) -> DevboxClientConn {
         inbox: std.bytes.Bytes.with_capacity(4096),
         outbox: std.bytes.Bytes.with_capacity(4096),
         handled: false,
+        waiting_ctl: false,
         closing: false,
         frag: RelayWsFragmenter.new(),
         e2ee: [],
@@ -467,6 +779,7 @@ priv fn devbox_close_client(
 }
 
 priv fn devbox_dial_upstream(
+    db: SqliteDb,
     mut poll: std.sys.Poller,
     mut conn: DevboxClientConn,
     mut upstream_to_client: Map<i32, i32>,
@@ -474,13 +787,15 @@ priv fn devbox_dial_upstream(
     host_ws_path: str,
     host_header: str,
     host_auth_token: Option<str>,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let extra: Vec<(str, str)> = []
     if host_auth_token is .Some(tok) {
         if !tok.is_empty() {
             extra.push(("Authorization", "Bearer $tok"))
         }
     }
+    let transport_hdr = if conn.mode == .E2eeDirect { "devbox" } else { "bearer" }
+    host_relay_append_caller_headers(db, mut extra, conn.device_id, transport_hdr)
     let built = match try host_ws_client_build_upgrade_request(host_ws_path, host_header, extra) {
         .Ok(r) => r,
         .Err(_) => return false,
@@ -541,6 +856,10 @@ priv fn devbox_send_e2ee_server(
         return false
     }
     let tb = host_str_bytes(text)
+    let needed = host_relay_e2ee_outbox_need(tb.len())
+    if needed > max_outbox || conn.outbox.len() > max_outbox - needed {
+        return false
+    }
     let sealed = match try conn.e2ee[0].encrypt(payload_type, tb.view_of()) {
         .Ok(b) => b,
         .Err(_) => return false,
@@ -622,10 +941,40 @@ priv fn devbox_drain_wake_fd(fd: i32) needs { std.sys.Fs } {
 ///   in-process worker thread never steals `SIGTERM`/`SIGINT` from `host_boot.blood`.
 /// - When `wake_fd` is provided, registers it in the loop's `Poller` so `host_boot.blood` can
 ///   wake and join the thread in `< 1ms`.
+priv fn devbox_fallback_os_hostname() -> str needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Linux {
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text("/proc/sys/kernel/hostname")?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        if raw_opt is .Some(raw) {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+    }
+    let cmd = std.sys.command("hostname")
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
+    }
+    if out_opt is .Some(out) {
+        let trimmed = out.stdout.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "yuki-host"
+}
+
 pub fn host_devbox_serve(
     config: HostDevboxConfig,
     move stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
     wake_fd: Option<i32> = .None,
+    prebound: Option<HostDevboxPrebound> = .None,
 ) -> u8 needs {
     SqliteFfi,
     TlsFfi,
@@ -646,14 +995,42 @@ pub fn host_devbox_serve(
             .None => (),
         }
     }
-    host_devbox_check_dir(config.data_dir)?
-    let socket_path = match config.socket_path {
-        .Some(p) => p.clone(),
-        .None => std.path.join(config.data_dir, "host.sock"),
+    let eff_host_name = if config.host_name.trim().is_empty() {
+        devbox_fallback_os_hostname()
+    } else {
+        config.host_name.trim()
     }
-    host_devbox_validate_socket_path(config.data_dir, socket_path, std.os.UNIX_PATH_MAX)?
+    let eff_config = HostDevboxConfig {
+        data_dir: config.data_dir.clone(),
+        socket_path: match config.socket_path { .Some(p) => .Some(p.clone()), .None => .None },
+        host_ws_url: config.host_ws_url.clone(),
+        host_auth_token: match config.host_auth_token { .Some(t) => .Some(t.clone()), .None => .None },
+        auth_token: match config.auth_token { .Some(t) => .Some(t.clone()), .None => .None },
+        host_name: eff_host_name,
+        ready_file: match config.ready_file { .Some(p) => .Some(p.clone()), .None => .None },
+        max_conns: config.max_conns,
+        max_frame_bytes: config.max_frame_bytes,
+        max_outbox_bytes: config.max_outbox_bytes,
+        idle_timeout_ms: config.idle_timeout_ms,
+        expected_peer_uid: config.expected_peer_uid,
+        allow_insecure_loopback_relay: config.allow_insecure_loopback_relay,
+    }
+    let (listener_raw, socket_path, socket_id, socket_mode) = match prebound {
+        .Some(pb) => (pb.listener_fd, pb.socket_path.clone(), pb.socket_id, pb.socket_mode),
+        .None => {
+            let pb = host_devbox_prebind(eff_config.data_dir, eff_config.socket_path)?
+            (pb.listener_fd, pb.socket_path, pb.socket_id, pb.socket_mode)
+        },
+    }
+    let listener_owned = true
+    defer {
+        if listener_owned {
+            host_fd_close(listener_raw)
+            unlink_owned_socket(socket_path, socket_id) ?? ()
+        }
+    }
 
-    let expected_uid = match config.expected_peer_uid {
+    let expected_uid = match eff_config.expected_peer_uid {
         .Some(uid) => uid,
         .None => match std.os.current_euid() {
             .Some(uid) => uid,
@@ -661,31 +1038,24 @@ pub fn host_devbox_serve(
         },
     }
 
-    let host_parsed = host_relay_parse_url(config.host_ws_url)?
+    let host_parsed = host_relay_parse_url(eff_config.host_ws_url)?
     let host_ws_path = if host_parsed.path_prefix.is_empty() { "/ws" } else { host_parsed.path_prefix.clone() }
     let host_addr = host_relay_resolve_addr(host_parsed.host, host_parsed.port)?
 
-    let identity = host_relay_load_or_create_identity(config.data_dir)?
+    let identity = host_relay_load_or_create_identity(eff_config.data_dir)?
     defer identity.wipe()
     let start_ms = host_now_ms()
-    let db = device_store_open_bridge(config.data_dir, stop_flag.is_none(), start_ms)?
+    let db = device_store_open_bridge(eff_config.data_dir, stop_flag.is_none(), start_ms)?
     defer db.close_quiet()
-
-    host_devbox_prepare_stale_socket(socket_path)?
-    let (listener_raw, socket_id, socket_mode) = host_devbox_bind_socket(socket_path)?
 
     let poll = match try std.sys.Poll.open() {
         .Ok(p) => p,
         .Err(err) => {
-            host_fd_close(listener_raw)
-            unlink_owned_socket(socket_path, socket_id) ?? ()
             fail io_err("devbox.poll_open", err)
         },
     }
     if !devbox_watch_token(mut poll, listener_raw, HOST_DEVBOX_TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
         std.sys.Poll.close(mut poll) ?? ()
-        host_fd_close(listener_raw)
-        unlink_owned_socket(socket_path, socket_id) ?? ()
         fail ServerError.Io { context: "devbox.poll_register", detail: "failed to watch Unix listener" }
     }
 
@@ -715,8 +1085,8 @@ pub fn host_devbox_serve(
         }
     }
 
-    if config.ready_file is .Some(rf) {
-        if (try devbox_write_ready_file(rf, socket_path, socket_mode, identity, config.auth_token.is_some())) is .Err(err) {
+    if eff_config.ready_file is .Some(rf) {
+        if (try devbox_write_ready_file(rf, socket_path, socket_mode, identity, eff_config.auth_token.is_some())) is .Err(err) {
             if wake_fd is .Some(wfd) {
                 if wfd >= 0 {
                     std.sys.Poll.deregister(mut poll, wfd) ?? ()
@@ -727,8 +1097,6 @@ pub fn host_devbox_serve(
                 .None => (),
             }
             std.sys.Poll.close(mut poll) ?? ()
-            host_fd_close(listener_raw)
-            unlink_owned_socket(socket_path, socket_id) ?? ()
             fail err
         }
     }
@@ -736,6 +1104,7 @@ pub fn host_devbox_serve(
     let nonces = relay_nonce_store_new()
     let conns: Map<i32, DevboxClientConn> = Map.new()
     let upstream_to_client: Map<i32, i32> = Map.new()
+    let ctl_pending: Map<i32, DevboxCtlPending> = Map.new()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let stopping = false
 
@@ -844,12 +1213,90 @@ pub fn host_devbox_serve(
                 continue
             }
 
+            // ---- Non-blocking relay-bridge.ctl client FD ----
+            if ev.token.raw >= HOST_DEVBOX_CTL_FD_BASE && ev.token.raw < HOST_DEVBOX_CTL_FD_MAX {
+                let cfd_ctl = (ev.token.raw - HOST_DEVBOX_CTL_FD_BASE).to_i32()
+                if ctl_pending.remove(cfd_ctl) is .Some(p) {
+                    let ok_p = !ev.error || ev.readable
+                    let done_line: Option<str> = .None
+                    if ok_p && p.connecting {
+                        if ev.writable {
+                            if devbox_finish_tcp_connect(p.ctl_fd) {
+                                p.connecting = false
+                                ok_p = devbox_flush_outbox(p.ctl_fd, mut p.outbox)
+                            } else {
+                                ok_p = false
+                            }
+                        } else if ev.error || ev.hangup {
+                            ok_p = false
+                        }
+                    }
+                    if ok_p && !p.connecting && p.outbox.len() > 0u64 && ev.writable {
+                        ok_p = devbox_flush_outbox(p.ctl_fd, mut p.outbox)
+                    }
+                    if ok_p && !p.connecting && (ev.readable || ev.hangup) {
+                        loop {
+                            match host_fd_read(p.ctl_fd, mut p.inbox) {
+                                .Done { .. } => {
+                                    if p.inbox.len() > 65_536u64 {
+                                        ok_p = false
+                                        break
+                                    }
+                                    if host_str_find_byte_in_bytes(p.inbox, '\n') is .Some(nl) {
+                                        let lb = std.bytes.Bytes.with_capacity(nl)
+                                        lb.push_bytes(p.inbox.view_range(0u64, nl))
+                                        done_line = .Some(lb.into_str_lossy())
+                                        break
+                                    }
+                                    continue
+                                },
+                                .WouldBlock => break,
+                                .Eof | .Err { .. } => {
+                                    ok_p = false
+                                    break
+                                },
+                            }
+                        }
+                    }
+                    if done_line.is_some() || !ok_p {
+                        devbox_complete_ctl_call(
+                            db,
+                            mut poll,
+                            identity,
+                            eff_config,
+                            mut conns,
+                            mut upstream_to_client,
+                            mut ctl_pending,
+                            move p,
+                            done_line,
+                            now_ms,
+                        )
+                    } else if devbox_watch_ctl(mut poll, p) {
+                        ctl_pending.insert(p.ctl_fd, move p)
+                    } else {
+                        devbox_complete_ctl_call(
+                            db,
+                            mut poll,
+                            identity,
+                            eff_config,
+                            mut conns,
+                            mut upstream_to_client,
+                            mut ctl_pending,
+                            move p,
+                            .None,
+                            now_ms,
+                        )
+                    }
+                }
+                continue
+            }
+
             let fd = (ev.token.raw - 1).to_i32()
 
             // ---- Case 1: Unix Client Socket FD ----
             if conns.remove(fd) is .Some(conn) {
                 let keep = !ev.error || ev.readable
-                let can_read = if conn.mode == .Http { !conn.handled } else { !conn.closing }
+                let can_read = if conn.mode == .Http { !conn.handled && !conn.waiting_ctl } else { !conn.closing }
                 if keep && can_read && (ev.readable || ev.hangup) {
                     loop {
                         match host_fd_read(conn.fd, mut conn.inbox) {
@@ -864,16 +1311,17 @@ pub fn host_devbox_serve(
                                     mut nonces,
                                     mut conn,
                                     mut upstream_to_client,
+                                    mut ctl_pending,
                                     host_addr,
                                     host_ws_path,
                                     host_parsed.host_header,
-                                    config,
+                                    eff_config,
                                     now_ms,
                                 ) {
                                     keep = false
                                     break
                                 }
-                                if conn.mode == .Http && conn.handled {
+                                if conn.mode == .Http && (conn.handled || conn.waiting_ctl) {
                                     break
                                 }
                                 if conn.closing {
@@ -900,12 +1348,13 @@ pub fn host_devbox_serve(
                 }
                 if keep {
                     let want_w = conn.outbox.len() > 0
-                    let want_r = if conn.mode == .Http { !conn.handled } else { !conn.closing }
+                    let want_r = if conn.mode == .Http { !conn.handled && !conn.waiting_ctl } else { !conn.closing }
                     keep = devbox_watch_fd(mut poll, conn.fd, want_w, want_r)
                 }
                 if keep {
                     conns.insert(conn.fd, move conn)
                 } else {
+                    devbox_cancel_ctl_for_client(mut poll, mut ctl_pending, conn.fd)
                     devbox_close_client(mut poll, move conn, mut upstream_to_client)
                 }
                 continue
@@ -979,7 +1428,15 @@ pub fn host_devbox_serve(
                                                         },
                                                         .Pong => continue,
                                                         .Close { code, reason } => {
-                                                            host_ws_encode_close(mut conn.outbox, code, reason)
+                                                            let (out_code, out_reason) = if conn.mode == .E2eeDirect
+                                                                && code == HOST_WS_CLOSE_GOING_AWAY
+                                                                && reason == "device_revoked"
+                                                            {
+                                                                (RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                                            } else {
+                                                                (code, reason)
+                                                            }
+                                                            host_ws_encode_close(mut conn.outbox, out_code, out_reason)
                                                             conn.closing = true
                                                             break
                                                         },
@@ -1040,7 +1497,36 @@ pub fn host_devbox_serve(
                     if keep {
                         conns.insert(conn.fd, move conn)
                     } else {
+                        devbox_cancel_ctl_for_client(mut poll, mut ctl_pending, conn.fd)
                         devbox_close_client(mut poll, move conn, mut upstream_to_client)
+                    }
+                }
+            }
+        }
+
+        // Sweep timed-out non-blocking relay-bridge.ctl calls so Devbox clients fail closed promptly.
+        if !stopping && ctl_pending.len() > 0u64 {
+            let ctl_fds = ctl_pending.keys()
+            for ci in 0..ctl_fds.len() {
+                let cfd_c = ctl_fds[ci]
+                let expired = match ctl_pending.get_view(cfd_c) {
+                    .Some(p) => now_ms >= p.deadline_ms,
+                    .None => false,
+                }
+                if expired {
+                    if ctl_pending.remove(cfd_c) is .Some(p) {
+                        devbox_complete_ctl_call(
+                            db,
+                            mut poll,
+                            identity,
+                            eff_config,
+                            mut conns,
+                            mut upstream_to_client,
+                            mut ctl_pending,
+                            move p,
+                            .None,
+                            now_ms,
+                        )
                     }
                 }
             }
@@ -1068,32 +1554,43 @@ pub fn host_devbox_serve(
                         false
                     }
                     let timed_out = if conn.mode == .Http {
-                        idle >= HOST_DEVBOX_HTTP_TIMEOUT_MS
+                        !conn.waiting_ctl && idle >= HOST_DEVBOX_HTTP_TIMEOUT_MS
                     } else if conn.mode == .E2eeDirect && !conn.e2ee_authed && age >= HOST_RELAY_CHALLENGE_TIMEOUT_MS {
                         true
                     } else {
-                        config.idle_timeout_ms > 0 && idle >= config.idle_timeout_ms
+                        eff_config.idle_timeout_ms > 0 && idle >= eff_config.idle_timeout_ms
                     }
                     if revoked_live {
                         host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                         let _ = devbox_flush_outbox(conn.fd, mut conn.outbox)
+                        devbox_cancel_ctl_for_client(mut poll, mut ctl_pending, conn.fd)
                         devbox_close_client(mut poll, move conn, mut upstream_to_client)
                     } else if timed_out {
+                        devbox_cancel_ctl_for_client(mut poll, mut ctl_pending, conn.fd)
                         devbox_close_client(mut poll, move conn, mut upstream_to_client)
                     } else {
+                        let keep_after_notify = true
                         if conn.mode == .E2eeDirect && conn.e2ee_authed && !conn.closing && !live_relay_url.is_empty() && conn.last_notified_relay_url != live_relay_url {
                             let nw = std.json.Writer.with_capacity(128)
                             nw.begin_object()
                             nw.field_str("type", "e2ee-relay-available")
                             nw.field_str("url", live_relay_url)
                             nw.end_object()
-                            if devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, nw.finish(), config.max_outbox_bytes) {
+                            if devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, nw.finish(), eff_config.max_outbox_bytes) {
                                 conn.last_notified_relay_url = live_relay_url.clone()
                                 let _ = devbox_flush_outbox(conn.fd, mut conn.outbox)
                                 let _ = devbox_watch_fd(mut poll, conn.fd, conn.outbox.len() > 0u64, true)
+                            } else {
+                                // Fail closed on outbox overflow instead of retrying every 50ms.
+                                keep_after_notify = false
                             }
                         }
-                        conns.insert(cfd, move conn)
+                        if keep_after_notify {
+                            conns.insert(cfd, move conn)
+                        } else {
+                            devbox_cancel_ctl_for_client(mut poll, mut ctl_pending, conn.fd)
+                            devbox_close_client(mut poll, move conn, mut upstream_to_client)
+                        }
                     }
                 }
             }
@@ -1101,7 +1598,14 @@ pub fn host_devbox_serve(
         continue
     }
 
-    // Graceful teardown: close E2EE direct legs with WS 4408 `host_stopping` (`M-030`), unlink owned socket inode.
+    // Graceful teardown: cancel pending ctl calls, close E2EE direct legs with WS 4408 `host_stopping`, unlink owned socket inode.
+    let cfds_end = ctl_pending.keys()
+    for ci in 0..cfds_end.len() {
+        if ctl_pending.remove(cfds_end[ci]) is .Some(p) {
+            std.sys.Poll.deregister(mut poll, p.ctl_fd) ?? ()
+            host_fd_close(p.ctl_fd)
+        }
+    }
     let fds = conns.keys()
     for i in 0..fds.len() {
         if conns.remove(fds[i]) is .Some(conn) {
@@ -1125,6 +1629,7 @@ pub fn host_devbox_serve(
     }
     std.sys.Poll.close(mut poll) ?? ()
     host_fd_close(listener_raw)
+    listener_owned = false
 
     try {
         unlink_owned_socket(socket_path, socket_id)?
@@ -1157,7 +1662,7 @@ pub fn host_devbox_run_cli(
     let host_ws_url = ""
     let host_auth_token: Option<str> = std.sys.Env.var("YUKI_HOST_AUTH_TOKEN")
     let auth_token: Option<str> = std.sys.Env.var("YUKI_DEVBOX_AUTH_TOKEN")
-    let host_name = "devbox"
+    let host_name = host_relay_os_hostname()
     let ready_file: Option<str> = .None
     let idle_timeout_ms: u64 = HOST_DEVBOX_DEFAULT_IDLE_MS
     let max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES

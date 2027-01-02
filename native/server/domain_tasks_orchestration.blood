@@ -484,6 +484,153 @@ pub fn dt_orch_flush_leader_outbox_tx(
     .Some(msg_id)
 }
 
+pub struct DtOrchAgentReplySpec {
+    pub conv_id: str
+    pub agent_id: str
+    pub prompt_text: str
+    pub data_json: str
+}
+
+/// Inserts a triggering system message plus a queued agent reply row in `spec.conv_id` and updates
+/// `conversation.last_seq`/`updated_at`, returning the queued reply message ID.
+pub fn dt_orch_enqueue_agent_reply_tx(
+    db: SqliteDb,
+    spec: DtOrchAgentReplySpec,
+    now_ms: i64,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let conv_id = spec.conv_id
+    let agent_id = spec.agent_id
+    let prompt_text = spec.prompt_text
+    let data_json = spec.data_json
+    let sys_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;", conv_id)? ?? 1i64)
+    let sys_id = dt_unique_id(db, "sys", now_ms)?
+    let ins_s = db.prepare(
+        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                              status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'system', 'system', ?4, ?5, '', 'done', 1, '[]', ?1, NULL, ?6, ?7, ?7);",
+    )?
+    defer ins_s.finalize_quiet()
+    ins_s.bind_text(1, sys_id)?
+    ins_s.bind_text(2, conv_id)?
+    ins_s.bind_i64(3, sys_seq)?
+    ins_s.bind_text(4, agent_id)?
+    ins_s.bind_text(5, prompt_text)?
+    ins_s.bind_text(6, data_json)?
+    ins_s.bind_i64(7, now_ms)?
+    let _ = ins_s.step()?
+
+    let rep_seq = sys_seq + 1i64
+    let rep_id = dt_unique_id(db, "rep", now_ms + 1i64)?
+    let ins_r = db.prepare(
+        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                              status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'message', 'agent', ?4, '', '', 'queued', 1, '[]', ?5, ?5, '{}', ?6, ?6);",
+    )?
+    defer ins_r.finalize_quiet()
+    ins_r.bind_text(1, rep_id)?
+    ins_r.bind_text(2, conv_id)?
+    ins_r.bind_i64(3, rep_seq)?
+    ins_r.bind_text(4, agent_id)?
+    ins_r.bind_text(5, sys_id)?
+    ins_r.bind_i64(6, now_ms)?
+    let _ = ins_r.step()?
+
+    let uc = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
+    defer uc.finalize_quiet()
+    uc.bind_i64(1, rep_seq)?
+    uc.bind_i64(2, now_ms)?
+    uc.bind_text(3, conv_id)?
+    let _ = uc.step()?
+    rep_id
+}
+
+/// Flushes `leader_outbox` for the Global Leader (`#37` #2): checks leader lane busyness
+/// (both live runtime turns and DB active messages), commits the batched system message via
+/// `dt_orch_flush_leader_outbox_tx`, queues a Global Leader agent reply onto `rt.pending_replies`,
+/// and returns outbound `conversations.<door>` + `inbox` events.
+pub fn domain_tasks_flush_leader_outbox(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    force_flush: bool,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi } {
+    let evs: Vec<HostWireOutboundEvent> = []
+    if !host_sql_has_table(db, "leader_outbox") {
+        return evs
+    }
+    let leader_opt = match try dt_orch_global_leader(db) {
+        .Ok(v) => v,
+        .Err(_) => return evs,
+    }
+    let .Some((door_conv, door_agent)) = leader_opt else {
+        return evs
+    }
+    let db_busy = match try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM message WHERE conversation_id = ?1 AND author = 'agent'
+         AND status IN ('queued', 'working', 'waiting_for_input', 'stopping') LIMIT 1;",
+        door_conv,
+    ) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    let leader_busy = db_busy
+        || host_api_has_active_chat_turn(rt, door_conv, door_agent)
+        || host_api_has_active_turn_for_conversation(rt, door_conv)
+
+    let tx_deliv: Result<Option<(str, str)>, ServerError> = try db.with_transaction() {
+        match dt_orch_flush_leader_outbox_tx(db, DtLeaderFlushOpts { leader_busy, force_flush }, now_ms)? {
+            .None => Option.None,
+            .Some(sys_msg_id) => {
+                let rep_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;", door_conv)? ?? 1i64)
+                let rep_id = dt_unique_id(db, "rep", now_ms + 1i64)?
+                let ins_r = db.prepare(
+                    "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                                          status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'message', 'agent', ?4, '', '', 'queued', 1, '[]', ?5, ?5, '{}', ?6, ?6);",
+                )?
+                defer ins_r.finalize_quiet()
+                ins_r.bind_text(1, rep_id)?
+                ins_r.bind_text(2, door_conv)?
+                ins_r.bind_i64(3, rep_seq)?
+                ins_r.bind_text(4, door_agent)?
+                ins_r.bind_text(5, sys_msg_id)?
+                ins_r.bind_i64(6, now_ms)?
+                let _ = ins_r.step()?
+                let uc = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
+                defer uc.finalize_quiet()
+                uc.bind_i64(1, rep_seq)?
+                uc.bind_i64(2, now_ms)?
+                uc.bind_text(3, door_conv)?
+                let _ = uc.step()?
+                Option.Some((sys_msg_id, rep_id))
+            },
+        }
+    }
+    let delivered_opt: Option<(str, str)> = match tx_deliv {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if delivered_opt is .Some((sys_msg_id, rep_id)) {
+        if !host_vec_contains_str(rt.pending_replies, rep_id) {
+            rt.pending_replies.push(rep_id.clone())
+        }
+        evs.push(HostWireOutboundEvent {
+            target: "conversations.$door_conv",
+            name: "message:created",
+            data_json: "{\"messageId\":${std.json.encode<str>(sys_msg_id)},\"replyId\":${std.json.encode<str>(rep_id)}}",
+            at_ms: now_ms,
+        })
+        evs.push(HostWireOutboundEvent {
+            target: "inbox",
+            name: "inbox:updated",
+            data_json: "{}",
+            at_ms: now_ms,
+        })
+    }
+    evs
+}
+
 /// Read-dedup when the Global Leader reads `task_id` via `get_task`:
 /// consumes pending `worker_report` rows for completed/reported runs (leaving `worker_question`
 /// untouched) and returns their report texts.
@@ -884,6 +1031,8 @@ pub fn dt_orch_is_leader_survey_tool(name: str) -> bool {
         || name == "memory_file_history"
         || name == "memory_failures"
         || name == "memory_query"
+        || name == "memory_sql_query"
+        || name == "memory_hot_cache_list"
 }
 
 pub struct DtLeaderRoundBudget {

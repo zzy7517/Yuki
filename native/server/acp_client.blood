@@ -86,6 +86,41 @@ priv const ACP_MAX_EARLY_NOTIFICATIONS: u64 = 256
 priv const ACP_MAX_EARLY_BYTES: u64 = 262_144
 priv const ACP_OPEN_MAX_READS_PER_TICK: u64 = 2
 priv const ACP_OPEN_MAX_FRAMES_PER_TICK: u64 = 32
+priv const ACP_POLL_MAX_READS_PER_TICK: u64 = 512
+priv const ACP_POLL_MAX_BYTES_PER_TICK: u64 = ACP_MAX_LINE_BYTES
+
+/// Decodes one `\n`-delimited UTF-8 line starting at byte offset `from` without shifting `buf`,
+/// avoiding per-line `memmove` across large read bursts (`#201` / `#202`).
+priv fn acp_decode_line_from(
+    buf: std.bytes.Bytes,
+    from: u64,
+    max_line_bytes: u64,
+) -> LineDecode fails { ServerError } {
+    let n = buf.len()
+    if from >= n {
+        return .Incomplete
+    }
+    let nl = std.bytes.find_byte(buf, from, n, '\n')
+    if nl == n {
+        let rem = n - from
+        let trailing_cr_at_cap = rem == max_line_bytes + 1 && buf.byte(from + max_line_bytes) == '\r'
+        if rem > max_line_bytes && !trailing_cr_at_cap {
+            fail ServerError.Framing { detail: "unterminated line length $rem exceeds cap $max_line_bytes" }
+        }
+        return .Incomplete
+    }
+    let end = if nl > from && buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+    let line_len = end - from
+    if line_len > max_line_bytes {
+        fail ServerError.Framing { detail: "line frame length $line_len exceeds cap $max_line_bytes" }
+    }
+    let text = try {
+        buf.to_str_range(from, end)?
+    } catch {
+        std.Malformed { at } => fail ServerError.Framing { detail: "invalid UTF-8 in line frame at byte $at" },
+    }
+    .Ready { line: text, consumed: nl + 1 - from }
+}
 
 /// Result of one non-blocking handshake step on an in-flight `AcpOpening`.
 pub enum AcpOpenStep {
@@ -117,9 +152,7 @@ pub struct AcpOpening {
 
 priv fn acp_extract_unsupported_option(error_data_raw: Option<str>) -> Option<str> {
     let .Some(raw) = error_data_raw else { return .None }
-    let bytes = std.bytes.Bytes.with_capacity(raw.len())
-    bytes.push_str(raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
+    let cur = std.json.Cursor.new(raw)
     let doc_opt = try {
         cur.next_doc()?
     } catch {
@@ -130,9 +163,7 @@ priv fn acp_extract_unsupported_option(error_data_raw: Option<str>) -> Option<st
 }
 
 priv fn acp_extract_load_session_id(result_raw: str, expected_resume_id: str) -> str fails { ServerError } {
-    let bytes = std.bytes.Bytes.with_capacity(result_raw.len())
-    bytes.push_str(result_raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
+    let cur = std.json.Cursor.new(result_raw)
     let doc_opt = try {
         cur.next_doc()?
     } catch {
@@ -176,9 +207,7 @@ priv fn acp_extract_load_session_id(result_raw: str, expected_resume_id: str) ->
 }
 
 priv fn acp_extract_session_id(result_raw: str) -> str fails { ServerError } {
-    let bytes = std.bytes.Bytes.with_capacity(result_raw.len())
-    bytes.push_str(result_raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
+    let cur = std.json.Cursor.new(result_raw)
     let doc_opt = try {
         cur.next_doc()?
     } catch {
@@ -415,6 +444,11 @@ pub fn AcpOpening.poll(
                                                         fail ServerError.Process { detail: "ACP session open exceeded refusal retry bound" }
                                                     }
                                                     opening.attempts += 1
+                                                    let refusal_reason = error_message ?? "refused by agent"
+                                                    machine.capabilities.refused_session_options.insert(
+                                                        refused_opt.clone(),
+                                                        std.json.encode<str>(refusal_reason),
+                                                    )
                                                     machine.early_notifications.clear()
                                                     opening.early_bytes = 0u64
                                                     opening.req = next
@@ -516,8 +550,11 @@ pub fn AcpOpening.poll(
                     let got: i64 = try {
                         opening.child.read_stdout_within(mut opening.stdout_buf, step)?.to_i64()
                     } catch {
-                        std.sys.IoError { kind: .TimedOut, .. } => -1,
-                        err => fail io_err("acp.read_stdout", err),
+                        err => if err.kind == .TimedOut || err.kind == .WouldBlock || err.is_interrupted() {
+                            -1
+                        } else {
+                            fail io_err("acp.read_stdout", err)
+                        },
                     }
                     if got == 0 {
                         acp_drain_stderr(mut opening.child, mut opening.stderr_buf)
@@ -825,12 +862,41 @@ pub fn AcpClient.poll_events(
 
     acp_drain_stderr(mut client.child, mut client.stderr_buf)
 
+    // Drain all immediately available stdout chunks in one bounded tick (first read honors
+    // `wait_ms`, subsequent reads are non-blocking `0ns`) so multi-megabyte ACP lines drain
+    // at pipe speed instead of 8 KiB per event-loop sleep (`#156` #2).
     let wait_ns = wait_ms * 1_000_000u64
-    let got: i64 = try {
-        client.child.read_stdout_within(mut client.stdout_buf, wait_ns)?.to_i64()
-    } catch {
-        std.sys.IoError { kind: .TimedOut, .. } => -1,
-        std.sys.IoError { .. } => 0,
+    let hit_eof = false
+    let bytes_read: u64 = 0u64
+    let reads: u64 = 0u64
+    while reads < ACP_POLL_MAX_READS_PER_TICK
+        && bytes_read < ACP_POLL_MAX_BYTES_PER_TICK
+        && client.stdout_buf.len() <= ACP_MAX_LINE_BYTES
+    {
+        let step_wait = if reads == 0u64 { wait_ns } else { 0u64 }
+        reads += 1u64
+        let got: i64 = try {
+            client.child.read_stdout_within(mut client.stdout_buf, step_wait)?.to_i64()
+        } catch {
+            err => if err.is_interrupted() {
+                -2i64
+            } else if err.kind == .TimedOut || err.kind == .WouldBlock {
+                -1i64
+            } else {
+                0i64
+            },
+        }
+        if got == -2i64 {
+            continue
+        }
+        if got == -1i64 {
+            break
+        }
+        if got == 0i64 {
+            hit_eof = true
+            break
+        }
+        bytes_read += got.to_u64()
     }
 
     acp_drain_stderr(mut client.child, mut client.stderr_buf)
@@ -844,18 +910,21 @@ pub fn AcpClient.poll_events(
     for ev in move exp_events {
         events.push(move ev)
     }
+    let read_off: u64 = 0u64
+    let framing_cleared = false
     loop {
         let decoded = try {
-            decode_line_frame(client.stdout_buf, ACP_MAX_LINE_BYTES)?
+            acp_decode_line_from(client.stdout_buf, read_off, ACP_MAX_LINE_BYTES)?
         } catch {
             err => {
                 client.stdout_buf.clear()
+                framing_cleared = true
                 events.push(client.machine.emit(.ProtocolError { detail: err.format() }, acp_now_ms()))
                 break
             },
         }
         let .Ready { line, consumed } = decoded else { break }
-        client.stdout_buf.consume(consumed)
+        read_off += consumed
         let now = acp_now_ms()
         client.expire_controls(now, mut events)
         let parsed = try {
@@ -977,7 +1046,15 @@ pub fn AcpClient.poll_events(
         continue
     }
 
-    if got == 0 {
+    if !framing_cleared && read_off > 0u64 {
+        if read_off >= client.stdout_buf.len() {
+            client.stdout_buf.clear()
+        } else {
+            client.stdout_buf.consume(read_off)
+        }
+    }
+
+    if hit_eof {
         let now = acp_now_ms()
         if !client.stdout_buf.is_empty() {
             let tail = client.stdout_buf.into_str_lossy()
@@ -1092,8 +1169,7 @@ pub fn AcpClient.cancel_and_reap(
                         let got: i64 = try {
                             child.read_stdout_within(mut stdout_buf, slice_ns)?.to_i64()
                         } catch {
-                            std.sys.IoError { kind: .TimedOut, .. } => -1,
-                            std.sys.IoError { .. } => 0,
+                            err => if err.kind == .TimedOut || err.kind == .WouldBlock || err.is_interrupted() { -1 } else { 0 },
                         }
                         loop {
                             match try decode_line_frame(stdout_buf, ACP_MAX_LINE_BYTES) {

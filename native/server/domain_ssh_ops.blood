@@ -190,7 +190,7 @@ priv fn dssh_handle_update(
         }
     }
     let next_label = match label_opt {
-        .Some(l) => dssh_truncate_utf8(l.trim(), DSSH_MAX_LABEL_BYTES),
+        .Some(l) => host_utf8_prefix(l.trim(), DSSH_MAX_LABEL_BYTES),
         .None => current.label.clone(),
     }
     let (cfg_hosts, _) = dssh_load_config_hosts(config_dir, home)
@@ -251,6 +251,9 @@ priv fn dssh_handle_update(
             let _ = dssh_bump_conn_gen_tx(db, host_id, now_ms)?
             dssh_clear_prompt_for_host_tx(db, host_id)?
             dssh_clear_runtime_state_tx(db, host_id, now_ms)?
+            if host_sql_has_table(db, "devbox_ticket") {
+                domain_relay_clear_devbox_tickets_for_host(db, host_id)?
+            }
             let del_c = db.prepare("DELETE FROM ssh_connection WHERE host_id = ?1;")?
             defer del_c.finalize_quiet()
             del_c.bind_text(1, host_id)?
@@ -344,6 +347,9 @@ priv fn dssh_handle_remove(
         dssh_clear_prompt_for_host_tx(db, host_id)?
         dssh_clear_runtime_state_tx(db, host_id, now_ms)?
         dssh_clear_log_tx(db, host_id, now_ms)?
+        if host_sql_has_table(db, "devbox_ticket") {
+            domain_relay_clear_devbox_tickets_for_host(db, host_id)?
+        }
         let w = std.json.Writer.with_capacity(160)
         w.begin_object()
         w.field_str("hostId", host_id)
@@ -437,19 +443,9 @@ priv fn dssh_handle_connect(
 }
 
 priv fn dssh_terminal_remote_command(remote_cwd: str) -> str {
-    let has_dquote_meta = for i in 0..remote_cwd.len() {
-        let b = remote_cwd.byte(i)
-        if b == '"' || b == '$' || b == '`' || b == '\\' || b == '\'' {
-            break true
-        }
-    } else { false }
-    if !has_dquote_meta {
-        // Wraps in `sh -c` for non-POSIX login shells (fish/csh/nu) while preserving readable `cd '...' && exec`.
-        "sh -c \"cd '${remote_cwd}' && exec \\\"\\$${SHELL:-/bin/sh}\\\" -l\""
-    } else {
-        let inner = "cd ${ssh_shell_quote(remote_cwd)} && exec \"$${SHELL:-/bin/sh}\" -l"
-        "sh -c ${ssh_shell_quote(inner)}"
-    }
+    // Always single-quote `sh -c` so non-POSIX login shells (csh/tcsh/fish/nu) never misparse `\"`.
+    let inner = "cd ${ssh_shell_quote(remote_cwd)} && exec \"$${SHELL:-/bin/sh}\" -l"
+    "sh -c ${ssh_shell_quote(inner)}"
 }
 
 /// Builds a hardened `ssh -tt` launch command for opening a remote interactive PTY terminal
@@ -627,37 +623,51 @@ priv fn dssh_handle_disconnect(
     }
 }
 
+priv fn dssh_submit_resolve_secret(val_field: Option<Option<str>>, prompt_kind: str) -> Option<str> {
+    match val_field {
+        // `verification` (e.g. 2FA push / Enter-to-continue) accepts an explicit empty string `""`,
+        // while `password`/`passphrase` treat empty string or `null` as declined (`ssh-prompt-dialog.tsx`).
+        .Some(.Some(v)) if !v.is_empty() || prompt_kind == "verification" => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
 priv fn dssh_handle_submit_db(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> (HostApiCallResult, Option<str>) needs { SqliteFfi } {
     let prompt_id = match host_json_opt_str_checked(doc, "promptId") {
         .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
-        .Ok(_) => return .Err { message: "sshHosts.submit requires promptId", problem_code: .Some("invalid_args") },
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        .Ok(_) => return (.Err { message: "sshHosts.submit requires promptId", problem_code: .Some("invalid_args") }, .None),
+        .Err(m) => return (.Err { message: m, problem_code: .Some("invalid_args") }, .None),
     }
     let val_field = match host_json_opt_nullable_str(doc, "value") {
         .Ok(v) => v,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    let declined = match val_field {
-        .Some(.Some(value)) => value.is_empty(),
-        .Some(.None) | .None => true,
+        .Err(m) => return (.Err { message: m, problem_code: .Some("invalid_args") }, .None),
     }
     match (try db.with_transaction() {
+        let no_secret: Option<str> = .None
         let .Some(prompt) = dssh_load_prompt(db, now_ms)? else {
-            return HostApiCallResult.Err {
-                message: "that word is not being waited for: it was answered, or its time ran out",
-                problem_code: .Some("unknown_prompt"),
-            }
+            return (
+                HostApiCallResult.Err {
+                    message: "that word is not being waited for: it was answered, or its time ran out",
+                    problem_code: .Some("unknown_prompt"),
+                },
+                no_secret,
+            )
         }
         if prompt.id != prompt_id {
-            return HostApiCallResult.Err {
-                message: "that word is not being waited for: it was answered, or its time ran out",
-                problem_code: .Some("unknown_prompt"),
-            }
+            return (
+                HostApiCallResult.Err {
+                    message: "that word is not being waited for: it was answered, or its time ran out",
+                    problem_code: .Some("unknown_prompt"),
+                },
+                no_secret,
+            )
         }
+        let secret_opt = dssh_submit_resolve_secret(val_field, prompt.kind)
+        let declined = secret_opt.is_none()
         dssh_delete_prompt_by_id_tx(db, prompt.id)?
         let evs: Vec<HostWireOutboundEvent> = [
             HostWireOutboundEvent { target: "sshHosts", name: "sshHost:prompt_settled", data_json: "{}", at_ms: now_ms },
@@ -690,10 +700,10 @@ priv fn dssh_handle_submit_db(
                 dssh_append_log(db, prompt.host_id, "credential prompt answered", now_ms)?
             }
         }
-        HostApiCallResult.Ok { result_json: "{}", events: move evs }
+        (HostApiCallResult.Ok { result_json: "{}", events: move evs }, secret_opt)
     }) {
-        .Ok(r) => r,
-        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+        .Ok(pair) => pair,
+        .Err(err) => (.Err { message: err.format(), problem_code: .Some("db_error") }, .None),
     }
 }
 
@@ -710,17 +720,9 @@ priv fn dssh_handle_submit(
         .Ok(_) => return .Err { message: "sshHosts.submit requires promptId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let val_field = match host_json_opt_nullable_str(doc, "value") {
-        .Ok(v) => v,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-    }
-    let secret_opt: Option<str> = match val_field {
-        .Some(.Some(v)) if !v.is_empty() => .Some(v),
-        _ => .None,
-    }
-    let declined = secret_opt.is_none()
-    let db_res = dssh_handle_submit_db(db, doc, now_ms)
+    let (db_res, secret_opt) = dssh_handle_submit_db(db, doc, now_ms)
     if db_res is .Ok { .. } {
+        let declined = secret_opt.is_none()
         let host_to_kill = dssh_deliver_prompt_to_jobs(mut subs, prompt_id, secret_opt, now_ms)
         if declined {
             if host_to_kill is .Some(hid) {
@@ -1275,12 +1277,22 @@ priv fn dssh_handle_stop_session(
         .Ok(_) => return .Err { message: "SSH host '$host_id' not found", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let raw = match ssh_remote_machine_rpc(db, rt, rec.machine_id, "daemon.status", "{}", 15_000u64, .None) {
-        .Ok((r, _)) => r,
+    let opened = match ssh_remote_open_for_machine(db, rt, rec.machine_id, false) {
+        .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (client, _) = move opened
+    let raw = match client.rpc_call("daemon.status", "{}", 15_000u64) {
+        .Ok(r) => r,
+        .Err(err) => {
+            client.close()
+            let (code, msg) = ssh_remote_map_rpc_error(err.code, err.message, "daemon.status", rec.machine_id)
+            return .Err { message: msg, problem_code: .Some(code) }
+        },
     }
     let found_session = false
     let is_live = false
+    let after_seq: i64 = -1i64
     let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
     let cur = std.json.Cursor.new(rb.view_of())
     if (try cur.next_doc()) is .Ok(.Some(sdoc)) {
@@ -1292,32 +1304,73 @@ priv fn dssh_handle_stop_session(
                 if acp_json_opt_str(el, "sessionId") is .Some(found_sid) && found_sid == session_id {
                     found_session = true
                     is_live = acp_json_opt_bool(el, "live") ?? false
+                    if acp_json_opt_i64(el, "lastSeq") is .Some(ls) && ls >= -1i64 {
+                        after_seq = ls
+                    }
                     break
                 }
             }
         }
     }
     if !found_session {
+        client.close()
         return .Err {
             message: "no session of that id is on the machine",
             problem_code: .Some("unknown_session"),
         }
     }
     if !is_live {
+        client.close()
         return .Ok { result_json: "{}", events: [] }
+    }
+    // Take ownership on this client's `conn_gen` via `session.attach` before `session.control(op:"dispose")`
+    // so `remote_check_stale_owner` does not reject our dispose with `stale_owner`.
+    let aw = std.json.Writer.with_capacity(128)
+    aw.begin_object()
+    aw.field_str("sessionId", session_id)
+    aw.field_i64("afterSeq", after_seq)
+    aw.field_u64("connGen", client.hello.conn_gen)
+    aw.end_object()
+    match client.rpc_call("session.attach", aw.finish(), 15_000u64) {
+        .Ok(_) => (),
+        .Err(err) if err.code == BROKER_ERR_UNKNOWN_SESSION => {
+            client.close()
+            return .Ok { result_json: "{}", events: [] }
+        },
+        .Err(err) => {
+            client.close()
+            let (code, msg) = ssh_remote_map_rpc_error(err.code, err.message, "session.attach", rec.machine_id)
+            return .Err { message: msg, problem_code: .Some(code) }
+        },
     }
     let pw = std.json.Writer.with_capacity(128)
     pw.begin_object()
     pw.field_str("sessionId", session_id)
+    pw.field_u64("connGen", client.hello.conn_gen)
     pw.field_str("op", "dispose")
     pw.key("args")
     pw.begin_object()
     pw.end_object()
     pw.end_object()
-    if ssh_remote_machine_rpc(db, rt, rec.machine_id, "session.control", pw.finish(), 30_000u64, .None) is .Err((code, msg)) {
-        return .Err { message: msg, problem_code: .Some(code) }
+    let ctrl_res = client.rpc_call("session.control", pw.finish(), 30_000u64)
+    client.close()
+    let ctrl_raw = match ctrl_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            let (code, msg) = ssh_remote_map_rpc_error(err.code, err.message, "session.control", rec.machine_id)
+            return .Err { message: msg, problem_code: .Some(code) }
+        },
     }
-    let short_id = if session_id.len() > 8u64 { host_str_slice(session_id, 0u64, 8u64) } else { session_id.clone() }
+    let cb = host_str_bytes(if ctrl_raw.is_empty() { "{}" } else { ctrl_raw })
+    let ccur = std.json.Cursor.new(cb.view_of())
+    if (try ccur.next_doc()) is .Ok(.Some(cdoc)) {
+        if acp_json_opt_str(cdoc, "kind") == .Some("rejected") {
+            let rcode = acp_json_opt_str(cdoc, "code") ?? "runtime_error"
+            let rreason = acp_json_opt_str(cdoc, "reason") ?? "session.control dispose was rejected ($rcode)"
+            return .Err { message: rreason, problem_code: .Some(rcode) }
+        }
+    }
+    let short_id = host_utf8_prefix(session_id, 8u64)
     dssh_append_log_best_effort(db, rec.id, "the session $short_id on the machine was ended from here", now_ms)
     let _ = rt.auth_required
     .Ok { result_json: "{}", events: [] }

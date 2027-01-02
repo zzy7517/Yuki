@@ -675,6 +675,15 @@ priv fn remote_bridge_read_daemon_pid(pid_file_opt: Option<str>, socket_path: st
         pb.push_bytes(pbytes)
         let pstr = pb.into_str_lossy()
         if !pstr.is_empty() {
+            // Canonical remote layout: socket at `<root>/blood/agent.sock`, PID file at `<root>/run/agent-1.pid`.
+            if std.path.OsPath.from_str(pstr).parent() is .Some(gpbytes) {
+                let gpb = std.bytes.Bytes.with_capacity(gpbytes.len)
+                gpb.push_bytes(gpbytes)
+                let gpstr = gpb.into_str_lossy()
+                if !gpstr.is_empty() {
+                    candidates.push(std.path.join(std.path.join(gpstr, "run"), "agent-1.pid"))
+                }
+            }
             candidates.push(std.path.join(pstr, "agent-1.pid"))
         }
     }

@@ -1172,3 +1172,672 @@ test "W3B-3 M-047 & M-048: 4-pass dedup, bare repos, depth-3 discoverCheckouts, 
         assert w3b3_extract_str("{\"k\":\"v\"}", "k") == .Some("v")
     }
 }
+
+priv fn w3b3_mock_proj_sched_daemon_py(
+    remote_home: str,
+    log_path: str,
+    busy_delete: bool,
+    fail_commit: bool,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(8192)
+    b.push_str("#!/usr/bin/env python3\n")
+    b.push_str("import json, os, struct, sys\n")
+    b.push_str("RHOME = ${std.json.encode<str>(remote_home)}\n")
+    b.push_str("LOG = ${std.json.encode<str>(log_path)}\n")
+    b.push_str("BUSY_DEL = ${if busy_delete { "True" } else { "False" }}\n")
+    b.push_str("FAIL_COMMIT = ${if fail_commit { "True" } else { "False" }}\n")
+    b.push_str("SHA = 'e' * 64\n")
+    b.push_str("CAPS = ['hello','places.serve','places.cancel','git.run','schedules.bind','schedules.guard','schedules.sync','schedules.pullRuns']\n")
+    b.push_str("bound = None\n")
+    b.push_str("held = {}\n")
+    b.push_str("def log_ev(o):\n")
+    b.push_str("    with open(LOG, 'a', encoding='utf-8') as f: f.write(json.dumps(o, separators=(',', ':')) + '\\n')\n")
+    b.push_str("sys.stdout.buffer.write(b'YUKI-REMOTE v1 READY\\n')\n")
+    b.push_str("sys.stdout.buffer.flush()\n")
+    b.push_str("fid = 1\n")
+    b.push_str("def send_json(obj):\n")
+    b.push_str("    global fid\n")
+    b.push_str("    p = json.dumps(obj, separators=(',', ':')).encode('utf-8')\n")
+    b.push_str("    sys.stdout.buffer.write(struct.pack('>BIII', 1, fid, 0, len(p)) + p)\n")
+    b.push_str("    fid += 1; sys.stdout.buffer.flush()\n")
+    b.push_str("def read_exact(n):\n")
+    b.push_str("    buf = bytearray()\n")
+    b.push_str("    while len(buf) < n:\n")
+    b.push_str("        c = sys.stdin.buffer.read(n - len(buf))\n")
+    b.push_str("        if not c: return None\n")
+    b.push_str("        buf.extend(c)\n")
+    b.push_str("    return bytes(buf)\n")
+    b.push_str("while True:\n")
+    b.push_str("    hdr = read_exact(13)\n")
+    b.push_str("    if hdr is None: break\n")
+    b.push_str("    kind, in_id, in_ack, length = struct.unpack('>BIII', hdr)\n")
+    b.push_str("    body = read_exact(length) if length > 0 else b''\n")
+    b.push_str("    if body is None: break\n")
+    b.push_str("    if kind == 9:\n")
+    b.push_str("        sys.stdout.buffer.write(struct.pack('>BIII', 9, fid, in_ack, 0))\n")
+    b.push_str("        fid += 1; sys.stdout.buffer.flush(); continue\n")
+    b.push_str("    msg = json.loads(body.decode('utf-8'))\n")
+    b.push_str("    mid = msg.get('id')\n")
+    b.push_str("    method = msg.get('method', '')\n")
+    b.push_str("    params = msg.get('params', {})\n")
+    b.push_str("    if mid is None: continue\n")
+    b.push_str("    if method == 'hello':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
+    b.push_str("            'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood-0.0.28',\n")
+    b.push_str("            'platform':'linux','arch':'x64','libc':'glibc','pid':888,'connGen':1,\n")
+    b.push_str("            'home':RHOME,'runtimes':['claude'],'capabilities':CAPS\n")
+    b.push_str("        }})\n")
+    b.push_str("    elif method == 'schedules.bind':\n")
+    b.push_str("        bound = params.get('scope')\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'bound':True,'endpoint':'ep-proj-1'}})\n")
+    b.push_str("    elif method == 'schedules.guard':\n")
+    b.push_str("        ph = params.get('phase'); tok = params.get('token'); op = params.get('operation')\n")
+    b.push_str("        log_ev({'method':'guard','phase':ph,'op':op,'ids':params.get('ids')})\n")
+    b.push_str("        if ph == 'prepare':\n")
+    b.push_str("            if BUSY_DEL and op == 'delete':\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':'busy'}})\n")
+    b.push_str("            else:\n")
+    b.push_str("                held[tok] = op\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':'ready'}})\n")
+    b.push_str("        elif ph == 'apply':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':'applied' if tok in held else 'unknown'}})\n")
+    b.push_str("        elif ph == 'release':\n")
+    b.push_str("            held.pop(tok, None)\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':'released'}})\n")
+    b.push_str("    elif method == 'places.serve':\n")
+    b.push_str("        op = params.get('op', {})\n")
+    b.push_str("        ko = op.get('op', '')\n")
+    b.push_str("        if ko == 'resolve':\n")
+    b.push_str("            p = op.get('path', '')\n")
+    b.push_str("            ex = os.path.exists(p)\n")
+    b.push_str("            isd = os.path.isdir(p)\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{'path':p,'exists':ex,'directory':isd,'realPath':os.path.realpath(p) if isd else None}}})\n")
+    b.push_str("        elif ko == 'list':\n")
+    b.push_str("            p = op.get('path', '')\n")
+    b.push_str("            ents = [{'name':n,'path':os.path.join(p,n),'kind':'directory' if os.path.isdir(os.path.join(p,n)) else 'file','hidden':n.startswith('.'),'git':False} for n in sorted(os.listdir(p))] if os.path.isdir(p) else []\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{'path':p,'entries':ents,'truncated':False}}})\n")
+    b.push_str("        elif ko == 'mkdir':\n")
+    b.push_str("            p = os.path.join(op.get('parent', RHOME), op.get('name', ''))\n")
+    b.push_str("            os.mkdir(p)\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{'path':p,'display':p}}})\n")
+    b.push_str("        elif ko == 'clone':\n")
+    b.push_str("            log_ev({'method':'clone','url':op.get('url'),'protocol':op.get('protocol'),'target':op.get('target')})\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{'path':op.get('target','')}}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':False,'failure':{'code':'invalid','detail':'unsupported'}}})\n")
+    b.push_str("    elif method == 'git.run':\n")
+    b.push_str("        args = params.get('args', []); cwd = params.get('cwd', '')\n")
+    b.push_str("        if len(args) >= 1 and args[0] == 'init':\n")
+    b.push_str("            os.makedirs(os.path.join(cwd, '.git'), exist_ok=True)\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':'','stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("        elif len(args) >= 1 and args[0] == 'commit':\n")
+    b.push_str("            if FAIL_COMMIT:\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'result':{'code':128,'stdout':'','stderr':'Author identity unknown','timedOut':False,'missing':False}})\n")
+    b.push_str("            else:\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':'','stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':'','stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("    else:\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32601,'message':'unknown'}})\n")
+    b.into_str_lossy()
+}
+
+priv fn w3b3_ssh_wrapper_script(remote_home: str, py_path: str) -> str {
+    "#!/bin/sh\nlast=\"\"\nfor a in \"$$@\"; do last=\"$$a\"; done\ncase \"$$last\" in\n  *stdio-bridge*) exec \"$py_path\" ;;\n  *) HOME=${ssh_shell_quote(remote_home)} exec /bin/sh -c \"$$last\" ;;\nesac\n"
+}
+
+test "W3B-3 regression #30#4 & #10: remote project archive/delete 2-phase schedule guards, memory discard & remote createFresh rollback" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b3-reg410")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_767_000_000_000i64
+        let caller = CallerContext.local(1u64, now)
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let remote_home = std.path.join(tmp.path(), "rhome")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(remote_home, ".yuki-remote"))?
+        // Seed remote host identity file so `ssh_place_read` verifies fingerprint + home for real!
+        std.sys.Fs.write_atomic(
+            std.path.join(std.path.join(remote_home, ".yuki-remote"), "machine-id"),
+            host_str_bytes("fp-devbox-test-1\n").view_of(),
+        )?
+
+        domain_projects_ensure_primary_machine(db, now)?
+        w3b3_seed_ssh_machine(db, W3b3SshSeed {
+            host_id: "ssh-p4",
+            machine_id: "mach-p4",
+            remote_home: remote_home.clone(),
+            os: "linux",
+            status: "disconnected",
+        }, now)?
+        db.exec(
+            "INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at)
+               VALUES ('proj-p4', 'mach-p4', 'RemArchProj', 'project', 0, 1000, 1000);
+             INSERT INTO directory (id, machine_id, path, created_at, updated_at)
+               VALUES ('dir-p4', 'mach-p4', '$remote_home/proj', 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position)
+               VALUES ('proj-p4', 'dir-p4', 0);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('ag-p4', 'RemAg', 'claude', 'mach-p4', 1000, 1000);
+             INSERT INTO schedule (
+               id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id,
+               cron, timezone, isolation, archive_on_finish, status, next_run_at,
+               created_by_kind, created_at, updated_at
+             ) VALUES (
+               'sched-p4', 'Nightly', 'Run', 'proj-p4', 'dir-p4', 'mach-p4', 'ag-p4', 'claude',
+               '0 * * * *', 'UTC', 'local', 1, 'active', 1767003600000, 'user', 1000, 1000
+             );",
+        )?
+
+        // 1. Offline SSH machine: archiving MUST fail closed with `machine_offline` (not `remote_offline`)!
+        let arch_off = domain_projects_dispatch(
+            db, mut rt, "projects", "update",
+            "{\"projectId\":\"proj-p4\",\"archived\":true}", caller, now + 1,
+        )
+        assert arch_off is .Some(.Err { problem_code: .Some("machine_offline"), .. })
+
+        // Bring SSH machine online with mock framed daemon + shell passthrough for `ssh_place_read`!
+        db.exec(
+            "UPDATE machine SET status = 'online' WHERE id = 'mach-p4';
+             UPDATE ssh_connection SET status = 'connected' WHERE host_id = 'ssh-p4';
+             INSERT OR REPLACE INTO ssh_host_runtime (host_id, conn_gen, updated_at) VALUES ('ssh-p4', 1, $now);",
+        )?
+        let log_path = std.path.join(tmp.path(), "p4-trace.jsonl")
+        let py_busy = std.path.join(tmp.path(), "p4_busy.py")
+        w3b3_write_exec(py_busy, w3b3_mock_proj_sched_daemon_py(remote_home, log_path, true, true))?
+        let py_ready = std.path.join(tmp.path(), "p4_ready.py")
+        w3b3_write_exec(py_ready, w3b3_mock_proj_sched_daemon_py(remote_home, log_path, false, false))?
+        let mock_ssh = std.path.join(bin_dir, "ssh")
+        // Wrapper routes stdio-bridge commands to daemon script and non-bridge `sh -c` commands
+        // (such as `ssh_place_read` rollback `rm -rf`) directly to `/bin/sh` with `HOME=$remote_home`!
+        w3b3_write_exec(mock_ssh, w3b3_ssh_wrapper_script(remote_home, py_busy))?
+        let orig_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:$orig_path")
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", std.path.join(remote_home, ".yuki-remote"))
+
+            // 2. Online SSH machine: archiving with active remote schedule succeeds via 2-phase
+            //    `operation="archive"` guard, pauses the remote schedule row, and discards memory!
+            let arch_ok = domain_projects_dispatch(
+                db, mut rt, "projects", "update",
+                "{\"projectId\":\"proj-p4\",\"archived\":true}", caller, now + 10,
+            )
+            assert arch_ok is .Some(.Ok { .. })
+            assert db.query_i64("SELECT archived FROM project WHERE id = 'proj-p4';")? == 1i64
+            assert db.query_text("SELECT status FROM schedule WHERE id = 'sched-p4';")? == "paused"
+            let arch_trace = std.sys.Fs.read_text(log_path)?
+            assert arch_trace.contains("\"phase\":\"prepare\",\"op\":\"archive\"")
+            assert arch_trace.contains("\"phase\":\"apply\"")
+
+            // 3. `projects.delete` when remote reports `busy` -> fails closed with `project_in_use`!
+            let del_busy = domain_projects_dispatch(
+                db, mut rt, "projects", "delete",
+                "{\"projectId\":\"proj-p4\"}", caller, now + 20,
+            )
+            assert del_busy is .Some(.Err { problem_code: .Some("project_in_use"), .. })
+            assert host_sql_query_opt_i64_1(db, "SELECT deleted_at FROM project WHERE id = ?1;", "proj-p4")?.is_none()
+
+            // 4. `projects.delete` when remote is ready -> succeeds via 2-phase `operation="delete"` guard!
+            std.sys.Fs.remove(mock_ssh)?
+            w3b3_write_exec(mock_ssh, w3b3_ssh_wrapper_script(remote_home, py_ready))?
+            std.sys.Fs.write_atomic(log_path, host_str_bytes("").view_of())?
+            let del_ok = domain_projects_dispatch(
+                db, mut rt, "projects", "delete",
+                "{\"projectId\":\"proj-p4\"}", caller, now + 30,
+            )
+            assert del_ok is .Some(.Ok { .. })
+            assert host_sql_query_opt_i64_1(db, "SELECT deleted_at FROM project WHERE id = ?1;", "proj-p4")?.is_some()
+            let del_trace = std.sys.Fs.read_text(log_path)?
+            assert del_trace.contains("\"phase\":\"prepare\",\"op\":\"delete\"")
+            assert del_trace.contains("\"phase\":\"apply\"")
+
+            // 5. Regression `#30 #10`: Remote `projects.createFresh` rolls back newly created dir
+            //    (`made_dir = true`) AND `.git` in pre-existing empty dir (`made_dir = false`) on
+            //    `git commit` failure so retry succeeds instead of hitting `target_not_empty`!
+            std.sys.Fs.remove(mock_ssh)?
+            w3b3_write_exec(mock_ssh, w3b3_ssh_wrapper_script(remote_home, py_busy))?
+            let new_target = std.path.join(remote_home, "fresh-rb-new")
+            let cf_fail1 = domain_projects_dispatch(
+                db, mut rt, "projects", "createFresh",
+                "{\"machineId\":\"mach-p4\",\"parent\":${std.json.encode<str>(remote_home)},\"name\":\"fresh-rb-new\"}",
+                caller, now + 40,
+            )
+            assert cf_fail1 is .Some(.Err { problem_code: .Some("git_identity_missing"), .. })
+            // Newly created directory MUST have been rolled back!
+            assert !(std.sys.Fs.exists(new_target) ?? true)
+
+            // Pre-existing empty dir: `.git` MUST be rolled back while preserving the empty dir!
+            let pre_empty = std.path.join(remote_home, "fresh-rb-empty")
+            std.sys.Fs.make_dir_all(pre_empty)?
+            let cf_fail2 = domain_projects_dispatch(
+                db, mut rt, "projects", "createFresh",
+                "{\"machineId\":\"mach-p4\",\"parent\":${std.json.encode<str>(remote_home)},\"name\":\"fresh-rb-empty\"}",
+                caller, now + 50,
+            )
+            assert cf_fail2 is .Some(.Err { problem_code: .Some("git_identity_missing"), .. })
+            assert std.sys.Fs.exists(pre_empty)?
+            assert !(std.sys.Fs.exists(std.path.join(pre_empty, ".git")) ?? true)
+
+            // Retry after git identity is fixed -> BOTH succeed cleanly!
+            std.sys.Fs.remove(mock_ssh)?
+            w3b3_write_exec(mock_ssh, w3b3_ssh_wrapper_script(remote_home, py_ready))?
+            let cf_ok1 = domain_projects_dispatch(
+                db, mut rt, "projects", "createFresh",
+                "{\"machineId\":\"mach-p4\",\"parent\":${std.json.encode<str>(remote_home)},\"name\":\"fresh-rb-new\"}",
+                caller, now + 60,
+            )
+            assert cf_ok1 is .Some(.Ok { .. })
+            let cf_ok2 = domain_projects_dispatch(
+                db, mut rt, "projects", "createFresh",
+                "{\"machineId\":\"mach-p4\",\"parent\":${std.json.encode<str>(remote_home)},\"name\":\"fresh-rb-empty\"}",
+                caller, now + 70,
+            )
+            assert cf_ok2 is .Some(.Ok { .. })
+        }
+    }
+}
+
+test "W3B-3 regression #30#8 & #12: remote shorthand clone expansion & local gh auth status + git-credential injection" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b3-reg812")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_767_000_000_000i64
+        let caller = CallerContext.local(1u64, now)
+        domain_projects_ensure_primary_machine(db, now)?
+
+        // 1. Regression `#30 #8`: Remote `places.clone` expands GitHub shorthand (`owner/repo`)
+        //    respecting `protocol`, and rejects `ext::`/`fd::` early!
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let remote_home = std.path.join(tmp.path(), "rhome")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(remote_home)?
+        w3b3_seed_ssh_machine(db, W3b3SshSeed {
+            host_id: "ssh-p8",
+            machine_id: "mach-p8",
+            remote_home: remote_home.clone(),
+            os: "linux",
+            status: "connected",
+        }, now)?
+        let log_path = std.path.join(tmp.path(), "p8-trace.jsonl")
+        let py_path = std.path.join(tmp.path(), "p8_daemon.py")
+        w3b3_write_exec(py_path, w3b3_mock_proj_sched_daemon_py(remote_home, log_path, false, false))?
+        w3b3_write_exec(std.path.join(bin_dir, "ssh"), "#!/bin/sh\nexec \"$py_path\"\n")?
+        let orig_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:$orig_path")
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", std.path.join(remote_home, ".yuki-remote"))
+
+            let bad_ext = domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"machineId\":\"mach-p8\",\"url\":\"ext::sh -c id\",\"parent\":${std.json.encode<str>(remote_home)}}",
+                caller, now + 1,
+            )
+            assert bad_ext is .Some(.Err { problem_code: .Some("invalid"), .. })
+            let bad_fd = domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"machineId\":\"mach-p8\",\"url\":\"fd::1\",\"parent\":${std.json.encode<str>(remote_home)}}",
+                caller, now + 2,
+            )
+            assert bad_fd is .Some(.Err { problem_code: .Some("invalid"), .. })
+
+            let rc_ssh = domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"machineId\":\"mach-p8\",\"url\":\"octocat/hello-world\",\"protocol\":\"ssh\",\"parent\":${std.json.encode<str>(remote_home)}}",
+                caller, now + 3,
+            )
+            assert rc_ssh is .Some(.Ok { .. })
+            let rc_https = domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"machineId\":\"mach-p8\",\"url\":\"octocat/hello-https\",\"protocol\":\"https\",\"parent\":${std.json.encode<str>(remote_home)}}",
+                caller, now + 4,
+            )
+            assert rc_https is .Some(.Ok { .. })
+            let saw_both = false
+            for _ in 0..40 {
+                let pe: Vec<HostWireOutboundEvent> = []
+                let pd: Vec<str> = []
+                domain_places_poll_clones(db, rt, now + 200, mut pe, mut pd)
+                let txt = dpl_read_text_opt(log_path) ?? ""
+                if txt.contains("git@github.com:octocat/hello-world.git")
+                    && txt.contains("https://github.com/octocat/hello-https.git")
+                {
+                    saw_both = true
+                    break
+                }
+                w3b3_wait_ms(25i64)
+            }
+            assert saw_both
+        }
+
+        // 2. Regression `#30 #12`: Local `places.capabilities`, `places.repos`, and `places.clone`
+        //    probe `gh auth status` (respecting `GH_TOKEN`, ignoring stale `hosts.yml`) and inject
+        //    `-c credential.helper= -c credential.helper=!gh auth git-credential` + `gh config get git_protocol`!
+        let fake_home = std.path.join(tmp.path(), "fake-home")
+        let gh_bin_dir = std.path.join(tmp.path(), "gh-bin")
+        let git_log = std.path.join(tmp.path(), "git-argv.log")
+        std.sys.Fs.make_dir_all(fake_home)?
+        std.sys.Fs.make_dir_all(gh_bin_dir)?
+        let proto_file = std.path.join(tmp.path(), "gh-proto.txt")
+        std.sys.Fs.write_atomic(proto_file, host_str_bytes("https\n").view_of())?
+
+        // Fake `gh`: `auth status` succeeds iff GH_TOKEN is non-empty (no hosts.yml required!).
+        w3b3_write_exec(
+            std.path.join(gh_bin_dir, "gh"),
+            "#!/bin/sh\nif [ \"$$1\" = \"auth\" ] && [ \"$$2\" = \"status\" ]; then\n  [ -n \"$${GH_TOKEN:-}\" ] && exit 0 || exit 1\nfi\nif [ \"$$1\" = \"config\" ] && [ \"$$2\" = \"get\" ]; then\n  cat ${ssh_shell_quote(proto_file)}\n  exit 0\nfi\nif [ \"$$1\" = \"repo\" ] && [ \"$$2\" = \"list\" ]; then\n  printf '[{\"nameWithOwner\":\"octocat/priv\",\"description\":\"Secret\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"url\":\"https://github.com/octocat/priv\"}]'\n  exit 0\nfi\nexit 1\n",
+        )?
+        // Fake `git`: records argv + GH_TOKEN into `git_log` and exits 0.
+        w3b3_write_exec(
+            std.path.join(gh_bin_dir, "git"),
+            "#!/bin/sh\n{\n  printf 'GH_TOKEN=%s\\n' \"$${GH_TOKEN:-}\"\n  for a in \"$$@\"; do printf 'ARG=%s\\n' \"$$a\"; done\n} > ${ssh_shell_quote(git_log)}\nexit 0\n",
+        )?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            std.sys.Env.Test.set("PATH", "$gh_bin_dir:$orig_path")
+            std.sys.Env.Test.set("GH_TOKEN", "tok-secret-test")
+
+            // Even with NO `~/.config/gh/hosts.yml`, `GH_TOKEN` makes capabilities & repos `ready`!
+            let cap_tok = domain_places_dispatch(db, mut rt, "places", "capabilities", "{}", caller, now + 1000)
+            let .Some(.Ok { result_json: cap_tok_j, .. }) = cap_tok else { assert false; return }
+            assert cap_tok_j.contains("\"gh\":\"ready\"")
+
+            let rep_tok = domain_places_dispatch(db, mut rt, "places", "repos", "{}", caller, now + 1001)
+            let .Some(.Ok { result_json: rep_tok_j, .. }) = rep_tok else { assert false; return }
+            assert rep_tok_j.contains("\"available\":true")
+            assert rep_tok_j.contains("octocat/priv")
+
+            // Local shorthand clone with `gh` ready & `git_protocol=https`: MUST inject
+            // `-c credential.helper= -c credential.helper=!gh auth git-credential` AND preserve GH_TOKEN!
+            let lc_https = domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"url\":\"octocat/priv\",\"parent\":${std.json.encode<str>(tmp.path())}}",
+                caller, now + 1002,
+            )
+            assert lc_https is .Some(.Ok { .. })
+            let got_https = false
+            for _ in 0..40 {
+                let pe: Vec<HostWireOutboundEvent> = []
+                let pd: Vec<str> = []
+                domain_places_poll_clones(db, rt, now + 1100, mut pe, mut pd)
+                let txt = dpl_read_text_opt(git_log) ?? ""
+                if txt.contains("ARG=credential.helper=!gh auth git-credential") {
+                    assert txt.contains("ARG=credential.helper=")
+                    assert txt.contains("ARG=https://github.com/octocat/priv.git")
+                    assert txt.contains("GH_TOKEN=tok-secret-test")
+                    got_https = true
+                    break
+                }
+                w3b3_wait_ms(25i64)
+            }
+            assert got_https
+
+            // When `gh config get git_protocol` outputs `ssh`, shorthand expands to `git@github.com:...`!
+            std.sys.Fs.write_atomic(proto_file, host_str_bytes("ssh\n").view_of())?
+            std.sys.Fs.write_atomic(git_log, host_str_bytes("").view_of())?
+            let lc_ssh = domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"url\":\"octocat/ssh-repo\",\"parent\":${std.json.encode<str>(tmp.path())}}",
+                caller, now + 1200,
+            )
+            assert lc_ssh is .Some(.Ok { .. })
+            let got_ssh = false
+            for _ in 0..40 {
+                let pe: Vec<HostWireOutboundEvent> = []
+                let pd: Vec<str> = []
+                domain_places_poll_clones(db, rt, now + 1300, mut pe, mut pd)
+                let txt = dpl_read_text_opt(git_log) ?? ""
+                if txt.contains("ARG=git@github.com:octocat/ssh-repo.git") {
+                    assert !txt.contains("credential.helper=!gh auth git-credential")
+                    got_ssh = true
+                    break
+                }
+                w3b3_wait_ms(25i64)
+            }
+            assert got_ssh
+
+            // Stale `~/.config/gh/hosts.yml` present, but `GH_TOKEN` unset -> `gh auth status` fails
+            // -> MUST report `"signed_out"` (not falsely `"ready"`)!
+            std.sys.Fs.make_dir_all(std.path.join(std.path.join(fake_home, ".config"), "gh"))?
+            std.sys.Fs.write_atomic(
+                std.path.join(std.path.join(std.path.join(fake_home, ".config"), "gh"), "hosts.yml"),
+                host_str_bytes("github.com:\n  user: stale\n").view_of(),
+            )?
+            std.sys.Env.Test.unset("GH_TOKEN")
+            let cap_out = domain_places_dispatch(db, mut rt, "places", "capabilities", "{}", caller, now + 2000)
+            let .Some(.Ok { result_json: cap_out_j, .. }) = cap_out else { assert false; return }
+            assert cap_out_j.contains("\"gh\":\"signed_out\"")
+            let rep_out = domain_places_dispatch(db, mut rt, "places", "repos", "{}", caller, now + 2001)
+            let .Some(.Ok { result_json: rep_out_j, .. }) = rep_out else { assert false; return }
+            assert rep_out_j.contains("\"reason\":\"gh_signed_out\"")
+        }
+    }
+}
+
+test "W3B-3 regression #30#9 & #11: machines.resources broker+direct dedup, dead DB rows excluded, UUID primary normalized, live rt.sessions PID attribution & baseline persistence" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b3-reg911")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_767_000_000_000i64
+        let caller = CallerContext.local(1u64, now)
+
+        // 1. Deduplication by BOTH `host_id` and `session_id`: broker session (`session_id = "brk-1"`,
+        //    `host_id = "host-s1"`) + direct session (`session_id = "host-s1"`, `host_id = "host-s1"`) -> 1 entry!
+        let merged = dmach_merge_sessions(
+            [DmachSessionInfo {
+                session_id: "brk-1", host_id: "host-s1", runtime_id: "claude",
+                agent_id: .Some("ag-1"), agent_name: .Some("Bot"),
+                task_id: .None, task_number: .None, task_title: .None,
+                conversation_id: .Some("c1"), conversation_title: .Some("Chat"),
+                cwd: .Some("/tmp"), running: true, started_at: 1000,
+                memory_bytes: .Some(1048576), cpu_cores: 0.25, process_count: .Some(2u64),
+                memory_kind: "rss-sum", quality: "estimated-tree", shared: false,
+            }],
+            [DmachSessionInfo {
+                session_id: "host-s1", host_id: "host-s1", runtime_id: "claude",
+                agent_id: .Some("ag-1"), agent_name: .Some("Bot"),
+                task_id: .None, task_number: .None, task_title: .None,
+                conversation_id: .Some("c1"), conversation_title: .Some("Chat"),
+                cwd: .Some("/tmp"), running: true, started_at: 1000,
+                memory_bytes: .None, cpu_cores: -1.0, process_count: .None,
+                memory_kind: "unavailable", quality: "unavailable", shared: false,
+            }],
+        )
+        assert merged.len() == 1u64
+        assert merged[0].session_id == "brk-1"
+        assert merged[0].quality == "estimated-tree"
+
+        // 2. Seed UUID primary machine (`mach-uuid-99`) + UUID-pinned agent + dead `retired=0` DB rows.
+        w3b3_seed_uuid_primary(db, "mach-uuid-99", now)?
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('ag-uuid-99', 'UuidAgent', 'claude', 'mach-uuid-99', 1000, 1000);
+             INSERT INTO session (id, agent_id, runtime, cwd, retired, created_at, updated_at) VALUES
+               ('dead-sess-1', 'ag-uuid-99', 'claude', '/nonexistent/dead1', 0, 1000, 1000),
+               ('dead-sess-2', 'ag-uuid-99', 'claude', '/nonexistent/dead2', 0, 1000, 1000),
+               ('live-sess-uuid', 'ag-uuid-99', 'claude', '/tmp', 0, 1000, 1000);",
+        )?
+
+        // Before any live `rt.sessions` exist: dead `retired=0` DB rows MUST NOT inflate `totalLiveSessions`!
+        let .Some(.Ok { result_json: r_empty, .. }) = domain_machines_dispatch(
+            db, mut rt, "machines", "resources", "{\"machineId\":\"primary\"}", caller, now,
+        ) else { assert false; return }
+        let d_empty = std.json.Value.parse(r_empty)?
+        assert d_empty.get("totalLiveSessions")?.as_u64() == .Some(0u64)
+
+        // 3. Attach a real live `.Local` `HostLiveSession` in `rt.sessions` with a real child process PID
+        //    owned by the UUID-pinned primary agent -> calling with `machineId: "primary"` MUST find & attribute it!
+        let sleep_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut sleep_cmd, "-c")
+        std.sys.arg(mut sleep_cmd, "echo READY && exec sleep 10")
+        let child = std.sys.spawn_io(sleep_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+        let ready_b = std.bytes.Bytes.with_capacity(16)
+        let _ = (try child.read_stdout_within(mut ready_b, 2_000_000_000u64)) is .Ok(_)
+        let cpid = child.pid()
+        let acp_cli = AcpClient {
+            host_id: "live-sess-uuid",
+            child_pid: cpid,
+            task_link: .None,
+            machine: AcpSessionMachine.new(
+                "live-sess-uuid",
+                DriverCapabilities.default_acp("1", false, .Unknown, [], .Explicit),
+            ),
+            stderr_buf: AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES),
+            exited: false,
+            last_exit_code: .None,
+            last_signal: .None,
+            child: move child,
+            stdout_buf: std.bytes.Bytes.new(),
+            next_rpc_id: 1u64,
+            pending: Map.new(),
+            next_expiry_ms: 0u64,
+            latest_goal_request: "",
+            active_turn_id: .None,
+        }
+        let eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "live-sess-uuid", native_id: "nat-u99", runtime: "claude", conn_gen: 1u64, instance_id: 1u64 },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: SessionCapabilities {
+                steer: false, queue: true, withdraw: false, stop_task: false,
+                resume: false, images: .Some(false), subagent_no_terminal: false,
+            },
+            model: "claude",
+            scope: .Solo,
+            persisted_committed_seq: .None,
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: now,
+        })
+        rt.sessions.push(HostLiveSession {
+            session_id: "live-sess-uuid",
+            conversation_id: .None,
+            task_id: .None,
+            task_run_id: .None,
+            schedule_id: .None,
+            schedule_run_id: .None,
+            agent_id: "ag-uuid-99",
+            provider: "claude",
+            model: "claude",
+            conn_gen: 1u64,
+            active_dispatch_key: .None,
+            active_fence: .None,
+            driver_turn_fence: .None,
+            pending_dispatch_key: .None,
+            pending_fence: .None,
+            last_commit_ack_json: .None,
+            engine: move eng,
+            backend: .Local { client: move acp_cli },
+            cli_lease_id: .None,
+            active_turn_id: .None,
+            active_user_text: "",
+            active_assistant_text: std.bytes.Bytes.new(),
+            turn_input_tokens: 0,
+            turn_output_tokens: 0,
+            cumulative_input_tokens: 0,
+            cumulative_output_tokens: 0,
+            remote_seq: 0,
+            usage_seq: 0,
+            pending_commit: .None,
+            open_model_override: .None,
+            open_leader: false,
+            open_profile_id: .None,
+        })
+
+        let .Some(.Ok { result_json: r_live, .. }) = domain_machines_dispatch(
+            db, mut rt, "machines", "resources", "{\"machineId\":\"primary\"}", caller, now + 50,
+        ) else { assert false; return }
+        let d_live = std.json.Value.parse(r_live)?
+        assert d_live.get("totalLiveSessions")?.as_u64() == .Some(1u64)
+        let ls0 = d_live.get("sessions")?.at(0)?
+        assert ls0.get("sessionId")?.as_str() == .Some("live-sess-uuid")
+        assert ls0.get("agentName")?.as_str() == .Some("UuidAgent")
+        assert (ls0.get("processCount")?.as_u64() ?? 0u64) >= 1u64
+        assert (ls0.get("memoryBytes")?.as_i64() ?? 0i64) > 0i64
+
+        // 4. Regression `#30 #11`: `dmach_encode_machine_list` (state projection) AND
+        //    `domain_machines_tick_primary_resources` persist the CPU baseline so CPU delta
+        //    becomes non-null WITHOUT ever calling `machines.resources`!
+        let tmp2 = std.r#test.TempDir.with_prefix("ys-w3b3-reg11-base")?
+        defer tmp2.close_quiet()
+        let rt2 = HostRuntimeState.new(false, .None, [], tmp2.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt2) }
+        let base_file = std.path.join(std.path.join(tmp2.path(), "runtime-admin"), "machine-resources-baseline.json")
+        assert !(std.sys.Fs.exists(base_file) ?? true)
+        let .Some(_) = domain_machines_project_state(db, rt2, "machines", false, now) else { assert false; return }
+        // State projection MUST persist the baseline!
+        assert std.sys.Fs.exists(base_file)?
+        // Backdate baseline & call `domain_machines_tick_primary_resources` -> next state projection has non-null CPU!
+        let bdoc = std.json.Value.parse(std.sys.Fs.read_text(base_file)?)?
+        let b_ns = bdoc.get("atNs")?.as_u64() ?? 2_000_000_000u64
+        let b_busy = bdoc.get("cpuBusy")?.as_u64() ?? 100u64
+        let b_tot = bdoc.get("cpuTotal")?.as_u64() ?? 200u64
+        let back_ns = if b_ns > 2_000_000_000u64 { b_ns - 2_000_000_000u64 } else { 0u64 }
+        let back_busy = if b_busy > 10u64 { b_busy - 10u64 } else { 0u64 }
+        let back_tot = if b_tot > 40u64 { b_tot - 40u64 } else { 0u64 }
+        let cur_pid = std.os.current_pid().to_i64()
+        std.sys.Fs.write_atomic(
+            base_file,
+            host_str_bytes("{\"ownerPid\":$cur_pid,\"atNs\":$back_ns,\"hasCpu\":true,\"cpuBusy\":$back_busy,\"cpuTotal\":$back_tot,\"lastCpuCores\":-1.0,\"trees\":[]}").view_of(),
+        )?
+        domain_machines_tick_primary_resources(rt2, now + 2000i64)
+        let .Some(snap_after_tick) = domain_machines_project_state(db, rt2, "machines", false, now + 2200i64) else { assert false; return }
+        let m0 = std.json.Value.parse(snap_after_tick.sections[0].json)?.at(0)?
+        assert m0.get("resources")?.get("cpu")?.get("usedCores")?.as_f64().is_some()
+        assert m0.get("resources")?.get("cpu")?.get("percent")?.as_u64().is_some()
+    }
+}
+
+test "w3b3 regression (#154 #2, PM 249): places_is_exec_file and places_find_in_path follow symlinked executables" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b3-symbin")?
+        defer tmp.close_quiet()
+        let real_dir = std.path.join(tmp.path(), "real")
+        let link_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.create_dir(real_dir)?
+        std.sys.Fs.create_dir(link_dir)?
+
+        let target_bin = std.path.join(real_dir, "demo-tool-real")
+        w3b3_write_exec(target_bin, "#!/bin/sh\necho ok\n")?
+        let sym_bin = std.path.join(link_dir, "demo-tool")
+        std.sys.Fs.symlink(target_bin, sym_bin)?
+
+        let nonexec_file = std.path.join(real_dir, "not-exec")
+        std.sys.Fs.write(nonexec_file, std.bytes.of_str("plain"))?
+        let sym_nonexec = std.path.join(link_dir, "not-exec-link")
+        std.sys.Fs.symlink(nonexec_file, sym_nonexec)?
+
+        let broken_link = std.path.join(link_dir, "broken-link")
+        std.sys.Fs.symlink(std.path.join(real_dir, "missing"), broken_link)?
+
+        assert places_is_exec_file(sym_bin)
+        assert !places_is_exec_file(sym_nonexec)
+        assert !places_is_exec_file(broken_link)
+        assert !places_is_exec_file(link_dir)
+
+        let found = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", link_dir)
+            places_find_in_path("demo-tool")
+        }
+        assert found == .Some(sym_bin)
+    }
+}

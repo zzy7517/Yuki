@@ -72,10 +72,15 @@ priv fn magpie_listener(addr: str) -> Option<u64> {
 
 // The user selector stays off the process command line. Curl receives only
 // an encoded, loopback-only URL over stdin, without ambient settings.
-priv fn magpie_http(port: u64, query: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+priv fn magpie_http(port: u64, query: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } {
+    let curl_bin = for cand in ["/opt/homebrew/bin/curl", "/usr/local/bin/curl", "/usr/bin/curl", "/bin/curl"] {
+        if host_is_exec_file(cand) { break cand.clone() }
+    } else {
+        "curl"
+    }
     let post = !query.is_empty()
     let path = if post { "refresh?$query" } else { "cards" }
-    let cmd = std.sys.command("/usr/bin/curl")
+    let cmd = std.sys.command(curl_bin)
     cmd.env = .Some([])
     for arg in ["-q", "--silent", "--fail", "--noproxy", "*", "--max-time", if post { "30" } else { "1.5" },
         "--max-filesize", "4194304", "--write-out", "\n%{http_code}", "-X", if post { "POST" } else { "GET" }, "-K", "-"] {

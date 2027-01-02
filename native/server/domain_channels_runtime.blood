@@ -10,9 +10,11 @@ namespace yuki_server
 //   - Auto-`createDirect` private free chats for agent-bound channels
 //   - Inbound & outbound attachment bridge (`domain_attachments_save` / `read_all`)
 //   - ADR-0004 bounce-back (`agent_busy` / `leader_required`)
-//   - Turn hooks (`domain_channels_working`, `domain_channels_deliver`, `domain_channels_done`)
+//   - Async turn hooks (`domain_channels_enqueue_working`, `domain_channels_enqueue_deliver`, `domain_channels_enqueue_done`)
 //   - Non-blocking `domain_channels_poll` & graceful `domain_channels_stop_all`
 // ============================================================================
+
+priv const CH_MAX_DELIVERY_ATTEMPTS: u64 = 3u64
 
 @derive(Copy, Eq)
 pub enum ChannelLoopPhase {
@@ -22,15 +24,78 @@ pub enum ChannelLoopPhase {
     Stopped
 }
 
+pub enum ChLoopHttpKind {
+    Idle
+    TelegramVerify
+    TelegramUpdates { cursor: Option<str> }
+    DiscordGateway
+    SlackOpenConn { app_key: str }
+    SlackAuthTest { ws_url: str }
+    DingtalkOpenStream { app_key: str }
+}
+
+@derive(Copy)
+pub struct ChDeliveryProgress {
+    pub attempts: u64
+    pub next_retry_ms: i64
+    pub sent_pieces: u64
+    pub sent_files: u64
+}
+
+pub struct ChAsyncDeliverJob {
+    pub reply_id: str
+    pub channel_id: str
+    pub conversation_id: str
+    pub platform: str
+    pub token: str
+    pub app_key: Option<str>
+    pub sender_id: str
+    pub reply_to: str
+    pub quote_id: Option<str>
+    pub pieces: Vec<ChannelOutboundPiece>
+    pub files: Vec<ChannelOutboundFile>
+    pub expected_files: u64
+    pub sent_pieces: u64
+    pub sent_files: u64
+    pub tg_fallback_active: bool
+    pub slack_upload_step: u8
+    pub slack_upload_url: str
+    pub slack_file_id: str
+}
+
+pub enum ChOutboundJobKind {
+    Working { reply_id: str }
+    Done { reply_id: str }
+    Deliver { job: ChAsyncDeliverJob }
+}
+
+pub struct ChAsyncOutboundJob {
+    pub kind: ChOutboundJobKind
+    pub http: ChAsyncHttp
+}
+
+/// Non-blocking in-flight Slack `users.info` lookup deferred off the main event loop tick.
+pub struct ChPendingSlackInbound {
+    pub channel_id: str
+    pub token: str
+    pub msg: ChannelInbound
+    pub http: ChAsyncHttp
+}
+
 pub struct ChannelLoopEntry {
     pub channel_id: str
     pub platform: str
     pub token: str
     pub app_key: Option<str>
+    pub conversation_id: str
+    pub agent_id: Option<str>
+    pub connecting_updated_at: i64
     pub phase: ChannelLoopPhase
     pub delay_ms: i64
     pub next_action_ms: i64
     pub ws: Option<ChannelWsClient>
+    pub http: Option<ChAsyncHttp>
+    pub http_kind: ChLoopHttpKind
     pub discord_seq: Option<i64>
     pub expected_account: str
     pub slack_team_id: str
@@ -38,13 +103,24 @@ pub struct ChannelLoopEntry {
 }
 
 /// In-memory runtime state for active channel connectors, backoff loops,
-/// DingTalk OAuth token cache, and typing/delivery tracking.
+/// DingTalk OAuth token cache, non-blocking HTTP state machines, and typing/delivery tracking.
 pub struct ChannelRuntimeState {
     pub endpoints: ChannelEndpoints
     pub loops: Vec<ChannelLoopEntry>
     pub dingtalk_tokens: Map<str, DingtalkCachedToken>
     pub typing_sent: Set<str>
     pub delivery_retry_after: Map<str, i64>
+    pub initialized: bool
+    pub started_at_ms: i64
+    pub delivery_progress: Map<str, ChDeliveryProgress>
+    pub terminal_deliveries: Set<str>
+    pub explicit_deliver_ids: Set<str>
+    pub queued_working: Vec<str>
+    pub queued_deliver: Vec<(str, i64)>
+    pub queued_done: Vec<str>
+    pub active_outbound: Vec<ChAsyncOutboundJob>
+    pub pending_slack_inbounds: Vec<ChPendingSlackInbound>
+    pub slack_sender_names: Map<str, str>
 }
 
 pub fn ChannelRuntimeState.new(move endpoints: ChannelEndpoints) -> ChannelRuntimeState {
@@ -54,11 +130,95 @@ pub fn ChannelRuntimeState.new(move endpoints: ChannelEndpoints) -> ChannelRunti
         dingtalk_tokens: Map.new(),
         typing_sent: Set.new(),
         delivery_retry_after: Map.new(),
+        initialized: false,
+        started_at_ms: 0i64,
+        delivery_progress: Map.new(),
+        terminal_deliveries: Set.new(),
+        explicit_deliver_ids: Set.new(),
+        queued_working: [],
+        queued_deliver: [],
+        queued_done: [],
+        active_outbound: [],
+        pending_slack_inbounds: [],
+        slack_sender_names: Map.new(),
     }
 }
 
-priv fn ch_close_loop_entry(move entry: ChannelLoopEntry) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
-    let ChannelLoopEntry { ws, .. } = move entry
+/// Non-blocking turn-start enqueue helper (for `host_api_turns.blood`).
+pub fn domain_channels_enqueue_working(mut state: ChannelRuntimeState, reply_id: str) {
+    if reply_id.is_empty() || state.typing_sent.contains(reply_id) {
+        return
+    }
+    if !host_vec_contains_str(state.queued_working, reply_id) {
+        state.queued_working.push(reply_id.clone())
+    }
+}
+
+/// Non-blocking turn-completion enqueue helper (for `host_api_mcp_wire.blood`).
+pub fn domain_channels_enqueue_deliver(mut state: ChannelRuntimeState, reply_id: str, now_ms: i64) {
+    if reply_id.is_empty() || state.terminal_deliveries.contains(reply_id) {
+        return
+    }
+    state.explicit_deliver_ids.insert(reply_id.clone())
+    let already = for i in 0..state.queued_deliver.len() {
+        if state.queued_deliver[i].0 == reply_id { break true }
+    } else { false }
+    if !already {
+        state.queued_deliver.push((reply_id.clone(), now_ms))
+    }
+}
+
+/// Non-blocking turn-end typing-clear enqueue helper (for `host_api_mcp_wire.blood`).
+pub fn domain_channels_enqueue_done(mut state: ChannelRuntimeState, reply_id: str) {
+    if reply_id.is_empty() {
+        return
+    }
+    if !host_vec_contains_str(state.queued_done, reply_id) {
+        state.queued_done.push(reply_id.clone())
+    }
+}
+
+/// Returns `true` whenever any channel connector has an in-flight non-blocking HTTP request,
+/// an active WebSocket handshake, or any queued/in-flight outbound job.
+pub fn domain_channels_has_pending_io(state: ChannelRuntimeState) -> bool {
+    if !state.queued_working.is_empty()
+        || !state.queued_deliver.is_empty()
+        || !state.queued_done.is_empty()
+        || !state.active_outbound.is_empty()
+        || !state.pending_slack_inbounds.is_empty()
+    {
+        return true
+    }
+    for i in 0..state.loops.len() {
+        if state.loops[i].http.is_some() {
+            return true
+        }
+        if state.loops[i].ws is .Some(w) {
+            if w.phase == .Handshake {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ch_replace_http(
+    mut slot: Option<ChAsyncHttp>,
+    move next: Option<ChAsyncHttp>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let old = std.mem.replace(mut slot, move next)
+    match move old {
+        .Some(h) => ChAsyncHttp.abort_and_drop(move h),
+        .None => (),
+    }
+}
+
+priv fn ch_close_loop_entry(move entry: ChannelLoopEntry) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let ChannelLoopEntry { ws, http, .. } = move entry
+    match move http {
+        .Some(h) => ChAsyncHttp.abort_and_drop(move h),
+        .None => (),
+    }
     match move ws {
         .Some(w) => ChannelWsClient.close_and_drop(move w),
         .None => (),
@@ -73,19 +233,44 @@ priv fn ch_replace_ws(mut slot: Option<ChannelWsClient>, move next: Option<Chann
     }
 }
 
-priv fn ch_replace_loops(mut slot: Vec<ChannelLoopEntry>, move next: Vec<ChannelLoopEntry>) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+priv fn ch_replace_loops(mut slot: Vec<ChannelLoopEntry>, move next: Vec<ChannelLoopEntry>) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
     let old = std.mem.replace(mut slot, move next)
     for e in move old {
         ch_close_loop_entry(move e)
     }
 }
 
-/// Stops all active channel connectors and consumes `state`, closing all open WebSockets cleanly.
-pub fn domain_channels_stop_all(move state: ChannelRuntimeState) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
-    let ChannelRuntimeState { loops, .. } = move state
+priv fn ch_abort_outbound_jobs(move jobs: Vec<ChAsyncOutboundJob>) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    for j in move jobs {
+        let ChAsyncOutboundJob { http, .. } = move j
+        ChAsyncHttp.abort_and_drop(move http)
+    }
+}
+
+priv fn ch_abort_slack_inbounds(move jobs: Vec<ChPendingSlackInbound>) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    for j in move jobs {
+        let ChPendingSlackInbound { http, .. } = move j
+        ChAsyncHttp.abort_and_drop(move http)
+    }
+}
+
+priv fn ch_replace_slack_inbounds(
+    mut slot: Vec<ChPendingSlackInbound>,
+    move next: Vec<ChPendingSlackInbound>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let old = std.mem.replace(mut slot, move next)
+    ch_abort_slack_inbounds(move old)
+}
+
+/// Stops all active channel connectors and consumes `state`, closing all open WebSockets
+/// and aborting all in-flight non-blocking HTTP requests (cleaning up staged temp dirs).
+pub fn domain_channels_stop_all(move state: ChannelRuntimeState) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let ChannelRuntimeState { loops, active_outbound, pending_slack_inbounds, .. } = move state
     for entry in move loops {
         ch_close_loop_entry(move entry)
     }
+    ch_abort_outbound_jobs(move active_outbound)
+    ch_abort_slack_inbounds(move pending_slack_inbounds)
 }
 
 priv fn ch_set_status_quiet(
@@ -455,10 +640,21 @@ priv fn ch_insert_inbound_turn_tx(
     .Inserted { reply_id }
 }
 
+priv struct ChMarkedReplyLoaded {
+    cid: str
+    status: str
+    text: str
+    rdata: str
+    mark: ChannelMark
+    ch: ChannelDbRow
+    connected: bool
+}
+
 priv fn ch_load_marked_reply(
     db: SqliteDb,
     reply_id: str,
-) -> Option<(str, str, str, str, ChannelMark, ChannelDbRow)> needs { SqliteFfi } fails { ServerError } {
+    require_connected: bool,
+) -> Option<ChMarkedReplyLoaded> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
         "SELECT r.conversation_id, r.author, r.status, r.text, r.data, r.root_message_id,
                 u.conversation_id, u.data
@@ -479,72 +675,170 @@ priv fn ch_load_marked_reply(
     let root_data = stmt.column_text_opt(7)? ?? ""
     if author != "agent" || root_id_opt.is_none() || root_cid != cid { return .None }
     let .Some(mark) = ch_parse_channel_mark(root_data) else { return .None }
-    let .Some(ch) = domain_channels_verify_outbound_send(db, mark.channel_id, cid, mark.sender_id)? else {
-        return .None
+    if require_connected {
+        let .Some(channel) = domain_channels_verify_outbound_send(db, mark.channel_id, cid, mark.sender_id)? else {
+            return .None
+        }
+        return .Some(ChMarkedReplyLoaded {
+            cid, status, text, rdata, mark, ch: channel, connected: true,
+        })
     }
-    .Some((cid, status, text, rdata, mark, ch))
+    match domain_channels_check_outbound_send(db, mark.channel_id, cid, mark.sender_id)? {
+        .Connected { channel } => .Some(ChMarkedReplyLoaded {
+            cid, status, text, rdata, mark, ch: channel, connected: true,
+        }),
+        .Disconnected { channel } => .Some(ChMarkedReplyLoaded {
+            cid, status, text, rdata, mark, ch: channel, connected: false,
+        }),
+        .NotAllowed => .None,
+    }
 }
 
-/// Turn-start hook (`service.ts::working`): sends typing indicator / Slack eyes reaction.
-pub fn domain_channels_working(
+priv fn ch_is_permanent_delivery_error(err: ChannelConnError) -> bool {
+    match err {
+        .Auth { .. } => true,
+        .Transient { message } => {
+            let lo = host_ascii_lower(message)
+            lo.contains("the platform answered 400")
+                || lo.contains("the platform answered 401")
+                || lo.contains("the platform answered 403")
+                || lo.contains("the platform answered 404")
+                || lo.contains("dingtalk refused the reply")
+                || lo.contains("dingtalk did not give an address")
+                || lo.contains("upload url blocked")
+                || lo.contains("chat not found")
+                || lo.contains("bot was blocked")
+                || lo.contains("user is deactivated")
+                || lo.contains("channel_not_found")
+                || lo.contains("is_archived")
+                || lo.contains("not_in_channel")
+        },
+    }
+}
+
+priv fn ch_delivery_backoff_ms(ep: ChannelEndpoints, attempts: u64) -> i64 {
+    let delay = ep.backoff_initial_ms
+    let shift = if attempts > 1u64 { attempts - 1u64 } else { 0u64 }
+    let capped = if shift > 10u64 { 10u64 } else { shift }
+    for _ in 0..capped {
+        let doubled = delay * 2i64
+        delay = if doubled > ep.backoff_max_ms { ep.backoff_max_ms } else { doubled }
+    }
+    delay
+}
+
+priv fn ch_record_delivery_success(
     db: SqliteDb,
     mut state: ChannelRuntimeState,
+    channel_id: str,
+    cid: str,
     reply_id: str,
-) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if state.typing_sent.contains(reply_id) { return false }
-    let loaded = match try ch_load_marked_reply(db, reply_id) {
-        .Ok(.Some(v)) => v,
-        _ => return false,
-    }
-    let (_cid, _status, _text, _rdata, mark, ch) = loaded
-    state.typing_sent.insert(reply_id.clone())
-    ch_platform_typing(state.endpoints, ch.platform, ch.token, mark) is .Ok(())
+    expected_files: u64,
+    actual_files: u64,
+    now_ms: i64,
+    mut out_dirty: Vec<str>,
+) -> bool needs { SqliteFfi } {
+    let rec_res: Result<bool, str> = try {
+        let recorded = db.with_transaction() {
+            let _ = domain_channels_claim_outbound_tx(db, channel_id, cid, reply_id, now_ms)?
+            if expected_files != actual_files {
+                ch_set_reply_error_tx(db, channel_id, .Some("Some attachments could not be sent"), now_ms)?
+            }
+            if ch_count_unclaimed_done_replies(db, channel_id)? == 0i64 {
+                let _ = domain_channels_reconcile_outbound_tx(db, channel_id, now_ms)?
+            }
+            true
+        }?
+        .Ok(recorded)
+    } catch { err => .Err(err.format()) }
+    let _ = state.delivery_progress.remove(reply_id)
+    let _ = state.delivery_retry_after.remove(reply_id)
+    state.terminal_deliveries.insert(reply_id.clone())
+    ch_mark_dirty(mut out_dirty, "channels")
+    rec_res is .Ok(true)
 }
 
-/// Turn-end hook (`service.ts::done`): clears persistent typing indicator (Slack eyes reaction).
-pub fn domain_channels_done(
+priv fn ch_record_delivery_failure(
     db: SqliteDb,
     mut state: ChannelRuntimeState,
+    channel_id: str,
+    token: str,
+    app_key: Option<str>,
     reply_id: str,
-) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    state.typing_sent.remove(reply_id)
-    let loaded = match try ch_load_marked_reply(db, reply_id) {
-        .Ok(.Some(v)) => v,
-        _ => return false,
+    err: ChannelConnError,
+    sent_pieces: u64,
+    sent_files: u64,
+    now_ms: i64,
+    mut out_dirty: Vec<str>,
+) needs { SqliteFfi } {
+    let scrubbed = ch_scrub_secret(.Some(err.message()), token, app_key)
+    let _ = ch_set_reply_error_quiet(db, channel_id, scrubbed, now_ms)
+    let prev_attempts = match state.delivery_progress.get_view(reply_id) {
+        .Some(p) => p.attempts,
+        .None => 0u64,
     }
-    let (_cid, _status, _text, _rdata, mark, ch) = loaded
-    ch_platform_clear_typing(state.endpoints, ch.platform, ch.token, mark) is .Ok(())
+    let next_attempts = prev_attempts + 1u64
+    if ch_is_permanent_delivery_error(err) || next_attempts >= CH_MAX_DELIVERY_ATTEMPTS {
+        let _ = state.delivery_progress.remove(reply_id)
+        let _ = state.delivery_retry_after.remove(reply_id)
+        state.terminal_deliveries.insert(reply_id.clone())
+    } else {
+        let delay = ch_delivery_backoff_ms(state.endpoints, next_attempts)
+        let retry_at = now_ms + delay
+        state.delivery_progress.insert(reply_id.clone(), ChDeliveryProgress {
+            attempts: next_attempts,
+            next_retry_ms: retry_at,
+            sent_pieces,
+            sent_files,
+        })
+        state.delivery_retry_after.insert(reply_id.clone(), retry_at)
+    }
+    ch_mark_dirty(mut out_dirty, "channels")
 }
 
-/// Turn-completion hook (`service.ts::deliver`): renders & splits markdown, attaches files,
-/// verifies outbound auth + `status == "connected"`, sends to platform, and ONLY AFTER verified
-/// delivery records `channel_outbound_dedup` + `last_reply_at` (`M-100`).
-pub fn domain_channels_deliver(
+/// Prepares a validated outbound delivery payload, handling disconnected channels (`replyError`),
+/// unsendable attachment-only replies (terminal `replyError`), and partial-progress resumption.
+priv fn ch_prepare_deliver_job(
     db: SqliteDb,
     mut state: ChannelRuntimeState,
     data_dir: str,
     reply_id: str,
     now_ms: i64,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let loaded = match try ch_load_marked_reply(db, reply_id) {
+) -> Option<ChAsyncDeliverJob> needs { SqliteFfi, std.sys.Fs } {
+    if state.terminal_deliveries.contains(reply_id) { return .None }
+    let loaded = match try ch_load_marked_reply(db, reply_id, false) {
         .Ok(.Some(v)) => v,
-        _ => return false,
+        _ => return .None,
     }
-    let (cid, status, raw_text, rdata, mark, ch) = loaded
-    if status != "done" { return false }
-    let already = match try ch_is_outbound_delivered(db, ch.id, reply_id) {
+    if loaded.status != "done" { return .None }
+    let already = match try ch_is_outbound_delivered(db, loaded.ch.id, reply_id) {
         .Ok(v) => v,
-        .Err(_) => return false,
+        .Err(_) => return .None,
     }
-    if already { return false }
+    if already {
+        state.terminal_deliveries.insert(reply_id.clone())
+        return .None
+    }
 
-    let text = raw_text.trim()
-    let file_refs = ch_extract_reply_file_refs(rdata)
-    if text.is_empty() && file_refs.is_empty() { return false }
-    let pieces = ch_build_outbound_pieces(ch.platform, text)
+    let text = loaded.text.trim()
+    let file_refs = ch_extract_reply_file_refs(loaded.rdata)
+    if text.is_empty() && file_refs.is_empty() {
+        state.terminal_deliveries.insert(reply_id.clone())
+        return .None
+    }
+    if !loaded.connected {
+        let _ = ch_set_reply_error_quiet(db, loaded.ch.id, .Some("Account disconnected before delivery"), now_ms)
+        let _ = state.delivery_progress.remove(reply_id)
+        let _ = state.delivery_retry_after.remove(reply_id)
+        state.terminal_deliveries.insert(reply_id.clone())
+        ch_mark_dirty(mut out_dirty, "channels")
+        return .None
+    }
+
+    let pieces = ch_build_outbound_pieces(loaded.ch.platform, text)
     let out_files: Vec<ChannelOutboundFile> = []
-    if !file_refs.is_empty() && ch_cap_has(ch_platform_caps(ch.platform), CH_CAP_ATTACHMENT) {
+    if !file_refs.is_empty() && ch_cap_has(ch_platform_caps(loaded.ch.platform), CH_CAP_ATTACHMENT) {
         for i in 0..file_refs.len() {
             let (att_id, _att_name) = file_refs[i]
             if domain_attachments_read_all(db, data_dir, att_id) is .Ok((view, data)) {
@@ -557,56 +851,59 @@ pub fn domain_channels_deliver(
         }
     }
     if pieces.is_empty() && out_files.is_empty() {
-        let _ = ch_set_reply_error_quiet(db, ch.id, .Some("No attachment could be sent"), now_ms)
+        let _ = ch_set_reply_error_quiet(db, loaded.ch.id, .Some("No attachment could be sent"), now_ms)
+        let _ = state.delivery_progress.remove(reply_id)
+        let _ = state.delivery_retry_after.remove(reply_id)
+        state.terminal_deliveries.insert(reply_id.clone())
         ch_mark_dirty(mut out_dirty, "channels")
-        return false
+        return .None
     }
 
-    let fresh = match try domain_channels_verify_outbound_send(db, ch.id, cid, mark.sender_id) {
-        .Ok(.Some(c)) => c,
-        _ => return false,
+    match try domain_channels_check_outbound_send(db, loaded.ch.id, loaded.cid, loaded.mark.sender_id) {
+        .Ok(.Connected { channel: fresh }) => {
+            if fresh.token != loaded.ch.token || fresh.app_key != loaded.ch.app_key { return .None }
+        },
+        .Ok(.Disconnected { channel: fresh }) => {
+            if fresh.token == loaded.ch.token && fresh.app_key == loaded.ch.app_key {
+                let _ = ch_set_reply_error_quiet(db, loaded.ch.id, .Some("Account disconnected before delivery"), now_ms)
+                let _ = state.delivery_progress.remove(reply_id)
+                let _ = state.delivery_retry_after.remove(reply_id)
+                state.terminal_deliveries.insert(reply_id.clone())
+                ch_mark_dirty(mut out_dirty, "channels")
+            }
+            return .None
+        },
+        _ => return .None,
     }
-    if fresh.token != ch.token || fresh.app_key != ch.app_key { return false }
 
-    let quote_id: Option<str> = if ch_cap_has(ch_platform_caps(ch.platform), CH_CAP_QUOTE) {
-        mark.message_id.clone()
+    let quote_id: Option<str> = if ch_cap_has(ch_platform_caps(loaded.ch.platform), CH_CAP_QUOTE) {
+        loaded.mark.message_id.clone()
     } else { .None }
-    let expected_files = file_refs.len()
-    let actual_files = out_files.len()
-    let outbound = ChannelOutbound {
-        reply_to: mark.reply_to.clone(),
+    let (sent_pieces, sent_files) = match state.delivery_progress.get_view(reply_id) {
+        .Some(p) => (p.sent_pieces, p.sent_files),
+        .None => (0u64, 0u64),
+    }
+
+    .Some(ChAsyncDeliverJob {
+        reply_id: reply_id.clone(),
+        channel_id: loaded.ch.id.clone(),
+        conversation_id: loaded.cid.clone(),
+        platform: loaded.ch.platform.clone(),
+        token: loaded.ch.token.clone(),
+        app_key: loaded.ch.app_key.clone(),
+        sender_id: loaded.mark.sender_id.clone(),
+        reply_to: loaded.mark.reply_to.clone(),
         quote_id,
         pieces,
         files: out_files,
-    }
-
-    match ch_platform_send(state.endpoints, ch.platform, ch.token, outbound) {
-        .Ok(()) => {
-            let rec_res: Result<bool, str> = try {
-                let recorded = db.with_transaction() {
-                    let _ = domain_channels_claim_outbound_tx(db, ch.id, cid, reply_id, now_ms)?
-                    if expected_files != actual_files {
-                        ch_set_reply_error_tx(db, ch.id, .Some("Some attachments could not be sent"), now_ms)?
-                    }
-                    if ch_count_unclaimed_done_replies(db, ch.id)? == 0i64 {
-                        let _ = domain_channels_reconcile_outbound_tx(db, ch.id, now_ms)?
-                    }
-                    true
-                }?
-                .Ok(recorded)
-            } catch { err => .Err(err.format()) }
-            let _ = state.delivery_retry_after.remove(reply_id)
-            ch_mark_dirty(mut out_dirty, "channels")
-            rec_res is .Ok(true)
-        },
-        .Err(err) => {
-            let scrubbed = ch_scrub_secret(.Some(err.message()), ch.token, ch.app_key)
-            let _ = ch_set_reply_error_quiet(db, ch.id, scrubbed, now_ms)
-            state.delivery_retry_after.insert(reply_id.clone(), now_ms + state.endpoints.backoff_initial_ms)
-            ch_mark_dirty(mut out_dirty, "channels")
-            false
-        },
-    }
+        expected_files: file_refs.len(),
+        sent_pieces,
+        sent_files,
+        tg_fallback_active: false,
+        slack_upload_step: 0u8,
+        slack_upload_url: "",
+        slack_file_id: "",
+    })
 }
 
 /// Processes one inbound message from any platform connector (`service.ts::#accept`):
@@ -739,7 +1036,14 @@ pub fn domain_channels_accept_inbound(
         return .Ok(())
     }
 
-    let sender_name = ch_platform_sender_name(state.endpoints, ch, msg.sender_id, msg.sender_name)
+    let sender_name = if ch.platform == "slack" {
+        match state.slack_sender_names.get_view("$channel_id:${msg.sender_id}") {
+            .Some(cached) if !cached.is_empty() => cached.to_owned(),
+            _ => msg.sender_name.clone(),
+        }
+    } else {
+        msg.sender_name.clone()
+    }
     let notes: Vec<str> = []
     let attachment_ids: Vec<str> = []
     for i in 0..msg.files.len() {
@@ -828,6 +1132,7 @@ pub fn domain_channels_accept_inbound(
         .Inserted { reply_id } => {
             out_reply_ids.push(reply_id)
             ch_mark_dirty(mut out_dirty, "channels")
+            ch_mark_dirty(mut out_dirty, "conversations")
             ch_mark_dirty(mut out_dirty, "conversations.$target_cid")
             out_events.push(HostWireOutboundEvent {
                 target: "channels",
@@ -866,7 +1171,9 @@ priv fn ch_loop_handle_error(
     ep: ChannelEndpoints,
     now_ms: i64,
     mut out_dirty: Vec<str>,
-) needs { SqliteFfi, std.sys.Net, std.sys.Process, std.sys.Random } {
+) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    ch_replace_http(mut entry.http, .None)
+    entry.http_kind = .Idle
     ch_replace_ws(mut entry.ws, .None)
     entry.account_verified = false
     match err {
@@ -916,9 +1223,372 @@ priv fn ch_verify_and_mark_connected(
     true
 }
 
+priv fn ch_deliver_start_next_http(
+    ep: ChannelEndpoints,
+    job: ChAsyncDeliverJob,
+) -> Result<Option<ChAsyncHttp>, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if job.sent_pieces < job.pieces.len() {
+        let piece = job.pieces[job.sent_pieces]
+        if job.platform == "telegram" {
+            return match move ch_telegram_start_piece(ep, job.token, job.reply_to, job.quote_id, piece, job.tg_fallback_active) {
+                .Ok(req) => .Ok(.Some(move req)),
+                .Err(e) => .Err(e),
+            }
+        }
+        if job.platform == "discord" {
+            return match move ch_discord_start_piece(ep, job.token, job.reply_to, job.quote_id, piece) {
+                .Ok(req) => .Ok(.Some(move req)),
+                .Err(e) => .Err(e),
+            }
+        }
+        if job.platform == "slack" {
+            return match move ch_slack_start_piece(ep, job.token, job.reply_to, job.quote_id, piece) {
+                .Ok(req) => .Ok(.Some(move req)),
+                .Err(e) => .Err(e),
+            }
+        }
+        if job.platform == "dingtalk" {
+            return match move ch_dingtalk_start_piece(ep, job.reply_to, piece) {
+                .Ok(req) => .Ok(.Some(move req)),
+                .Err(e) => .Err(e),
+            }
+        }
+        return .Err(.Transient { message: "unknown platform '${job.platform}'" })
+    }
+    if job.sent_files < job.files.len() {
+        if job.platform == "telegram" {
+            return match move ch_telegram_start_file(ep, job.token, job.reply_to, job.quote_id, job.files[job.sent_files], job.sent_files) {
+                .Ok(req) => .Ok(.Some(move req)),
+                .Err(e) => .Err(e),
+            }
+        }
+        if job.platform == "discord" {
+            return match move ch_discord_start_files(ep, job.token, job.reply_to, job.quote_id, job.files, job.sent_files) {
+                .Ok(req) => .Ok(.Some(move req)),
+                .Err(e) => .Err(e),
+            }
+        }
+        if job.platform == "slack" {
+            let file = job.files[job.sent_files]
+            if job.slack_upload_step == 0u8 {
+                return match move ch_slack_start_upload_url(ep, job.token, file) {
+                    .Ok(req) => .Ok(.Some(move req)),
+                    .Err(e) => .Err(e),
+                }
+            }
+            if job.slack_upload_step == 1u8 {
+                return match move ch_slack_start_upload_bytes(ep, job.slack_upload_url, file) {
+                    .Ok(req) => .Ok(.Some(move req)),
+                    .Err(e) => .Err(e),
+                }
+            }
+            return match move ch_slack_start_complete_upload(ep, job.token, job.slack_file_id, file, job.reply_to, job.quote_id) {
+                .Ok(req) => .Ok(.Some(move req)),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn ch_outbound_has_active_deliver(jobs: Vec<ChAsyncOutboundJob>, reply_id: str) -> bool {
+    for i in 0..jobs.len() {
+        if jobs[i].kind is .Deliver { job } {
+            if job.reply_id == reply_id { return true }
+        }
+    }
+    false
+}
+
+priv fn ch_outbound_has_active_done(jobs: Vec<ChAsyncOutboundJob>, reply_id: str) -> bool {
+    for i in 0..jobs.len() {
+        if jobs[i].kind is .Done { reply_id: rid } {
+            if rid == reply_id { return true }
+        }
+    }
+    false
+}
+
+/// Advances one in-flight `ChAsyncOutboundJob` non-blockingly; returns `.Some(job)` if still pending.
+priv fn ch_step_outbound_job(
+    db: SqliteDb,
+    mut state: ChannelRuntimeState,
+    move active: ChAsyncOutboundJob,
+    now_ms: i64,
+    mut out_dirty: Vec<str>,
+) -> Option<ChAsyncOutboundJob> needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let ChAsyncOutboundJob { kind, http } = move active
+    let h = move http
+    match move kind {
+        .Working { reply_id } => {
+            match move h.poll() {
+                .Pending => .Some(ChAsyncOutboundJob { kind: .Working { reply_id }, http: move h }),
+                .Done { .. } | .Err { .. } => {
+                    ChAsyncHttp.abort_and_drop(move h)
+                    .None
+                },
+            }
+        },
+        .Done { reply_id } => {
+            match move h.poll() {
+                .Pending => .Some(ChAsyncOutboundJob { kind: .Done { reply_id }, http: move h }),
+                .Done { .. } | .Err { .. } => {
+                    ChAsyncHttp.abort_and_drop(move h)
+                    .None
+                },
+            }
+        },
+        .Deliver { job } => {
+            let cur_job = move job
+            let cur_http = move h
+            for _ in 0..8 {
+                match move cur_http.poll() {
+                    .Pending => {
+                        return .Some(ChAsyncOutboundJob {
+                            kind: .Deliver { job: move cur_job },
+                            http: move cur_http,
+                        })
+                    },
+                    .Err { .. } => {
+                        ChAsyncHttp.abort_and_drop(move cur_http)
+                        ch_record_delivery_failure(
+                            db, mut state, cur_job.channel_id, cur_job.token, cur_job.app_key,
+                            cur_job.reply_id, .Transient { message: "the platform could not be reached" },
+                            cur_job.sent_pieces, cur_job.sent_files, now_ms, mut out_dirty,
+                        )
+                        return .None
+                    },
+                    .Done { resp } => {
+                        let step_err: Option<ChannelConnError> = .None
+                        if cur_job.sent_pieces < cur_job.pieces.len() {
+                            if cur_job.platform == "telegram" {
+                                match ch_telegram_finish_call(move resp, cur_job.token, "Telegram refused the message") {
+                                    .Ok(()) => {
+                                        cur_job.sent_pieces += 1u64
+                                        cur_job.tg_fallback_active = false
+                                    },
+                                    .Err(.Transient { message }) if !cur_job.tg_fallback_active && message.contains("400") => {
+                                        cur_job.tg_fallback_active = true
+                                    },
+                                    .Err(e) => step_err = .Some(e),
+                                }
+                            } else if cur_job.platform == "discord" {
+                                match ch_platform_classify_json_response(move resp, cur_job.token) {
+                                    .Ok(_) => cur_job.sent_pieces += 1u64,
+                                    .Err(e) => step_err = .Some(e),
+                                }
+                            } else if cur_job.platform == "slack" {
+                                match ch_slack_finish_post(move resp, cur_job.token) {
+                                    .Ok(_) => cur_job.sent_pieces += 1u64,
+                                    .Err(e) => step_err = .Some(e),
+                                }
+                            } else if cur_job.platform == "dingtalk" {
+                                match ch_dingtalk_finish_piece(move resp) {
+                                    .Ok(()) => cur_job.sent_pieces += 1u64,
+                                    .Err(e) => step_err = .Some(e),
+                                }
+                            }
+                        } else if cur_job.sent_files < cur_job.files.len() {
+                            if cur_job.platform == "telegram" {
+                                match ch_telegram_finish_call(move resp, cur_job.token, "Telegram refused the file") {
+                                    .Ok(()) => cur_job.sent_files += 1u64,
+                                    .Err(e) => step_err = .Some(e),
+                                }
+                            } else if cur_job.platform == "discord" {
+                                match ch_platform_classify_json_response(move resp, cur_job.token) {
+                                    .Ok(_) => cur_job.sent_files = cur_job.files.len(),
+                                    .Err(e) => step_err = .Some(e),
+                                }
+                            } else if cur_job.platform == "slack" {
+                                if cur_job.slack_upload_step == 0u8 {
+                                    match ch_slack_finish_upload_url(state.endpoints, move resp, cur_job.token) {
+                                        .Ok((up_url, fid)) => {
+                                            cur_job.slack_upload_url = up_url
+                                            cur_job.slack_file_id = fid
+                                            cur_job.slack_upload_step = 1u8
+                                        },
+                                        .Err(e) => step_err = .Some(e),
+                                    }
+                                } else if cur_job.slack_upload_step == 1u8 {
+                                    if resp.status >= 200u16 && resp.status < 300u16 {
+                                        cur_job.slack_upload_step = 2u8
+                                    } else {
+                                        step_err = .Some(.Transient { message: "Slack did not take the file" })
+                                    }
+                                } else {
+                                    match ch_slack_finish_post(move resp, cur_job.token) {
+                                        .Ok(_) => {
+                                            cur_job.sent_files += 1u64
+                                            cur_job.slack_upload_step = 0u8
+                                            cur_job.slack_upload_url = ""
+                                            cur_job.slack_file_id = ""
+                                        },
+                                        .Err(e) => step_err = .Some(e),
+                                    }
+                                }
+                            }
+                        }
+
+                        if step_err is .Some(e) {
+                            ChAsyncHttp.abort_and_drop(move cur_http)
+                            ch_record_delivery_failure(
+                                db, mut state, cur_job.channel_id, cur_job.token, cur_job.app_key,
+                                cur_job.reply_id, e, cur_job.sent_pieces, cur_job.sent_files, now_ms, mut out_dirty,
+                            )
+                            return .None
+                        }
+
+                        match move ch_deliver_start_next_http(state.endpoints, cur_job) {
+                            .Ok(.Some(next_h)) => {
+                                let prev_h = std.mem.replace(mut cur_http, move next_h)
+                                ChAsyncHttp.abort_and_drop(move prev_h)
+                            },
+                            .Ok(.None) => {
+                                ChAsyncHttp.abort_and_drop(move cur_http)
+                                let _ = ch_record_delivery_success(
+                                    db, mut state, cur_job.channel_id, cur_job.conversation_id, cur_job.reply_id,
+                                    cur_job.expected_files, cur_job.files.len(), now_ms, mut out_dirty,
+                                )
+                                return .None
+                            },
+                            .Err(e) => {
+                                ChAsyncHttp.abort_and_drop(move cur_http)
+                                ch_record_delivery_failure(
+                                    db, mut state, cur_job.channel_id, cur_job.token, cur_job.app_key,
+                                    cur_job.reply_id, e, cur_job.sent_pieces, cur_job.sent_files, now_ms, mut out_dirty,
+                                )
+                                return .None
+                            },
+                        }
+                    },
+                }
+            }
+            .Some(ChAsyncOutboundJob {
+                kind: .Deliver { job: move cur_job },
+                http: move cur_http,
+            })
+        },
+    }
+}
+
+priv fn ch_start_async_working(
+    db: SqliteDb,
+    mut state: ChannelRuntimeState,
+    reply_id: str,
+    now_ms: i64,
+    mut out_dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if state.typing_sent.contains(reply_id) { return }
+    let loaded = match try ch_load_marked_reply(db, reply_id, true) {
+        .Ok(.Some(v)) => v,
+        _ => return,
+    }
+    if loaded.status != "working" { return }
+    state.typing_sent.insert(reply_id.clone())
+    match move ch_platform_start_typing(state.endpoints, loaded.ch.platform, loaded.ch.token, loaded.mark) {
+        .Ok(.Some(req)) => {
+            let job = ChAsyncOutboundJob { kind: .Working { reply_id: reply_id.clone() }, http: move req }
+            if move ch_step_outbound_job(db, mut state, move job, now_ms, mut out_dirty) is .Some(rem) {
+                state.active_outbound.push(move rem)
+            }
+        },
+        .Ok(.None) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn ch_start_async_done(
+    db: SqliteDb,
+    mut state: ChannelRuntimeState,
+    reply_id: str,
+    now_ms: i64,
+    mut out_dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let _ = state.typing_sent.remove(reply_id)
+    if ch_outbound_has_active_done(state.active_outbound, reply_id) { return }
+    let loaded = match try ch_load_marked_reply(db, reply_id, true) {
+        .Ok(.Some(v)) => v,
+        _ => return,
+    }
+    match move ch_platform_start_clear_typing(state.endpoints, loaded.ch.platform, loaded.ch.token, loaded.mark) {
+        .Ok(.Some(req)) => {
+            let job = ChAsyncOutboundJob { kind: .Done { reply_id: reply_id.clone() }, http: move req }
+            if move ch_step_outbound_job(db, mut state, move job, now_ms, mut out_dirty) is .Some(rem) {
+                state.active_outbound.push(move rem)
+            }
+        },
+        .Ok(.None) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn ch_start_async_deliver(
+    db: SqliteDb,
+    mut state: ChannelRuntimeState,
+    data_dir: str,
+    reply_id: str,
+    now_ms: i64,
+    mut out_dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if state.terminal_deliveries.contains(reply_id) || ch_outbound_has_active_deliver(state.active_outbound, reply_id) {
+        return
+    }
+    let .Some(job) = move ch_prepare_deliver_job(db, mut state, data_dir, reply_id, now_ms, mut out_dirty) else {
+        return
+    }
+    match move ch_deliver_start_next_http(state.endpoints, job) {
+        .Ok(.Some(req)) => {
+            let active = ChAsyncOutboundJob { kind: .Deliver { job: move job }, http: move req }
+            if move ch_step_outbound_job(db, mut state, move active, now_ms, mut out_dirty) is .Some(rem) {
+                state.active_outbound.push(move rem)
+            }
+        },
+        .Ok(.None) => {
+            let _ = ch_record_delivery_success(
+                db, mut state, job.channel_id, job.conversation_id, job.reply_id,
+                job.expected_files, job.files.len(), now_ms, mut out_dirty,
+            )
+        },
+        .Err(e) => {
+            ch_record_delivery_failure(
+                db, mut state, job.channel_id, job.token, job.app_key,
+                job.reply_id, e, job.sent_pieces, job.sent_files, now_ms, mut out_dirty,
+            )
+        },
+    }
+}
+
+priv fn ch_snapshot_existing_done_replies(db: SqliteDb, mut state: ChannelRuntimeState) needs { SqliteFfi } {
+    let existing: Vec<str> = match try {
+        let stmt = db.prepare(
+            "SELECT r.id
+             FROM message r
+             JOIN message u ON u.id = r.root_message_id
+             WHERE r.author = 'agent'
+               AND r.status = 'done'
+               AND json_extract(u.data, '$.channel.channelId') IS NOT NULL;",
+        )?
+        defer stmt.finalize_quiet()
+        let out: Vec<str> = []
+        while stmt.step()? is .Row {
+            out.push(stmt.column_text(0)?)
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    for i in 0..existing.len() {
+        let rid = existing[i]
+        if !state.explicit_deliver_ids.contains(rid) {
+            state.terminal_deliveries.insert(rid.clone())
+        }
+    }
+}
+
 /// Non-blocking tick advancing all 4 external channel connectors, backoff retries,
 /// inbound message ingestion (returning newly queued `reply_id`s in `out_reply_ids`),
-/// and outbound turn hooks (`working`/`deliver`/`done`).
+/// and asynchronous outbound turn hooks (`working`/`deliver`/`done`).
 pub fn domain_channels_poll(
     db: SqliteDb,
     mut state: ChannelRuntimeState,
@@ -928,24 +1598,41 @@ pub fn domain_channels_poll(
     mut out_dirty: Vec<str>,
     mut out_reply_ids: Vec<str>,
 ) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !state.initialized {
+        state.initialized = true
+        state.started_at_ms = now_ms
+        ch_snapshot_existing_done_replies(db, mut state)
+    }
+
     let rows = match try ch_db_list(db) {
         .Ok(r) => r,
         .Err(_) => return,
     }
+    let all_rows: Map<str, ChannelDbRow> = Map.new()
     let enabled_ids: Map<str, ChannelDbRow> = Map.new()
     for i in 0..rows.len() {
+        all_rows.insert(rows[i].id.clone(), rows[i].clone())
         if rows[i].enabled {
             enabled_ids.insert(rows[i].id.clone(), rows[i].clone())
         }
     }
 
-    // 1. Retire loops for removed, disabled, or credential-rotated channels.
+    // 1. Retire loops for removed, disabled, credential/binding-changed, or reconnecting channels.
     let existing = std.mem.take(mut state.loops)
     let kept: Vec<ChannelLoopEntry> = []
     let kept_ids: Set<str> = Set.new()
     for entry in move existing {
         let keep = match enabled_ids.get_view(entry.channel_id) {
-            .Some(row) => entry.token == row.token && entry.app_key == row.app_key && entry.platform == row.platform,
+            .Some(row) => {
+                let same_cfg = entry.token == row.token
+                    && entry.app_key == row.app_key
+                    && entry.platform == row.platform
+                    && entry.conversation_id == row.conversation_id
+                    && entry.agent_id == row.agent_id
+                let needs_rearm = row.status == "connecting"
+                    && (entry.phase != .Connecting || row.updated_at > entry.connecting_updated_at)
+                same_cfg && !needs_rearm
+            },
             .None => false,
         }
         if keep {
@@ -956,7 +1643,7 @@ pub fn domain_channels_poll(
         }
     }
 
-    // 2. Arm newly enabled channels.
+    // 2. Arm newly enabled or reconnecting channels.
     for i in 0..rows.len() {
         let row = rows[i]
         if !row.enabled { continue }
@@ -968,10 +1655,15 @@ pub fn domain_channels_poll(
                 platform: row.platform.clone(),
                 token: row.token.clone(),
                 app_key: row.app_key.clone(),
+                conversation_id: row.conversation_id.clone(),
+                agent_id: row.agent_id.clone(),
+                connecting_updated_at: row.updated_at,
                 phase: .Connecting,
                 delay_ms: state.endpoints.backoff_initial_ms,
                 next_action_ms: now_ms,
                 ws: .None,
+                http: .None,
+                http_kind: .Idle,
                 discord_seq: .None,
                 expected_account: "",
                 slack_team_id: "",
@@ -980,7 +1672,7 @@ pub fn domain_channels_poll(
         }
     }
 
-    // 3. Step each active connector loop.
+    // 3. Step each active connector loop non-blockingly.
     let next_loops: Vec<ChannelLoopEntry> = []
     let inbound_queue: Vec<(str, Vec<ChannelInbound>, str)> = []
     for entry in move kept {
@@ -999,6 +1691,7 @@ pub fn domain_channels_poll(
                 continue
             }
             entry.phase = .Connecting
+            entry.connecting_updated_at = now_ms
             let _ = ch_set_status_quiet(db, cid, "connecting", .None, now_ms)
             ch_mark_dirty(mut out_dirty, "channels")
         }
@@ -1007,59 +1700,198 @@ pub fn domain_channels_poll(
         let batch_cursor = ""
 
         if entry.platform == "telegram" {
-            if entry.phase == .Connecting {
-                match ch_telegram_verify(state.endpoints, entry.token) {
-                    .Ok(acct) => {
-                        if ch_verify_and_mark_connected(db, ch, acct, now_ms, mut out_dirty) {
-                            entry.phase = .Connected
-                            entry.account_verified = true
-                            entry.delay_ms = state.endpoints.backoff_initial_ms
-                            entry.next_action_ms = now_ms
-                        } else {
-                            entry.phase = .Stopped
+            // Loop up to 2 non-blocking steps so completing `getMe` immediately starts `getUpdates`.
+            for _ in 0..2 {
+                if entry.http.is_none() {
+                    if entry.phase == .Connecting {
+                        match move ch_telegram_start_verify(state.endpoints, entry.token) {
+                            .Ok(req) => {
+                                ch_replace_http(mut entry.http, .Some(move req))
+                                entry.http_kind = .TelegramVerify
+                            },
+                            .Err(err) => {
+                                ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty)
+                                break
+                            },
+                        }
+                    } else if entry.phase == .Connected && now_ms >= entry.next_action_ms {
+                        let cur_opt = match try ch_db_get(db, cid) { .Ok(.Some(r)) => r.cursor, _ => ch.cursor.clone() }
+                        match move ch_telegram_start_get_updates(state.endpoints, entry.token, cur_opt.clone()) {
+                            .Ok(req) => {
+                                ch_replace_http(mut entry.http, .Some(move req))
+                                entry.http_kind = .TelegramUpdates { cursor: cur_opt }
+                            },
+                            .Err(err) => {
+                                ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty)
+                                break
+                            },
+                        }
+                    } else {
+                        break
+                    }
+                }
+
+                let req_opt = std.mem.replace(mut entry.http, .None)
+                let .Some(req_owned) = move req_opt else { break }
+                let req_mut = move req_owned
+                match move req_mut.poll() {
+                    .Pending => {
+                        ch_replace_http(mut entry.http, .Some(move req_mut))
+                        break
+                    },
+                    .Err { .. } => {
+                        ChAsyncHttp.abort_and_drop(move req_mut)
+                        entry.http_kind = .Idle
+                        ch_loop_handle_error(
+                            db, mut entry, .Transient { message: "the platform could not be reached" },
+                            state.endpoints, now_ms, mut out_dirty,
+                        )
+                        break
+                    },
+                    .Done { resp } => {
+                        ChAsyncHttp.abort_and_drop(move req_mut)
+                        let kind = std.mem.replace(mut entry.http_kind, .Idle)
+                        match kind {
+                            .TelegramVerify => {
+                                match ch_telegram_finish_verify(move resp, entry.token) {
+                                    .Ok(acct) => {
+                                        if ch_verify_and_mark_connected(db, ch, acct, now_ms, mut out_dirty) {
+                                            entry.phase = .Connected
+                                            entry.account_verified = true
+                                            entry.delay_ms = state.endpoints.backoff_initial_ms
+                                            entry.next_action_ms = now_ms
+                                        } else {
+                                            entry.phase = .Stopped
+                                            break
+                                        }
+                                    },
+                                    .Err(err) => {
+                                        ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty)
+                                        break
+                                    },
+                                }
+                            },
+                            .TelegramUpdates { cursor: cur_opt } => {
+                                match ch_telegram_finish_get_updates(move resp, entry.token, cur_opt) {
+                                    .Ok((msgs, next_cur)) => {
+                                        inbound_batch = msgs
+                                        batch_cursor = next_cur
+                                        entry.delay_ms = state.endpoints.backoff_initial_ms
+                                        entry.next_action_ms = now_ms
+                                    },
+                                    .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                                }
+                                break
+                            },
+                            _ => break,
                         }
                     },
-                    .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
-                }
-            }
-            if entry.phase == .Connected && now_ms >= entry.next_action_ms {
-                let cur_opt = match try ch_db_get(db, cid) { .Ok(.Some(r)) => r.cursor, _ => ch.cursor.clone() }
-                match ch_telegram_get_updates(state.endpoints, entry.token, cur_opt) {
-                    .Ok((msgs, next_cur)) => {
-                        inbound_batch = msgs
-                        batch_cursor = next_cur
-                        entry.delay_ms = state.endpoints.backoff_initial_ms
-                        entry.next_action_ms = now_ms
-                    },
-                    .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
                 }
             }
         } else {
+            // Discord / Slack / DingTalk: non-blocking gateway/open HTTP -> non-blocking WS.
             if entry.ws.is_none() && entry.phase == .Connecting {
-                if entry.platform == "discord" {
-                    match move ch_discord_open_ws(state.endpoints, entry.token) {
-                        .Ok(ws) => { ch_replace_ws(mut entry.ws, .Some(move ws)); entry.discord_seq = .None },
-                        .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                if entry.http.is_none() {
+                    if entry.platform == "discord" {
+                        match move ch_discord_start_gateway(state.endpoints, entry.token) {
+                            .Ok(req) => {
+                                ch_replace_http(mut entry.http, .Some(move req))
+                                entry.http_kind = .DiscordGateway
+                            },
+                            .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                        }
+                    } else if entry.platform == "slack" {
+                        match move ch_slack_start_open_conn(state.endpoints, entry.app_key) {
+                            .Ok((req, ak)) => {
+                                ch_replace_http(mut entry.http, .Some(move req))
+                                entry.http_kind = .SlackOpenConn { app_key: ak }
+                            },
+                            .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                        }
+                    } else if entry.platform == "dingtalk" {
+                        match move ch_dingtalk_start_open_stream(state.endpoints, entry.token, entry.app_key) {
+                            .Ok((req, ak)) => {
+                                ch_replace_http(mut entry.http, .Some(move req))
+                                entry.http_kind = .DingtalkOpenStream { app_key: ak }
+                            },
+                            .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                        }
                     }
-                } else if entry.platform == "slack" {
-                    match move ch_slack_open_ws(state.endpoints, entry.token, entry.app_key) {
-                        .Ok((ws, acct, tid)) => {
-                            ch_replace_ws(mut entry.ws, .Some(move ws))
-                            entry.expected_account = acct
-                            entry.slack_team_id = tid
+                }
+
+                // Poll in-flight connect HTTP (loop up to 2 steps so Slack OpenConn -> AuthTest advances immediately if ready).
+                for _ in 0..2 {
+                    if entry.http.is_none() { break }
+                    let req_opt = std.mem.replace(mut entry.http, .None)
+                    let .Some(req_owned) = move req_opt else { break }
+                    let req_mut = move req_owned
+                    match move req_mut.poll() {
+                        .Pending => {
+                            ch_replace_http(mut entry.http, .Some(move req_mut))
+                            break
                         },
-                        .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
-                    }
-                } else if entry.platform == "dingtalk" {
-                    match move ch_dingtalk_open_ws(state.endpoints, entry.token, entry.app_key) {
-                        .Ok((ws, acct)) => {
-                            ch_replace_ws(mut entry.ws, .Some(move ws))
-                            entry.expected_account = acct
+                        .Err { .. } => {
+                            ChAsyncHttp.abort_and_drop(move req_mut)
+                            entry.http_kind = .Idle
+                            ch_loop_handle_error(
+                                db, mut entry, .Transient { message: "the platform could not be reached" },
+                                state.endpoints, now_ms, mut out_dirty,
+                            )
+                            break
                         },
-                        .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                        .Done { resp } => {
+                            ChAsyncHttp.abort_and_drop(move req_mut)
+                            let kind = std.mem.replace(mut entry.http_kind, .Idle)
+                            match kind {
+                                .DiscordGateway => {
+                                    match move ch_discord_finish_gateway(state.endpoints, move resp, entry.token) {
+                                        .Ok(ws) => {
+                                            ch_replace_ws(mut entry.ws, .Some(move ws))
+                                            entry.discord_seq = .None
+                                        },
+                                        .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                                    }
+                                },
+                                .SlackOpenConn { app_key: ak } => {
+                                    match ch_slack_finish_open_conn(move resp, ak) {
+                                        .Ok(ws_url) => {
+                                            match move ch_slack_start_auth_test(state.endpoints, entry.token) {
+                                                .Ok(auth_req) => {
+                                                    ch_replace_http(mut entry.http, .Some(move auth_req))
+                                                    entry.http_kind = .SlackAuthTest { ws_url }
+                                                },
+                                                .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                                            }
+                                        },
+                                        .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                                    }
+                                },
+                                .SlackAuthTest { ws_url } => {
+                                    match move ch_slack_finish_auth_test(state.endpoints, move resp, entry.token, ws_url) {
+                                        .Ok((ws, acct, tid)) => {
+                                            ch_replace_ws(mut entry.ws, .Some(move ws))
+                                            entry.expected_account = acct
+                                            entry.slack_team_id = tid
+                                        },
+                                        .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                                    }
+                                },
+                                .DingtalkOpenStream { app_key: ak } => {
+                                    match move ch_dingtalk_finish_open_stream(state.endpoints, move resp, entry.token, ak) {
+                                        .Ok((ws, acct)) => {
+                                            ch_replace_ws(mut entry.ws, .Some(move ws))
+                                            entry.expected_account = acct
+                                        },
+                                        .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                                    }
+                                },
+                                _ => (),
+                            }
+                        },
                     }
                 }
             }
+
             let ws_taken = std.mem.replace(mut entry.ws, .None)
             match move ws_taken {
                 .Some(ws_owned) => {
@@ -1102,12 +1934,87 @@ pub fn domain_channels_poll(
     }
     ch_replace_loops(mut state.loops, move next_loops)
 
-    // Process inbound messages & mark any target_unavailable loops stopped.
+    // Advance any in-flight non-blocking Slack `users.info` sender-name lookups.
+    let pending_slack = std.mem.take(mut state.pending_slack_inbounds)
+    let kept_slack: Vec<ChPendingSlackInbound> = []
+    for item in move pending_slack {
+        let ChPendingSlackInbound { channel_id: scid, token: stok, msg: smsg, http: shttp } = move item
+        if !enabled_ids.contains(scid) {
+            ChAsyncHttp.abort_and_drop(move shttp)
+            continue
+        }
+        let sreq = move shttp
+        match move sreq.poll() {
+            .Pending => {
+                kept_slack.push(ChPendingSlackInbound {
+                    channel_id: scid,
+                    token: stok,
+                    msg: smsg,
+                    http: move sreq,
+                })
+            },
+            .Done { resp } => {
+                ChAsyncHttp.abort_and_drop(move sreq)
+                let final_msg = smsg
+                if ch_slack_finish_sender_name(move resp, stok) is .Some(resolved) && !resolved.is_empty() {
+                    state.slack_sender_names.insert("$scid:${final_msg.sender_id}", resolved.clone())
+                    final_msg.sender_name = resolved
+                }
+                inbound_queue.push((scid, [final_msg], ""))
+            },
+            .Err { .. } => {
+                ChAsyncHttp.abort_and_drop(move sreq)
+                inbound_queue.push((scid, [smsg], ""))
+            },
+        }
+    }
+    ch_replace_slack_inbounds(mut state.pending_slack_inbounds, move kept_slack)
+
+    // Process inbound messages (deferring uncached Slack `users.info` lookups non-blockingly)
+    // and mark any target_unavailable loops stopped.
     let unavail_cids: Set<str> = Set.new()
     for qi in 0..inbound_queue.len() {
         let (cid, msgs, batch_cursor) = inbound_queue[qi]
+        let is_slack_ch = match enabled_ids.get_view(cid) {
+            .Some(ch_row) => ch_row.platform == "slack",
+            .None => false,
+        }
+        let slack_tok = match enabled_ids.get_view(cid) {
+            .Some(ch_row) => ch_row.token.clone(),
+            .None => "",
+        }
         let target_unavail = for m_i in 0..msgs.len() {
             let msg = msgs[m_i]
+            if is_slack_ch
+                && !slack_tok.is_empty()
+                && (msg.sender_name.is_empty() || msg.sender_name == msg.sender_id)
+                && !state.slack_sender_names.contains("$cid:${msg.sender_id}")
+            {
+                if move ch_slack_start_sender_name(state.endpoints, slack_tok, msg.sender_id) is .Ok(req) {
+                    let req_mut = move req
+                    match move req_mut.poll() {
+                        .Pending => {
+                            state.pending_slack_inbounds.push(ChPendingSlackInbound {
+                                channel_id: cid.clone(),
+                                token: slack_tok.clone(),
+                                msg: msg.clone(),
+                                http: move req_mut,
+                            })
+                            continue
+                        },
+                        .Done { resp } => {
+                            ChAsyncHttp.abort_and_drop(move req_mut)
+                            if ch_slack_finish_sender_name(move resp, slack_tok) is .Some(resolved) && !resolved.is_empty() {
+                                state.slack_sender_names.insert("$cid:${msg.sender_id}", resolved.clone())
+                                msg.sender_name = resolved
+                            }
+                        },
+                        .Err { .. } => {
+                            ChAsyncHttp.abort_and_drop(move req_mut)
+                        },
+                    }
+                }
+            }
             let mcur = msg.cursor.clone()
             match domain_channels_accept_inbound(db, mut state, data_dir, cid, msg, now_ms, mut out_events, mut out_dirty, mut out_reply_ids) {
                 .Ok(()) => {
@@ -1136,6 +2043,8 @@ pub fn domain_channels_poll(
         let after: Vec<ChannelLoopEntry> = []
         for entry in move cur_loops {
             if unavail_cids.contains(entry.channel_id) {
+                ch_replace_http(mut entry.http, .None)
+                entry.http_kind = .Idle
                 ch_replace_ws(mut entry.ws, .None)
                 entry.phase = .Stopped
             }
@@ -1144,10 +2053,42 @@ pub fn domain_channels_poll(
         ch_replace_loops(mut state.loops, move after)
     }
 
-    // 4. Drive outbound turn hooks (`working` / `deliver` / `done`).
-    let pending_replies: Vec<(str, str)> = match try {
+    // 4. Advance all in-flight non-blocking outbound HTTP jobs first.
+    let in_flight = std.mem.take(mut state.active_outbound)
+    let still_active: Vec<ChAsyncOutboundJob> = []
+    for job in move in_flight {
+        if move ch_step_outbound_job(db, mut state, move job, now_ms, mut out_dirty) is .Some(rem) {
+            still_active.push(move rem)
+        }
+    }
+    for rem in move still_active {
+        state.active_outbound.push(move rem)
+    }
+
+    // 4b. Drain explicitly enqueued non-blocking turn hooks (`working` / `deliver` / `done`).
+    let q_working = std.mem.take(mut state.queued_working)
+    for i in 0..q_working.len() {
+        ch_start_async_working(db, mut state, q_working[i], now_ms, mut out_dirty)
+    }
+    let q_deliver = std.mem.take(mut state.queued_deliver)
+    for i in 0..q_deliver.len() {
+        let (rid, enq_ms) = q_deliver[i]
+        let retry_at = state.delivery_retry_after.get_view(rid) ?? 0i64
+        let eff_now = if now_ms > enq_ms { now_ms } else { enq_ms }
+        if eff_now >= retry_at {
+            ch_start_async_deliver(db, mut state, data_dir, rid, eff_now, mut out_dirty)
+        }
+    }
+    let q_done = std.mem.take(mut state.queued_done)
+    for i in 0..q_done.len() {
+        ch_start_async_done(db, mut state, q_done[i], now_ms, mut out_dirty)
+    }
+
+    // 4c. Poll DB for pending channel replies (`'stopped'`, `'failed'` — NOT `'error'`),
+    //     never backfilling historical `mirror = 0` replies and bounding retries cleanly.
+    let pending_replies: Vec<(str, str, i64, str)> = match try {
         let stmt = db.prepare(
-            "SELECT r.id, r.status
+            "SELECT r.id, r.status, r.updated_at, json_extract(u.data, '$.channel.channelId')
              FROM message r
              JOIN message u ON u.id = r.root_message_id
              WHERE r.author = 'agent'
@@ -1159,14 +2100,19 @@ pub fn domain_channels_poll(
                    WHERE d.channel_id = json_extract(u.data, '$.channel.channelId')
                      AND d.reply_message_id = r.id
                  ))
-                 OR r.status IN ('stopped', 'error')
+                 OR r.status IN ('stopped', 'failed')
                )
              ORDER BY r.seq ASC;",
         )?
         defer stmt.finalize_quiet()
-        let out: Vec<(str, str)> = []
+        let out: Vec<(str, str, i64, str)> = []
         while stmt.step()? is .Row {
-            out.push((stmt.column_text(0)?, stmt.column_text(1)?))
+            out.push((
+                stmt.column_text(0)?,
+                stmt.column_text(1)?,
+                stmt.column_i64(2),
+                stmt.column_text(3)?,
+            ))
         }
         out
     } {
@@ -1175,19 +2121,39 @@ pub fn domain_channels_poll(
     }
 
     for i in 0..pending_replies.len() {
-        let (rid, st) = pending_replies[i]
+        let (rid, st, r_updated_at, ch_id) = pending_replies[i]
         if st == "working" {
-            let _ = domain_channels_working(db, mut state, rid)
+            ch_start_async_working(db, mut state, rid, now_ms, mut out_dirty)
         } else if st == "done" {
-            let retry_at = state.delivery_retry_after.get_view(rid) ?? 0i64
-            if now_ms >= retry_at {
-                let _ = domain_channels_deliver(db, mut state, data_dir, rid, now_ms, mut out_dirty)
+            if !state.terminal_deliveries.contains(rid) {
+                let skip_unmirrored = match all_rows.get_view(ch_id) {
+                    .Some(ch_row) => !ch_row.enabled || !ch_row.mirror,
+                    .None => true,
+                }
+                if skip_unmirrored {
+                    state.terminal_deliveries.insert(rid.clone())
+                } else {
+                    let before_mirror = if !state.explicit_deliver_ids.contains(rid) {
+                        match try ch_get_mirror_since(db, ch_id) {
+                            .Ok(.Some(ms_at)) => r_updated_at < ms_at,
+                            _ => false,
+                        }
+                    } else { false }
+                    if before_mirror {
+                        state.terminal_deliveries.insert(rid.clone())
+                    } else {
+                        let retry_at = state.delivery_retry_after.get_view(rid) ?? 0i64
+                        if now_ms >= retry_at {
+                            ch_start_async_deliver(db, mut state, data_dir, rid, now_ms, mut out_dirty)
+                        }
+                    }
+                }
             }
             if state.typing_sent.contains(rid) {
-                let _ = domain_channels_done(db, mut state, rid)
+                ch_start_async_done(db, mut state, rid, now_ms, mut out_dirty)
             }
         } else if state.typing_sent.contains(rid) {
-            let _ = domain_channels_done(db, mut state, rid)
+            ch_start_async_done(db, mut state, rid, now_ms, mut out_dirty)
         }
     }
 }

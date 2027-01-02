@@ -204,6 +204,7 @@ test "real temp git worktree: late .env.local preserved with keepIgnoredFiles, r
             keep_ignored_files: true,
             delete_branch: false,
             branch: .Some("yuki/task-1"),
+            base: .None,
         }
         assert ws_safe_take_away_worktree(mut guard, busy_req, [], 15_000)? == .SkippedBusy
         // First holder's lock MUST still be held!
@@ -501,6 +502,7 @@ test "trailing-slash symlink bypass, root path, trailing-slash live_claims, and 
             keep_ignored_files: true,
             delete_branch: false,
             branch: .Some("yuki/task-1"),
+            base: .None,
         }
         assert ws_safe_take_away_worktree(mut guard, req, trailing_claim, 15_000)? == .AbortedReclaimed
 
@@ -557,6 +559,7 @@ test "absent project_path falls back cleanly in at-risk scan and worktree remova
             keep_ignored_files: false,
             delete_branch: true,
             branch: .Some("yuki/task-absent"),
+            base: .None,
         }
         assert ws_safe_take_away_worktree(mut guard, req, [], 15_000)? == .Removed { branch_deleted: false }
         assert !std.sys.Fs.exists(wt)?
@@ -660,6 +663,7 @@ test "pre-delete live re-check aborts on mid-status replacement, mid-status recl
             keep_ignored_files: false,
             delete_branch: false,
             branch: .Some("yuki/task-reclaim"),
+            base: .None,
         }
         let out1 = ws_safe_take_away_worktree_live(
             mut guard,
@@ -695,6 +699,7 @@ test "pre-delete live re-check aborts on mid-status replacement, mid-status recl
             keep_ignored_files: false,
             delete_branch: false,
             branch: .Some("yuki/task-replace"),
+            base: .None,
         }
         let out2 = ws_safe_take_away_worktree_live(
             mut guard,
@@ -726,6 +731,7 @@ test "pre-delete live re-check aborts on mid-status replacement, mid-status recl
             keep_ignored_files: false,
             delete_branch: false,
             branch: .Some("yuki/task-policy"),
+            base: .None,
         }
         let out3 = ws_safe_take_away_worktree_live(
             mut guard,
@@ -792,6 +798,7 @@ test "non-timeout pipe read failure and incomplete ignored listing fail closed" 
             keep_ignored_files: true,
             delete_branch: false,
             branch: .None,
+            base: .None,
         }
         assert ws_safe_take_away_worktree(mut guard, req, [], 15_000)? == .KeptUnreadable
         assert std.sys.Fs.exists(std.path.join(plain, "keep.txt"))?
@@ -829,7 +836,7 @@ test "worktree cleanup keeps dirty files after discard consent is revoked during
         let req = WsTakeRequest {
             task_id: "task", directory_id: "dir", worktree_path: wt.clone(),
             project_path: .Some(repo.clone()), expected_dir_identity: ws_directory_identity(wt),
-            discard_changes: true, keep_ignored_files: false, delete_branch: false, branch: .None,
+            discard_changes: true, keep_ignored_files: false, delete_branch: false, branch: .None, base: .None,
         }
         let guard = WsCleanupGuard.new()
         let calls: u64 = 0
@@ -877,5 +884,58 @@ test "git capture fails on EIO after partial stdout rather than accepting a trun
         }
         child.abort()
         assert saw_data && failed
+    }
+}
+
+test "#27 #5: ws_non_interactive_git_env inherits SSH/proxy/XDG/GH vars and strips only NOT_FOR_GIT" {
+    provide { std.sys.Host } {
+        let patch = std.sys.EnvPatch.new()
+            .set("SSH_AUTH_SOCK", "/tmp/test-ssh.sock")?
+            .set("HTTPS_PROXY", "http://127.0.0.1:7890")?
+            .set("XDG_CONFIG_HOME", "/tmp/test-xdg")?
+            .set("GIT_SSH_COMMAND", "ssh -i /tmp/id_test")?
+            .set("GH_TOKEN", "ghp_test_token")?
+            .set("GITHUB_TOKEN", "github_pat_test")?
+            .set("GIT_DIR", "/evil/git-dir")?
+            .set("GIT_WORK_TREE", "/evil/wt")?
+            .set("GIT_INDEX_FILE", "/evil/idx")?
+            .set("GIT_OBJECT_DIRECTORY", "/evil/obj")?
+            .set("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/evil/alt")?
+            .set("GIT_COMMON_DIR", "/evil/common")?
+            .set("GIT_PREFIX", "sub/")?
+            .set("GIT_CONFIG_PARAMETERS", "'core.bare=true'")?
+            .set("GIT_CONFIG_COUNT", "1")?
+            .set("YUKI_SUPERVISOR_TOKEN", "secret-sup")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let env = ws_non_interactive_git_env()
+            let has_ssh = false
+            let has_proxy = false
+            let has_xdg = false
+            let has_ssh_cmd = false
+            let has_gh = false
+            let has_github = false
+            let has_prompt = false
+            for i in 0..env.len() {
+                let e = env[i]
+                if e == "SSH_AUTH_SOCK=/tmp/test-ssh.sock" { has_ssh = true }
+                if e == "HTTPS_PROXY=http://127.0.0.1:7890" { has_proxy = true }
+                if e == "XDG_CONFIG_HOME=/tmp/test-xdg" { has_xdg = true }
+                if e == "GIT_SSH_COMMAND=ssh -i /tmp/id_test" { has_ssh_cmd = true }
+                if e == "GH_TOKEN=ghp_test_token" { has_gh = true }
+                if e == "GITHUB_TOKEN=github_pat_test" { has_github = true }
+                if e == "GIT_TERMINAL_PROMPT=0" { has_prompt = true }
+                assert !e.starts_with("GIT_DIR=")
+                assert !e.starts_with("GIT_WORK_TREE=")
+                assert !e.starts_with("GIT_INDEX_FILE=")
+                assert !e.starts_with("GIT_OBJECT_DIRECTORY=")
+                assert !e.starts_with("GIT_ALTERNATE_OBJECT_DIRECTORIES=")
+                assert !e.starts_with("GIT_COMMON_DIR=")
+                assert !e.starts_with("GIT_PREFIX=")
+                assert !e.starts_with("GIT_CONFIG_PARAMETERS=")
+                assert !e.starts_with("GIT_CONFIG_COUNT=")
+                assert !e.starts_with("YUKI_SUPERVISOR_TOKEN=")
+            }
+            assert has_ssh && has_proxy && has_xdg && has_ssh_cmd && has_gh && has_github && has_prompt
+        }
     }
 }

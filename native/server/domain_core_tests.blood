@@ -369,6 +369,7 @@ test "domain_agents: all 9 ops, 17-runtime catalog, resolveRuntime idempotency, 
         let _ = host_apply_migrations(db, host_embedded_migrations())?
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
         defer { let _ = host_api_shutdown_all(db, move rt) }
+        host_db_set_setting(db, "library.home", tmp.path(), 1000i64)?
         let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
 
         // Empty DB state target matches `STATE_TARGET_SECTIONS.agents = ["list", "deleted"]`.
@@ -466,8 +467,9 @@ test "domain_agents: all 9 ops, 17-runtime catalog, resolveRuntime idempotency, 
             db, mut rt, "agents", "library",
             "{\"machineId\":\"primary\",\"target\":\"mcp\"}", caller, 1011i64,
         ) else { assert false; return }
-        assert lib_mcp.contains("\"sequence\":1")
-        assert lib_mcp.contains("\"sections\":{\"list\":[]}")
+        assert lib_mcp.contains("\"sequence\":")
+        assert !lib_mcp.contains("\"sequence\":0")
+        assert lib_mcp.contains("\"sections\":{\"list\":[],\"unread\":")
 
         // 7. agents.runtimeAccount
         let .Some(.Ok { result_json: acct_json, .. }) = domain_agents_dispatch(
@@ -661,11 +663,11 @@ test "D01 domain_machines: machines.resources live sample, offline SSH degradati
         assert res_json.contains("\"totalBytes\":")
         assert res_json.contains("\"availableBytes\":")
         assert res_json.contains("\"pressure\":")
-        assert res_json.contains("\"sessionId\":\"sess-1\"")
-        assert res_json.contains("\"agentName\":\"Coder\"")
-        // Regression (#677 #6): SSH-machine session MUST NOT leak into primary machine resources!
+        // Regression (#30 #9 / #121 #4): dead `retired=0` DB rows without a live process and
+        // SSH-machine sessions MUST NOT leak into primary machine live resources!
+        assert !res_json.contains("\"sessionId\":\"sess-1\"")
         assert !res_json.contains("\"sessionId\":\"sess-ssh\"")
-        assert res_json.contains("\"totalLiveSessions\":1")
+        assert res_json.contains("\"totalLiveSessions\":0")
 
         // 2. Offline SSH machine degrades gracefully with `machine_offline` warning.
         match domain_machines_dispatch(
@@ -1195,7 +1197,7 @@ test "domain_projects: all 13 P0 ops, state target sections, PM 199 archive/dele
             db, mut rt, "projects", "update",
             "{\"projectId\":\"$p1_id\",\"archived\":true}", caller, 1021i64,
         ) else { assert false; return }
-        assert arch_rem is .Err { problem_code: .Some("remote_offline"), .. }
+        assert arch_rem is .Err { problem_code: .Some("machine_offline"), .. }
 
         // Verify populated `projects` state target shows `p1_id` in `list` and `p_empty_id` in `deleted`.
         let .Some(pop_snap) = domain_projects_project_state(db, rt, "projects", false, 1022i64) else {

@@ -34,6 +34,16 @@ pub const HOST_TIMER_UPGRADE_NS: u64 = 500_000_000u64
 pub const HOST_TIMER_USAGE_PRUNE_NS: u64 = 86_400_000_000_000u64
 pub const HOST_TIMER_LAYERFS_CKPT_NS: u64 = 60_000_000_000u64
 pub const HOST_TIMER_IDLE_RETIRE_NS: u64 = 5_000_000_000u64
+pub const HOST_TIMER_WS_CLEANUP_NS: u64 = 3_600_000_000_000u64
+pub const HOST_TIMER_BUG_REVIEW_NS: u64 = 30_000_000_000u64
+pub const HOST_TIMER_LEADER_OUTBOX_NS: u64 = 1_000_000_000u64
+pub const HOST_TIMER_TASKS_ARCHIVER_NS: u64 = 3_600_000_000_000u64
+pub const HOST_TIMER_REMOTE_SCHED_NS: u64 = 30_000_000_000u64
+pub const HOST_TIMER_ARTIFACTS_SWEEP_NS: u64 = 3_600_000_000_000u64
+pub const HOST_TIMER_PRIMARY_RES_NS: u64 = 15_000_000_000u64
+pub const HOST_TIMER_OAUTH_POLL_NS: u64 = 250_000_000u64
+pub const HOST_TIMER_MEMORY_FLUSH_NS: u64 = 5_000_000_000u64
+pub const HOST_TIMER_CONV_ARCHIVE_SWEEP_NS: u64 = 3_600_000_000_000u64
 
 /// Summary returned by `host_boot_run_startup_hooks` for observability and deterministic tests.
 pub struct HostBootHookReport {
@@ -97,6 +107,7 @@ pub fn host_boot_run_startup_hooks(
     mut out_dirty: Vec<str>,
 ) -> HostBootHookReport needs {
     SqliteFfi,
+    PtyFfi,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -178,6 +189,25 @@ pub fn host_boot_run_startup_hooks(
         out_dirty.push("inbox")
     }
 
+    // Automatic startup workspace cleanup, task archiver + 30d question prune, and artifact retention sweep.
+    let ws_evs = domain_workspace_run_auto_cleanup(db, mut rt, "startup", now_ms)
+    for ev in move ws_evs {
+        timers_push_dirty(mut out_dirty, ev.target)
+        out_events.push(move ev)
+    }
+    let arch_evs = domain_tasks_run_archiver(db, now_ms)
+    for ev in move arch_evs {
+        timers_push_dirty(mut out_dirty, ev.target)
+        out_events.push(move ev)
+    }
+    let art_swept = domain_artifacts_sweep(db, rt.subs.data_dir, now_ms)
+    if art_swept > 0u64 {
+        timers_push_dirty(mut out_dirty, "artifacts")
+    }
+    if domain_conv_sweep_expired_archived(db, mut rt, now_ms) > 0u64 {
+        timers_push_dirty(mut out_dirty, "conversations")
+    }
+
     HostBootHookReport {
         ssh_resumed,
         local_broker_reattached,
@@ -191,7 +221,9 @@ pub fn host_boot_run_startup_hooks(
     }
 }
 
-/// Monotonic deadline table and channel connector runtime owned by the host boot event loop.
+/// Monotonic deadline table owned by the host boot event loop.
+/// Channel connector runtime lives on `rt.subs.channels`; `channels` here is retained only for
+/// legacy test injection and migrated into `rt.subs.channels` on the first tick.
 pub struct HostBootTimers {
     pub next_places_ns: u64
     pub next_delivery_ns: u64
@@ -203,7 +235,17 @@ pub struct HostBootTimers {
     pub next_usage_prune_ns: u64
     pub next_layerfs_ckpt_ns: u64
     pub next_idle_retire_ns: u64
-    pub channels: Option<ChannelRuntimeState>
+    pub next_ws_cleanup_ns: u64 = 0u64
+    pub next_bug_review_ns: u64 = 0u64
+    pub next_leader_outbox_ns: u64 = 0u64
+    pub next_tasks_archiver_ns: u64 = 0u64
+    pub next_remote_sched_ns: u64 = 0u64
+    pub next_artifacts_sweep_ns: u64 = 0u64
+    pub next_primary_res_ns: u64 = 0u64
+    pub next_oauth_poll_ns: u64 = 0u64
+    pub next_memory_flush_ns: u64 = 0u64
+    pub next_conv_archive_sweep_ns: u64 = 0u64
+    pub channels: Option<ChannelRuntimeState> = .None
 }
 
 pub fn HostBootTimers.new(now_ns: u64) -> HostBootTimers {
@@ -218,6 +260,16 @@ pub fn HostBootTimers.new(now_ns: u64) -> HostBootTimers {
         next_usage_prune_ns: now_ns + HOST_TIMER_USAGE_PRUNE_NS,
         next_layerfs_ckpt_ns: now_ns + HOST_TIMER_LAYERFS_CKPT_NS,
         next_idle_retire_ns: now_ns + HOST_TIMER_IDLE_RETIRE_NS,
+        next_ws_cleanup_ns: now_ns + HOST_TIMER_WS_CLEANUP_NS,
+        next_bug_review_ns: now_ns + HOST_TIMER_BUG_REVIEW_NS,
+        next_leader_outbox_ns: now_ns + HOST_TIMER_LEADER_OUTBOX_NS,
+        next_tasks_archiver_ns: now_ns + HOST_TIMER_TASKS_ARCHIVER_NS,
+        next_remote_sched_ns: now_ns + HOST_TIMER_REMOTE_SCHED_NS,
+        next_artifacts_sweep_ns: now_ns + HOST_TIMER_ARTIFACTS_SWEEP_NS,
+        next_primary_res_ns: now_ns + HOST_TIMER_PRIMARY_RES_NS,
+        next_oauth_poll_ns: now_ns + HOST_TIMER_OAUTH_POLL_NS,
+        next_memory_flush_ns: now_ns + HOST_TIMER_MEMORY_FLUSH_NS,
+        next_conv_archive_sweep_ns: now_ns + HOST_TIMER_CONV_ARCHIVE_SWEEP_NS,
         channels: .None,
     }
 }
@@ -227,6 +279,7 @@ pub struct HostBootTickReport {
     pub exit_for_upgrade: bool
     pub ops_changed: bool
     pub browser_settled: Vec<DomainBrowserSettledReply>
+    pub plugin_settled: Vec<DomainPluginSettledReply> = []
     pub channel_replies_queued: u64
     pub idle_retired: u64
     pub usage_pruned: i64
@@ -252,11 +305,38 @@ priv fn timers_has_enabled_channels(db: SqliteDb) -> bool needs { SqliteFfi } {
     }
 }
 
-priv fn timers_channel_endpoints() -> ChannelEndpoints needs { std.sys.Env } {
-    match std.sys.Env.var("YUKI_CHANNELS_SYNC_BASE_URL") {
-        .Some(base) if !base.trim().is_empty() => ChannelEndpoints.for_loopback(base.trim()),
-        _ => ChannelEndpoints.production(),
+priv fn timers_has_leader_outbox(db: SqliteDb) -> bool needs { SqliteFfi } {
+    if !host_sql_has_table(db, "leader_outbox") {
+        return false
     }
+    match try {
+        let s = db.prepare("SELECT 1 FROM leader_outbox LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+/// Computes the exact remaining wait (in ns) until the earliest due periodic timer,
+/// bounded to `[0, 1_000_000_000]` so an idle host sleeps instead of waking at 10 Hz (`#156` #2).
+pub fn host_boot_timers_next_wait_ns(
+    timers: HostBootTimers,
+    rt: HostRuntimeState,
+    now_ns: u64,
+) -> u64 {
+    let earliest: u64 = now_ns + 1_000_000_000u64
+    if timers.next_places_ns < earliest { earliest = timers.next_places_ns }
+    if timers.next_channels_ns < earliest { earliest = timers.next_channels_ns }
+    if timers.next_upgrade_ns < earliest { earliest = timers.next_upgrade_ns }
+    if timers.next_leader_outbox_ns < earliest { earliest = timers.next_leader_outbox_ns }
+    if timers.next_browser_ns < earliest { earliest = timers.next_browser_ns }
+    if timers.next_swarms_ns < earliest { earliest = timers.next_swarms_ns }
+    if timers.next_idle_retire_ns < earliest && !rt.sessions.is_empty() { earliest = timers.next_idle_retire_ns }
+    if timers.next_oauth_poll_ns < earliest && !rt.subs.oauth_listeners.is_empty() { earliest = timers.next_oauth_poll_ns }
+    if timers.next_memory_flush_ns < earliest { earliest = timers.next_memory_flush_ns }
+    if earliest <= now_ns { 0u64 } else { earliest - now_ns }
 }
 
 /// Retires any live idle sessions whose `SessionEngine.can_retire_idle(now_ms)` is `true`
@@ -303,6 +383,7 @@ pub fn host_boot_timers_tick(
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
+    std.sys.Poll,
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
@@ -319,10 +400,12 @@ pub fn host_boot_timers_tick(
         swarms_swept: 0u64,
     }
 
-    // 1. Async `places.clone` progress & completion poller.
+    // 1. Async `places.clone` progress & completion poller (2s when idle, 500ms while clones run).
     if now_ns >= timers.next_places_ns {
-        timers.next_places_ns = now_ns + HOST_TIMER_PLACES_NS
+        let had_events = out_events.len()
         domain_places_poll_clones(db, rt, now_ms, mut out_events, mut out_dirty)
+        let active_clones = out_events.len() > had_events
+        timers.next_places_ns = now_ns + (if active_clones { HOST_TIMER_PLACES_NS } else { 2_000_000_000u64 })
     }
 
     // 2. 30s PR delivery poller (`domain_workspace_poll_delivery`).
@@ -363,9 +446,13 @@ pub fn host_boot_timers_tick(
     }
     let _ = domain_swarms_sweep_expired_waiters(mut rt, now_ms)
 
-    // 5. 1s Browser pending-command timeout sweep + 45m idle tab sweep.
+    // 5. 1s Browser pending-command timeout sweep + idle tab/companion/SSH sweep (5s when no browser active).
     if now_ns >= timers.next_browser_ns {
-        timers.next_browser_ns = now_ns + HOST_TIMER_BROWSER_NS
+        let browser_busy = !rt.subs.browser.companion.is_empty()
+            || !rt.subs.browser.ssh_clients.is_empty()
+            || !rt.subs.browser.settled_replies.is_empty()
+            || rt.subs.browser.has_active_io()
+        timers.next_browser_ns = now_ns + (if browser_busy { HOST_TIMER_BROWSER_NS } else { 5_000_000_000u64 })
         let (settled, timeout_evs) = domain_browser_sweep_pending_cmds(db, mut rt, now_ms)
         for s in move settled {
             report.browser_settled.push(move s)
@@ -373,23 +460,35 @@ pub fn host_boot_timers_tick(
         for ev in move timeout_evs {
             out_events.push(move ev)
         }
-        let (reaped_tabs, idle_evs) = domain_browser_sweep_idle_tabs(db, now_ms)
-        if !reaped_tabs.is_empty() {
-            timers_push_dirty(mut out_dirty, "tasks")
-        }
-        for ev in move idle_evs {
-            out_events.push(move ev)
+        if browser_busy {
+            let (reaped_tabs, idle_evs) = domain_browser_tick_idle(db, mut rt, now_ms)
+            if !reaped_tabs.is_empty() {
+                timers_push_dirty(mut out_dirty, "tasks")
+            }
+            for ev in move idle_evs {
+                out_events.push(move ev)
+            }
         }
     }
 
     // 6. External chat channels non-blocking connector poll (`domain_channels_poll`),
-    //    appending newly admitted inbound `out_reply_ids` directly onto `rt.pending_replies`!
-    if now_ns >= timers.next_channels_ns {
-        timers.next_channels_ns = now_ns + HOST_TIMER_CHANNELS_NS
-        if timers.channels.is_some() || timers_has_enabled_channels(db) {
-            let ch_state = match move std.mem.replace(mut timers.channels, .None) {
+    //    owned persistently on `rt.subs.channels` and appending `out_reply_ids` to `rt.pending_replies`.
+    if timers.channels.is_some() {
+        let injected = std.mem.replace(mut timers.channels, .None)
+        if move std.mem.replace(mut rt.subs.channels, move injected) is .Some(old_ch) {
+            domain_channels_stop_all(move old_ch)
+        }
+    }
+    let ch_fast = match rt.subs.channels {
+        .Some(ch) => domain_channels_has_pending_io(ch),
+        .None => false,
+    }
+    if ch_fast || now_ns >= timers.next_channels_ns {
+        if rt.subs.channels.is_some() || timers_has_enabled_channels(db) {
+            timers.next_channels_ns = now_ns + HOST_TIMER_CHANNELS_NS
+            let ch_state = match move std.mem.replace(mut rt.subs.channels, .None) {
                 .Some(st) => move st,
-                .None => ChannelRuntimeState.new(timers_channel_endpoints()),
+                .None => ChannelRuntimeState.new(domain_channels_endpoints_from_env()),
             }
             let ch_replies: Vec<str> = []
             domain_channels_poll(
@@ -405,26 +504,39 @@ pub fn host_boot_timers_tick(
             for i in 0..ch_replies.len() {
                 rt.pending_replies.push(ch_replies[i].clone())
             }
-            let prev = std.mem.replace(mut timers.channels, .Some(move ch_state))
+            let prev = std.mem.replace(mut rt.subs.channels, .Some(move ch_state))
             if move prev is .Some(old_st) {
                 domain_channels_stop_all(move old_st)
             }
+        } else {
+            // No channels enabled: back off idle DB probe to 5s (`#156` #2).
+            timers.next_channels_ns = now_ns + 5_000_000_000u64
         }
     }
 
-    // 7. Isolated JS plugin host poll (`domain_plugins_poll`).
-    let ops_changed = domain_plugins_poll(db, mut rt, now_ms, mut out_events)
+    // 7. Isolated JS plugin host poll (`domain_plugins_poll_with_replies`) & async `"refined"` title jobs.
+    let ops_changed = domain_plugins_poll_with_replies(db, mut rt, now_ms, mut out_events, mut report.plugin_settled)
     if ops_changed {
         report.ops_changed = true
         timers_push_dirty(mut out_dirty, "plugins")
     }
+    if !rt.title_refines.is_empty() {
+        let tr_evs = domain_conv_poll_title_refines(db, mut rt, now_ms)
+        for ev in move tr_evs {
+            timers_push_dirty(mut out_dirty, ev.target)
+            out_events.push(move ev)
+        }
+    }
 
-    // 8. Non-blocking self-upgrade pipeline poll (`domain_upgrade_poll`).
+    // 8. Non-blocking self-upgrade pipeline poll (`domain_upgrade_poll`: 2s when idle, 500ms when active).
     if now_ns >= timers.next_upgrade_ns {
-        timers.next_upgrade_ns = now_ns + HOST_TIMER_UPGRADE_NS
+        let prev_evs = out_events.len()
+        let prev_dirty = out_dirty.len()
         if domain_upgrade_poll(db, mut rt, now_ms, mut out_events, mut out_dirty) {
             report.exit_for_upgrade = true
         }
+        let active_upg = report.exit_for_upgrade || out_events.len() > prev_evs || out_dirty.len() > prev_dirty
+        timers.next_upgrade_ns = now_ns + (if active_upg { HOST_TIMER_UPGRADE_NS } else { 2_000_000_000u64 })
     }
 
     // 9. Daily 90-day usage retention prune (`domain_usage_prune_old`).
@@ -448,17 +560,130 @@ pub fn host_boot_timers_tick(
         report.idle_retired = host_boot_retire_idle_sessions(db, mut rt, now_ms)
     }
 
+    // 12. 1s Global Leader outbox batch flush (`#37` #2; read-only guard skips `BEGIN IMMEDIATE` when empty, `#156` #2).
+    if now_ns >= timers.next_leader_outbox_ns {
+        timers.next_leader_outbox_ns = now_ns + HOST_TIMER_LEADER_OUTBOX_NS
+        if timers_has_leader_outbox(db) {
+            let lo_evs = domain_tasks_flush_leader_outbox(db, mut rt, false, now_ms)
+            for ev in move lo_evs {
+                timers_push_dirty(mut out_dirty, ev.target)
+                out_events.push(move ev)
+            }
+        }
+    }
+
+    // 13. 30s Bug Review 10m timeout sweep (`#37` #1).
+    if now_ns >= timers.next_bug_review_ns {
+        timers.next_bug_review_ns = now_ns + HOST_TIMER_BUG_REVIEW_NS
+        let br_evs = domain_tasks_sweep_bug_review_timeouts(db, mut rt, now_ms)
+        for ev in move br_evs {
+            timers_push_dirty(mut out_dirty, ev.target)
+            out_events.push(move ev)
+        }
+    }
+
+    // 14. 30s remote SSH schedule sync & run receipt pull (`#37` #10).
+    if now_ns >= timers.next_remote_sched_ns {
+        timers.next_remote_sched_ns = now_ns + HOST_TIMER_REMOTE_SCHED_NS
+        let rs_evs = domain_schedules_tick_remote(db, rt, now_ms)
+        for ev in move rs_evs {
+            timers_push_dirty(mut out_dirty, ev.target)
+            out_events.push(move ev)
+        }
+    }
+
+    // 15. 15s primary machine CPU baseline tick (`#37` #60).
+    if now_ns >= timers.next_primary_res_ns {
+        timers.next_primary_res_ns = now_ns + HOST_TIMER_PRIMARY_RES_NS
+        domain_machines_tick_primary_resources(rt, now_ms)
+    }
+
+    // 16. 250ms active MCP OAuth callback listener poll (`#40` Sec 3 / `#60` #1).
+    if !rt.subs.oauth_listeners.is_empty() && now_ns >= timers.next_oauth_poll_ns {
+        timers.next_oauth_poll_ns = now_ns + HOST_TIMER_OAUTH_POLL_NS
+        let _ = lib_mcp_oauth_poll_all(db, mut rt.subs.oauth_listeners, now_ms, mut out_events, mut out_dirty)
+    }
+
+    // 17. Hourly automatic workspace cleanup, task archiver + 30d question prune, and artifact/archive sweeps.
+    if now_ns >= timers.next_ws_cleanup_ns {
+        timers.next_ws_cleanup_ns = now_ns + HOST_TIMER_WS_CLEANUP_NS
+        let ws_evs = domain_workspace_run_auto_cleanup(db, mut rt, "hourly", now_ms)
+        for ev in move ws_evs {
+            timers_push_dirty(mut out_dirty, ev.target)
+            out_events.push(move ev)
+        }
+    }
+    if now_ns >= timers.next_tasks_archiver_ns {
+        timers.next_tasks_archiver_ns = now_ns + HOST_TIMER_TASKS_ARCHIVER_NS
+        let arch_evs = domain_tasks_run_archiver(db, now_ms)
+        for ev in move arch_evs {
+            timers_push_dirty(mut out_dirty, ev.target)
+            out_events.push(move ev)
+        }
+    }
+    if now_ns >= timers.next_artifacts_sweep_ns {
+        timers.next_artifacts_sweep_ns = now_ns + HOST_TIMER_ARTIFACTS_SWEEP_NS
+        if domain_artifacts_sweep(db, rt.subs.data_dir, now_ms) > 0u64 {
+            timers_push_dirty(mut out_dirty, "artifacts")
+        }
+    }
+    if now_ns >= timers.next_conv_archive_sweep_ns {
+        timers.next_conv_archive_sweep_ns = now_ns + HOST_TIMER_CONV_ARCHIVE_SWEEP_NS
+        if domain_conv_sweep_expired_archived(db, mut rt, now_ms) > 0u64 {
+            timers_push_dirty(mut out_dirty, "conversations")
+        }
+    }
+
     report
 }
 
-/// Flushes settled async browser-command reply frames (e.g. `browser_timeout`) to their waiting
-/// WebSocket connections immediately after `host_boot_timers_tick`.
-priv fn host_boot_deliver_browser_settled(
+/// 5s long-term memory flush tick (`#40` Sec 6 / `#60` #3), separated from `host_boot_timers_tick`
+/// so callers without `TlsFfi`/`std.sys.Dns` (such as swarm/timer unit tests) stay unaffected.
+/// Dirties `"conversations"` whenever queued entries flush or `leader.memory.{status,pending}` changes.
+pub fn host_boot_timers_tick_memory(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    mut timers: HostBootTimers,
+    now_ns: u64,
+    now_ms: i64,
+    mut out_dirty: Vec<str>,
+) needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    if now_ns >= timers.next_memory_flush_ns {
+        timers.next_memory_flush_ns = now_ns + HOST_TIMER_MEMORY_FLUSH_NS
+        let before_status: Option<str> = match try host_db_get_setting(db, "leader.memory.status") {
+            .Ok(.Some(r)) => .Some(r.value),
+            _ => .None,
+        }
+        let before_pending: Option<str> = match try host_db_get_setting(db, "leader.memory.pending") {
+            .Ok(.Some(r)) => .Some(r.value),
+            _ => .None,
+        }
+        let flushed: u64 = match try domain_memory_flush_longterm_tick(db, rt.subs.data_dir, .None, now_ms) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        let after_status: Option<str> = match try host_db_get_setting(db, "leader.memory.status") {
+            .Ok(.Some(r)) => .Some(r.value),
+            _ => .None,
+        }
+        let after_pending: Option<str> = match try host_db_get_setting(db, "leader.memory.pending") {
+            .Ok(.Some(r)) => .Some(r.value),
+            _ => .None,
+        }
+        if flushed > 0u64 || after_status != before_status || after_pending != before_pending {
+            timers_push_dirty(mut out_dirty, "conversations")
+        }
+    }
+}
+
+/// Flushes settled async WS reply frames `(conn_id, frame_json)` (browser commands, dynamic plugin RPCs,
+/// artifact DB watch waiters) directly to their waiting WebSocket connections.
+priv fn host_boot_deliver_settled_frames(
     db: SqliteDb,
     mut poll: std.sys.Poller,
     mut rt: HostRuntimeState,
     mut conns: Map<i32, HostHttpConn>,
-    settled: Vec<DomainBrowserSettledReply>,
+    settled: Vec<(u64, str)>,
     max_outbox: u64,
     now_ns: u64,
     wall_ms: i64,
@@ -474,8 +699,8 @@ priv fn host_boot_deliver_browser_settled(
             let queued = false
             if conn.mode == .WebSocket && conn.ws_negotiated && !conn.ws_closing {
                 for si in 0..settled.len() {
-                    if settled[si].conn_id == conn.conn_id {
-                        if !host_ws_queue_text(mut conn.outbox, settled[si].frame_json, max_outbox) {
+                    if settled[si].0 == conn.conn_id {
+                        if !host_ws_queue_text(mut conn.outbox, settled[si].1, max_outbox) {
                             keep = false
                             break
                         }
@@ -498,6 +723,23 @@ priv fn host_boot_deliver_browser_settled(
             }
         }
     }
+}
+
+/// Flushes settled async browser-command reply frames to their waiting WebSocket connections.
+priv fn host_boot_deliver_browser_settled(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    mut rt: HostRuntimeState,
+    mut conns: Map<i32, HostHttpConn>,
+    settled: Vec<DomainBrowserSettledReply>,
+    max_outbox: u64,
+    now_ns: u64,
+    wall_ms: i64,
+) needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+    if settled.is_empty() { return }
+    let pairs: Vec<(u64, str)> = Vec.with_capacity(settled.len())
+    for s in settled { pairs.push((s.conn_id, s.frame_json.clone())) }
+    host_boot_deliver_settled_frames(db, mut poll, mut rt, mut conns, pairs, max_outbox, now_ns, wall_ms)
 }
 
 /// Detaches all local broker-backed live sessions without aborting or stopping the detached
@@ -550,6 +792,13 @@ pub fn host_boot_graceful_shutdown(
     let _ = host_broker_detach_all(mut rt)
     let _ = domain_browser_shutdown(db, mut rt, now_ms)
     domain_plugins_shutdown(db, mut rt)
+    art_sharing_close(mut rt.subs.artifact_sharing)
+    lib_mcp_oauth_close_all(mut rt.subs.oauth_listeners)
+    if (try domain_relay_clear_devbox_tickets(db)) is .Err(_) { () }
+    match move std.mem.replace(mut rt.subs.channels, .None) {
+        .Some(ch_state) => domain_channels_stop_all(move ch_state),
+        .None => (),
+    }
     let HostBootTimers { channels, .. } = move timers
     match move channels {
         .Some(ch_state) => domain_channels_stop_all(move ch_state),

@@ -15,7 +15,9 @@ import {
   type BrowserHostArgs,
   type BrowserHostCommand,
   type BrowserHostCommandResult,
+  type BrowserProfileView,
   type BrowserProtocolError,
+  type BrowserTabState,
   type WorkspaceBrowserEvent,
 } from "@yuki/client-contracts";
 import { isRecord } from "@yuki/json";
@@ -47,6 +49,25 @@ export interface LocalHostEngineFactoryInput {
   readonly onEvent: (event: EngineEvent) => void;
 }
 
+/** Popup adoption event emitted when a page opens a child tab (`window.open` / `target="_blank"`). */
+export interface CompanionPopupEvent {
+  readonly kind: "popup";
+  readonly browserId: string;
+  readonly scope: string;
+  readonly mode: BrowserBackendMode;
+  readonly profile: BrowserProfileView;
+  readonly state: BrowserTabState;
+  readonly startedAt: number;
+}
+
+export type CompanionBrowserEvent = WorkspaceBrowserEvent | CompanionPopupEvent;
+
+export type CompanionBrowserCommand =
+  | Exclude<BrowserHostCommand, { readonly kind: "open" }>
+  | (Extract<BrowserHostCommand, { readonly kind: "open" }> & {
+      readonly workspaceRoot?: string;
+    });
+
 export interface BrowserHostCompanionOptions {
   /** Base data directory for managed Chromium profiles and isolated downloads. */
   readonly dataDir?: string;
@@ -56,6 +77,8 @@ export interface BrowserHostCompanionOptions {
   readonly defaultMode?: BrowserBackendMode;
   /** Optional loopback Chrome `--remote-debugging-port` used when probing/attaching. */
   readonly attachPort?: number;
+  /** Opt-in same-machine workspace uploads (enabled via `--allow-upload` for host/SSH companions only; desktop Scenario B keeps false). */
+  readonly allowUpload?: boolean;
   readonly maxTabsPerScope?: number;
   readonly maxTotalTabs?: number;
   readonly tabIdleTimeoutMs?: number;
@@ -65,7 +88,7 @@ export interface BrowserHostCompanionOptions {
   readonly platform?: "linux" | "darwin" | "win32";
   readonly arch?: string;
   readonly now?: () => number;
-  readonly onEvent?: (event: WorkspaceBrowserEvent) => void;
+  readonly onEvent?: (event: CompanionBrowserEvent) => void;
   /** Optional engine factory for deterministic tests. */
   readonly createLocalEngine?: (
     input: LocalHostEngineFactoryInput,
@@ -85,7 +108,9 @@ export interface BrowserHostCompanion {
   /** Probe local Chrome/Chromium availability and build the `browserHost.register` payload. */
   probeRegistration(): Promise<BrowserHostArgs["register"]>;
   /** Execute one reverse command sent by a remote Yuki host over `/ws` or Relay. */
-  handleCommand(command: BrowserHostCommand): Promise<BrowserHostCommandResult>;
+  handleCommand(
+    command: CompanionBrowserCommand,
+  ): Promise<BrowserHostCommandResult>;
   /** Tear down managed Chromium processes and release all resources (never kills attached Chrome). */
   dispose(): Promise<void>;
 }
@@ -110,7 +135,7 @@ export type CompanionOutboundFrame =
     }
   | {
       readonly type: "event";
-      readonly event: WorkspaceBrowserEvent;
+      readonly event: CompanionBrowserEvent;
     }
   | {
       readonly type: "fatal";
@@ -122,7 +147,7 @@ export type CompanionInboundFrame =
   | {
       readonly type: "command";
       readonly commandId: string;
-      readonly command: BrowserHostCommand;
+      readonly command: CompanionBrowserCommand;
     }
   | {
       readonly type: "shutdown";
@@ -173,7 +198,8 @@ export function createBrowserHostCompanion(
       ? options.attachPort
       : undefined;
 
-  const emitEvent = (event: WorkspaceBrowserEvent): void => {
+  const allowUpload = options.allowUpload === true;
+  const emitEvent = (event: CompanionBrowserEvent): void => {
     options.onEvent?.(event);
   };
 
@@ -181,7 +207,7 @@ export function createBrowserHostCompanion(
   const runner = createBrowserNodeRunner({
     dataDir,
     platform,
-    allowUpload: false,
+    allowUpload,
     defaultAttachPort: defaultAttachPort ?? DEFAULT_ATTACH_PORT,
     maxTabsPerScope: options.maxTabsPerScope ?? DEFAULT_MAX_TABS_PER_SCOPE,
     maxTotalTabs: options.maxTotalTabs ?? DEFAULT_MAX_TOTAL_TABS,
@@ -241,7 +267,15 @@ export function createBrowserHostCompanion(
       });
     },
     onPopupOpened: (opened): void => {
-      emitEvent({ kind: "state", state: opened.state });
+      emitEvent({
+        kind: "popup",
+        browserId: opened.browserId,
+        scope: opened.scope,
+        mode: opened.mode,
+        profile: opened.profile,
+        state: opened.state,
+        startedAt: opened.startedAt,
+      });
     },
     ...(createLocalEngine !== undefined
       ? {
@@ -306,7 +340,7 @@ export function createBrowserHostCompanion(
     },
 
     async handleCommand(
-      command: BrowserHostCommand,
+      command: CompanionBrowserCommand,
     ): Promise<BrowserHostCommandResult> {
       switch (command.kind) {
         case "probe": {
@@ -322,6 +356,12 @@ export function createBrowserHostCompanion(
             mode === "attach"
               ? (command.attachPort ?? defaultAttachPort ?? DEFAULT_ATTACH_PORT)
               : undefined;
+          const workspaceRoot =
+            allowUpload &&
+            command.workspaceRoot !== undefined &&
+            command.workspaceRoot.trim().length > 0
+              ? command.workspaceRoot.trim()
+              : undefined;
           const reply = await runner.open({
             scope: command.scope,
             ...(command.url !== undefined ? { url: command.url } : {}),
@@ -333,6 +373,7 @@ export function createBrowserHostCompanion(
             ...(command.viewport !== undefined
               ? { viewport: command.viewport }
               : {}),
+            ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
           });
           return { kind: "open", ...reply };
         }
@@ -428,6 +469,30 @@ function parseInboundFrame(line: string):
         type: "invalidCommand",
         commandId: parsed.commandId,
         error: command.error,
+      };
+    }
+    if (
+      command.value.kind === "open" &&
+      isRecord(parsed.command) &&
+      parsed.command.workspaceRoot !== undefined
+    ) {
+      if (
+        typeof parsed.command.workspaceRoot !== "string" ||
+        parsed.command.workspaceRoot.trim().length === 0
+      ) {
+        return {
+          type: "invalidCommand",
+          commandId: parsed.commandId,
+          error: "open.workspaceRoot must be a non-empty string",
+        };
+      }
+      return {
+        type: "command",
+        commandId: parsed.commandId,
+        command: {
+          ...command.value,
+          workspaceRoot: parsed.command.workspaceRoot.trim(),
+        },
       };
     }
     return {
@@ -553,11 +618,13 @@ export function parseCompanionCliArgs(argv: readonly string[]): {
   readonly attachPort?: number;
   readonly label?: string;
   readonly dataDir?: string;
+  readonly allowUpload?: boolean;
 } {
   let defaultMode: BrowserBackendMode | undefined = undefined;
   let attachPort: number | undefined = undefined;
   let label: string | undefined = undefined;
   let dataDir: string | undefined = undefined;
+  let allowUpload: boolean | undefined = undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? "";
@@ -591,6 +658,12 @@ export function parseCompanionCliArgs(argv: readonly string[]): {
       if (eq === -1) {
         i += 1;
       }
+    } else if (name === "--allow-upload") {
+      if (eq === -1 || val === "true" || val === "1") {
+        allowUpload = true;
+      } else if (val === "false" || val === "0") {
+        allowUpload = false;
+      }
     }
   }
 
@@ -599,6 +672,7 @@ export function parseCompanionCliArgs(argv: readonly string[]): {
     ...(attachPort !== undefined ? { attachPort } : {}),
     ...(label !== undefined ? { label } : {}),
     ...(dataDir !== undefined ? { dataDir } : {}),
+    ...(allowUpload !== undefined ? { allowUpload } : {}),
   };
 }
 

@@ -25,6 +25,7 @@ namespace yuki_server
 priv const HOST_PTY_WRITE_SLICE_BYTES: u64 = 1024
 priv const HOST_PTY_MAX_DRAIN_CHUNKS: u64 = 16
 priv const HOST_PTY_EXIT_DRAIN_NS: u64 = 150_000_000
+priv const HOST_PTY_EOF_EXIT_WAIT_NS: u64 = 2_000_000_000
 priv const HOST_MAX_OPEN_PTYS: u64 = 16
 priv const HOST_PTY_MAX_WRITE_BUF_BYTES: u64 = 1_048_576
 priv const HOST_PTY_FLUSH_BYTES: u64 = 16_384
@@ -41,12 +42,14 @@ priv struct HostLivePty {
     pty: PtySession
     write_buf: std.bytes.Bytes
     pending_out: std.bytes.Bytes
+    utf8_carry: std.bytes.Bytes
     last_flush_ns: Option<u64>
     cwd: str
     cols: u16
     rows: u16
     exited_code: Option<i32>
     exit_drain_deadline_ns: Option<u64>
+    eof_at_ns: Option<u64>
 }
 
 /// Owned in-process subsystem state embedded inside `HostRuntimeState`.
@@ -58,6 +61,13 @@ pub struct HostSubsystemsState {
     priv next_id: u64
     pub cleanup_lock: TaskCleanupLock
     pub swarms: SwarmRegistry
+    pub worker_msg_guard: DtWorkerMessageGuard
+    pub browser: DomainBrowserRuntime
+    pub channels: Option<ChannelRuntimeState>
+    pub artifact_sharing: ArtSharingManager
+    pub art_watches: ArtDbWatchRegistry
+    pub art_script_cache: ArtScriptCache = ArtScriptCache.new()
+    pub oauth_listeners: Vec<LibMcpOAuthListener>
     priv mem_db: Vec<SqliteDb>
     priv lib_db: Vec<SqliteDb>
     priv ext_db: Vec<SqliteDb>
@@ -94,6 +104,13 @@ pub fn HostSubsystemsState.new(
         next_id: 1,
         cleanup_lock: TaskCleanupLock.new(),
         swarms: SwarmRegistry.new(),
+        worker_msg_guard: DtWorkerMessageGuard.new(),
+        browser: DomainBrowserRuntime.new(),
+        channels: .None,
+        artifact_sharing: ArtSharingManager.new(data_dir),
+        art_watches: ArtDbWatchRegistry.new(),
+        art_script_cache: ArtScriptCache.new(),
+        oauth_listeners: [],
         mem_db: [],
         lib_db: [],
         ext_db: [],
@@ -485,14 +502,33 @@ priv fn subs_flush_pty_pending(
     mut entry: HostLivePty,
     now_ns: u64,
     at_ms: i64,
+    flush_all: bool,
     mut out: Vec<HostWireOutboundEvent>,
 ) {
     entry.last_flush_ns = .Some(now_ns)
-    if entry.pending_out.len() == 0 {
+    if entry.utf8_carry.len() == 0 && entry.pending_out.len() == 0 {
         return
     }
-    subs_emit_pty_data(entry.terminal_id, entry.pending_out.view_of(), at_ms, mut out)
-    entry.pending_out.clear()
+    let combined = std.bytes.Bytes.with_capacity(entry.utf8_carry.len() + entry.pending_out.len())
+    if entry.utf8_carry.len() > 0 {
+        combined.push_bytes(entry.utf8_carry.view_of())
+        entry.utf8_carry.clear()
+    }
+    if entry.pending_out.len() > 0 {
+        combined.push_bytes(entry.pending_out.view_of())
+        entry.pending_out.clear()
+    }
+    if flush_all {
+        subs_emit_pty_data(entry.terminal_id, combined.view_of(), at_ms, mut out)
+        return
+    }
+    let emit_len = host_utf8_complete_prefix_len(combined.view_of())
+    if emit_len > 0 {
+        subs_emit_pty_data(entry.terminal_id, combined.view_range(0, emit_len), at_ms, mut out)
+    }
+    if emit_len < combined.len() {
+        entry.utf8_carry.push_bytes(combined.view_range(emit_len, combined.len()))
+    }
 }
 
 /// Drains up to `HOST_PTY_MAX_DRAIN_CHUNKS` readable chunks into the coalescing buffer
@@ -536,7 +572,7 @@ priv fn subs_step_pty_io(
                 if n > 0 {
                     entry.pending_out.push_bytes(scratch.view_of())
                     if entry.pending_out.len() >= HOST_PTY_FLUSH_BYTES {
-                        subs_flush_pty_pending(mut entry, now_ns, at_ms, mut out)
+                        subs_flush_pty_pending(mut entry, now_ns, at_ms, false, mut out)
                     }
                 }
             },
@@ -564,12 +600,12 @@ priv fn subs_step_pty_io(
             },
         }
     }
-    if entry.pending_out.len() > 0 {
+    if entry.pending_out.len() > 0 || (hit_eof && entry.utf8_carry.len() > 0) {
         let should_flush = force_flush
             || hit_eof
             || domain_terminal_should_flush_ns(entry.pending_out.len(), entry.last_flush_ns, now_ns)
         if should_flush {
-            subs_flush_pty_pending(mut entry, now_ns, at_ms, mut out)
+            subs_flush_pty_pending(mut entry, now_ns, at_ms, hit_eof, mut out)
         }
     }
     hit_eof
@@ -636,12 +672,14 @@ priv fn subs_handle_terminal_open(
         pty: move pty,
         write_buf: std.bytes.Bytes.with_capacity(2048),
         pending_out: std.bytes.Bytes.with_capacity(4096),
+        utf8_carry: std.bytes.Bytes.with_capacity(4),
         last_flush_ns: .None,
         cwd: cwd.clone(),
         cols,
         rows,
         exited_code: .None,
         exit_drain_deadline_ns: .None,
+        eof_at_ns: .None,
     }
     let out_events: Vec<HostWireOutboundEvent> = []
     let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, false, mut out_events)
@@ -764,7 +802,7 @@ priv fn subs_handle_terminal_resize(
             break
         }
     }
-    subs_flush_pty_pending(mut entry, now_ns, now_ms, mut out_events)
+    subs_flush_pty_pending(mut entry, now_ns, now_ms, false, mut out_events)
 
     let res = try entry.pty.resize(cols, rows)
     match res {
@@ -804,6 +842,7 @@ priv fn subs_handle_terminal_close(
     // Keys that have not reached the program are dropped on close, not delivered (`set.ts` parity).
     entry.write_buf.clear()
     let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, true, mut out_events)
+    subs_flush_pty_pending(mut entry, std.sys.Clock.now(), now_ms, true, mut out_events)
     let obs = entry.exited_code
     let HostLivePty { pty, .. } = move entry
     let rep = pty.cancel_and_close()
@@ -839,20 +878,35 @@ pub fn host_subsystems_poll_ptys(
     let now_ns = std.sys.Clock.now()
     let active = std.mem.replace(mut subs.ptys, [])
     for entry in move active {
-        let eof = subs_step_pty_io(mut entry, now_ns, now_ms, false, mut out)
+        let eof = if entry.eof_at_ns.is_some() {
+            true
+        } else {
+            subs_step_pty_io(mut entry, now_ns, now_ms, false, mut out)
+        }
         if entry.exited_code.is_none() {
             if entry.pty.try_exit() is .Some(code) {
                 entry.exited_code = .Some(code)
                 entry.exit_drain_deadline_ns = .Some(now_ns + HOST_PTY_EXIT_DRAIN_NS)
             }
         }
+        if eof && entry.exited_code.is_none() && entry.eof_at_ns.is_none() {
+            // Allow up to 2s after master EOF for the child to exit cleanly so `try_exit()`
+            // observes its real exit status instead of `cancel_and_close()` killing it first.
+            entry.eof_at_ns = .Some(now_ns)
+            subs_flush_pty_pending(mut entry, now_ns, now_ms, true, mut out)
+        }
         // Postmortem 169: enforce 150ms post-exit drain deadline even under continuous background output.
         let deadline_hit = match entry.exit_drain_deadline_ns {
             .Some(dl) => now_ns >= dl,
             .None => false,
         }
-        if eof || deadline_hit {
-            subs_flush_pty_pending(mut entry, now_ns, now_ms, mut out)
+        let eof_wait_expired = match entry.eof_at_ns {
+            .Some(t) => now_ns >= t + HOST_PTY_EOF_EXIT_WAIT_NS,
+            .None => false,
+        }
+        let should_reap = (eof && (entry.exited_code.is_some() || eof_wait_expired)) || deadline_hit
+        if should_reap {
+            subs_flush_pty_pending(mut entry, now_ns, now_ms, true, mut out)
             let tid = entry.terminal_id.clone()
             let obs = entry.exited_code
             let HostLivePty { pty, .. } = move entry
@@ -1213,6 +1267,7 @@ priv fn subs_handle_pairing_revoke(
     }
     if device_revoked && device_id_opt is .Some(did) {
         host_subsystems_queue_revoked_device(mut subs, did)
+        if (try host_relay_queue_pending_revoke(db, did, "rev-$did-$now_ms", now_ms)) is .Err(_) { () }
     }
 
     let w = std.json.Writer.with_capacity(192)
@@ -1424,8 +1479,12 @@ pub fn host_subsystems_try_dispatch(
 /// checkpoints WAL (`TRUNCATE`), and closes ALL subsystem SQLite databases cleanly.
 pub fn host_subsystems_shutdown_all(
     move subs: HostSubsystemsState,
-) needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let HostSubsystemsState {
+        browser,
+        channels,
+        artifact_sharing,
+        oauth_listeners,
         mem_db,
         lib_db,
         ext_db,
@@ -1438,6 +1497,13 @@ pub fn host_subsystems_shutdown_all(
         ..
     } = move subs
 
+    browser.dispose()
+    match move channels {
+        .Some(ch) => domain_channels_stop_all(move ch),
+        .None => (),
+    }
+    art_sharing_close(mut artifact_sharing)
+    lib_mcp_oauth_close_all(mut oauth_listeners)
     for job in move model_probes { model_probe_cleanup(move job) }
     for probe in move magpie_probes { probe.child.abort() }
     for probe in move quota_probes {

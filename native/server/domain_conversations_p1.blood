@@ -738,11 +738,86 @@ priv fn domain_conv_handle_set_settings(
     }
 }
 
+/// Soft-deletes expired archived conversations past `conversations.deleteAfterDays` (default 7,
+/// disabled when `"null"`), archives their inbox items, and closes their browser scopes.
+/// Called both on `conversations.setArchiveSettings` and from host boot/periodic timer sweeps.
+pub fn domain_conv_sweep_expired_archived(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let days_opt: Option<i64> = match try host_db_get_setting(db, "conversations.deleteAfterDays") {
+        .Ok(.Some(srow)) => {
+            let t = srow.value.trim()
+            if t == "null" {
+                .None
+            } else if t == "7" {
+                .Some(7i64)
+            } else if t == "30" {
+                .Some(30i64)
+            } else if t == "90" {
+                .Some(90i64)
+            } else {
+                .None
+            }
+        },
+        .Ok(.None) => .Some(7i64),
+        .Err(_) => .None,
+    }
+    let .Some(days) = days_opt else { return 0u64 }
+    let cutoff = now_ms - days * 86_400_000i64
+    let swept_ids: Vec<str> = match try {
+        db.exec("BEGIN IMMEDIATE;")?
+        errdefer { db.exec("ROLLBACK;") ?? () }
+        let ids: Vec<str> = []
+        let q = db.prepare(
+            "SELECT id FROM conversation
+             WHERE archived = 1 AND deleted_at IS NULL AND task_id IS NULL AND swarm_id IS NULL
+               AND COALESCE(archived_at, updated_at) <= ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM message m
+                 WHERE m.conversation_id = conversation.id AND m.author = 'agent'
+                   AND m.status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM agent_request r
+                 WHERE r.status IN ('queued', 'working')
+                   AND conversation.id IN (r.from_conversation_id, r.to_conversation_id)
+               );",
+        )?
+        defer q.finalize_quiet()
+        q.bind_i64(1, cutoff)?
+        while q.step()? is .Row {
+            ids.push(q.column_text(0)?)
+        }
+        for i in 0..ids.len() {
+            let upd = db.prepare("UPDATE conversation SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL;")?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, ids[i])?
+            let _ = upd.step()?
+        }
+        if !ids.is_empty() {
+            let _ = domain_inbox_archive_for_conversations(db, ids)?
+        }
+        db.exec("COMMIT;")?
+        ids
+    } {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    for i in 0..swept_ids.len() {
+        let _ = domain_browser_close_scope(db, mut rt, "conversation", swept_ids[i], "workspace_closed", now_ms)
+    }
+    swept_ids.len()
+}
+
 priv fn domain_conv_handle_set_archive_settings(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Some(field) = acp_json_opt_field(doc, "deleteAfterDays") else {
         return .Err {
             message: "Choose a chat retention period or null.",
@@ -765,31 +840,9 @@ priv fn domain_conv_handle_set_archive_settings(
         .Some(d) => "$d",
         .None => "null",
     }
-    let tx_res: Result<(), ServerError> = try {
+    let save_res: Result<(), ServerError> = try {
         db.exec("BEGIN IMMEDIATE;")?
         host_db_set_setting(db, "conversations.deleteAfterDays", val_str, now_ms)?
-        if days_opt is .Some(d) {
-            let cutoff = now_ms - d * 86_400_000i64
-            let sweep = db.prepare(
-                "UPDATE conversation SET deleted_at = ?1, updated_at = ?1
-                 WHERE archived = 1 AND deleted_at IS NULL AND task_id IS NULL AND swarm_id IS NULL
-                   AND COALESCE(archived_at, updated_at) <= ?2
-                   AND NOT EXISTS (
-                     SELECT 1 FROM message m
-                     WHERE m.conversation_id = conversation.id AND m.author = 'agent'
-                       AND m.status IN ('queued', 'working', 'waiting_for_input', 'stopping')
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM agent_request r
-                     WHERE r.status IN ('queued', 'working')
-                       AND conversation.id IN (r.from_conversation_id, r.to_conversation_id)
-                   );",
-            )?
-            defer sweep.finalize_quiet()
-            sweep.bind_i64(1, now_ms)?
-            sweep.bind_i64(2, cutoff)?
-            let _ = sweep.step()?
-        }
         db.exec("COMMIT;")?
         .Ok(())
     } catch {
@@ -798,9 +851,10 @@ priv fn domain_conv_handle_set_archive_settings(
             .Err(err)
         },
     }
-    if tx_res is .Err(err) {
+    if save_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    let swept = domain_conv_sweep_expired_archived(db, mut rt, now_ms)
     let result_json = "{\"settings\":{\"deleteAfterDays\":$val_str}}"
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent {
@@ -810,16 +864,30 @@ priv fn domain_conv_handle_set_archive_settings(
             at_ms: now_ms,
         },
     ]
+    if swept > 0u64 {
+        evs.push(HostWireOutboundEvent {
+            target: "archivedConversations",
+            name: "conversation:deleted",
+            data_json: "[]",
+            at_ms: now_ms,
+        })
+        evs.push(HostWireOutboundEvent {
+            target: "inbox",
+            name: "inbox:updated",
+            data_json: "[]",
+            at_ms: now_ms,
+        })
+    }
     .Ok { result_json, events: move evs }
 }
 
 priv fn domain_conv_handle_regenerate_name(
     db: SqliteDb,
-    _rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
-    conv_handle_regenerate_name(db, doc, now_ms)
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    conv_handle_regenerate_name(db, mut rt, doc, now_ms)
 }
 
 priv fn domain_conv_handle_try_title(
@@ -827,7 +895,7 @@ priv fn domain_conv_handle_try_title(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     conv_handle_try_title(db, mut rt, doc, now_ms)
 }
 
@@ -864,7 +932,7 @@ priv fn domain_conv_handle_suggest_reply(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     conv_handle_suggest_reply(db, mut rt, doc, now_ms)
 }
 
@@ -971,9 +1039,10 @@ priv fn domain_conv_search_scopes_for(
 
 priv fn domain_conv_handle_set_memory(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
     let enabled_opt = acp_json_opt_bool(doc, "enabled")
     let provider_opt = acp_json_opt_str(doc, "provider")
     if provider_opt is .Some(p) {
@@ -993,42 +1062,28 @@ priv fn domain_conv_handle_set_memory(
             }
         },
     }
-    let api_key_opt = acp_json_opt_str(doc, "apiKey")
-    let log_idx_opt = acp_json_opt_bool(doc, "logIndexEnabled")
-
-    let tx_res: Result<str, ServerError> = try {
-        db.exec("BEGIN IMMEDIATE;")?
-        if enabled_opt is .Some(en) {
-            host_db_set_setting(db, "memory.enabled", if en { "true" } else { "false" }, now_ms)?
-        }
-        if provider_opt is .Some(p) {
-            host_db_set_setting(db, "memory.provider", std.json.encode<str>(p), now_ms)?
-        }
-        if agent_present {
-            match agent_val {
-                .Some(a) => host_db_set_setting(db, "memory.agentId", std.json.encode<str>(a), now_ms)?,
-                .None => { let _ = host_db_delete_setting(db, "memory.agentId")? },
+    let api_key_present = acp_json_opt_field(doc, "apiKey").is_some()
+    let api_key_val: Option<str> = match acp_json_opt_field(doc, "apiKey") {
+        .None => .None,
+        .Some(f) => if acp_json_kind_or_null(f) == .Null {
+            .None
+        } else {
+            match try f.as_str() {
+                .Ok(s) => if s.trim().is_empty() { .None } else { .Some(s.trim().clone()) },
+                .Err(_) => return .Err { message: "apiKey must be a string or null", problem_code: .Some("bad_args") },
             }
-        }
-        if api_key_opt is .Some(key) {
-            if key.trim().is_empty() {
-                let _ = host_db_delete_setting(db, "memory.apiKey")?
-            } else {
-                host_db_set_setting(db, "memory.apiKey", std.json.encode<str>(key.trim()), now_ms)?
-            }
-        }
-        if log_idx_opt is .Some(li) {
-            host_db_set_setting(db, "memory.logIndexEnabled", if li { "true" } else { "false" }, now_ms)?
-        }
-        db.exec("COMMIT;")?
-        .Ok(domain_conv_project_memory_settings_json(db)?)
-    } catch {
-        err => {
-            db.exec("ROLLBACK;") ?? ()
-            .Err(err)
         },
     }
-    match tx_res {
+    let log_idx_opt = acp_json_opt_bool(doc, "logIndexEnabled")
+    match domain_memory_configure(db, rt.subs.data_dir, MemSetConfigInput {
+        enabled: enabled_opt,
+        provider: provider_opt,
+        agent_id_present: agent_present,
+        agent_id: agent_val,
+        api_key_present,
+        api_key: api_key_val,
+        log_index_enabled: log_idx_opt,
+    }, now_ms) {
         .Ok(mem_json) => {
             let result_json = "{\"memory\":$mem_json}"
             let evs: Vec<HostWireOutboundEvent> = [
@@ -1041,7 +1096,7 @@ priv fn domain_conv_handle_set_memory(
             ]
             .Ok { result_json, events: move evs }
         },
-        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+        .Err((msg, code)) => .Err { message: msg, problem_code: .Some(code) },
     }
 }
 
@@ -1049,56 +1104,17 @@ priv fn domain_conv_handle_test_memory(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let provider = acp_json_opt_str(doc, "provider") ?? ""
     if provider != "mastra" && provider != "everos" && provider != "sqlite" {
         return .Err { message: "Unknown memory provider", problem_code: .Some("bad_args") }
     }
-    if provider == "sqlite" {
-        let mdb_path = std.path.join(rt.subs.data_dir, "memory.sqlite")
-        let ok_res: Result<bool, ServerError> = try {
-            let mdb = SqliteDb.open(mdb_path, 5000)?
-            defer mdb.close_quiet()
-            mem_init_schema(mdb)?
-            .Ok(true)
-        } catch {
-            err => .Err(err),
-        }
-        let ok = match ok_res {
-            .Ok(v) => v,
-            .Err(_) => false,
-        }
-        return .Ok { result_json: if ok { "{\"ok\":true}" } else { "{\"ok\":false}" }, events: [] }
-    }
-    if provider == "everos" {
-        let key_opt = acp_json_opt_str(doc, "apiKey")
-        let has_key = match key_opt {
-            .Some(k) if !k.trim().is_empty() => true,
-            _ => match try host_db_get_setting(db, "memory.apiKey") {
-                .Ok(.Some(r)) => !domain_conv_unquote_setting_str(r.value).is_empty(),
-                _ => false,
-            },
-        }
-        return .Ok { result_json: if has_key { "{\"ok\":true}" } else { "{\"ok\":false}" }, events: [] }
-    }
-    // mastra: verify agent exists
-    let aid_opt: Option<str> = match acp_json_opt_str(doc, "agentId") {
-        .Some(a) if !a.trim().is_empty() => .Some(a.trim().clone()),
-        _ => match try host_db_get_setting(db, "memory.agentId") {
-            .Ok(.Some(r)) => {
-                let v = domain_conv_unquote_setting_str(r.value)
-                if v.is_empty() { .None } else { .Some(v) }
-            },
-            _ => .None,
-        },
-    }
-    let ok = match aid_opt {
-        .Some(aid) => match try domain_conv_get_agent(db, aid) {
-            .Ok(a) => a.is_some(),
-            .Err(_) => false,
-        },
-        .None => false,
-    }
+    let agent_id_opt = acp_json_opt_str(doc, "agentId")
+    let api_key_opt = acp_json_opt_str(doc, "apiKey")
+    let ok = domain_memory_test_provider(
+        db, rt.subs.data_dir, provider, agent_id_opt, api_key_opt, .None, now_ms,
+    )
     .Ok { result_json: if ok { "{\"ok\":true}" } else { "{\"ok\":false}" }, events: [] }
 }
 
@@ -1106,9 +1122,10 @@ priv fn domain_conv_handle_read_memory(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
-    caller: CallerContext,
+    _caller: CallerContext,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let _ = rt.auth_required
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     if cid.is_empty() {
         return .Err { message: "conversations.readMemory requires conversationId", problem_code: .Some("invalid_args") }
@@ -1130,70 +1147,30 @@ priv fn domain_conv_handle_read_memory(
     let .Some(scope) = scope_opt else {
         return .Err { message: "Open a Leader chat.", problem_code: .Some("memory_scope") }
     }
-
-    let is_log = source_opt != .Some("long_term")
-    if is_log {
-        let log_enabled = match try host_db_get_setting(db, "memory.logIndexEnabled") {
-            .Ok(.Some(r)) => r.value.trim() != "false",
-            _ => true,
-        }
-        let rw = std.json.Writer.with_capacity(128)
-        rw.begin_object()
-        rw.field_str("scope", scope)
-        rw.field_bool("includeInactive", false)
-        rw.field_i64("sessionLimit", 20i64)
-        rw.end_object()
-        let text_out = std.bytes.Bytes.with_capacity(256)
-        if domain_memory_dispatch(db, mut rt, "memory", "readScope", rw.finish(), caller, now_ms) is .Some(.Ok { result_json: sc_json, .. }) {
-            let sb = host_str_bytes(sc_json)
-            let scur = std.json.Cursor.new(sb.view_of())
-            if (try scur.next_doc()) is .Ok(.Some(sdoc)) {
-                if acp_json_opt_field(sdoc, "entries") is .Some(efield) {
-                    let earr = efield
-                    loop {
-                        let .Some(el) = acp_json_next_elem(mut earr) else { break }
-                        let k = acp_json_opt_str(el, "key") ?? ""
-                        let v = acp_json_opt_str(el, "value") ?? ""
-                        if !k.is_empty() {
-                            if text_out.len() > 0u64 { text_out.push_byte('\n') }
-                            text_out.push_str("- ")
-                            text_out.push_str(k)
-                            text_out.push_str(": ")
-                            text_out.push_str(v)
-                        }
-                    }
-                }
+    // Ordinary non-main project chats only expose `log_index`, never `long_term`, when `source` is omitted.
+    let eff_source: Option<str> = match source_opt {
+        .Some(s) => .Some(s),
+        .None => if scope != "personal" {
+            let is_main = match try domain_conv_load_persisted(db, cid) {
+                .Ok(.Some(c)) => c.main,
+                _ => false,
             }
-        }
-        let w = std.json.Writer.with_capacity(128 + text_out.len())
-        w.begin_object()
-        w.field_str("provider", "sqlite")
-        w.field_bool("enabled", log_enabled)
-        w.field_str("text", text_out.into_str_lossy())
-        w.field_bool("hasMore", false)
-        w.end_object()
-        return .Ok { result_json: w.finish(), events: [] }
+            if is_main { .None } else { .Some("log_index") }
+        } else { .None },
     }
-
-    let enabled = match try host_db_get_setting(db, "memory.enabled") {
-        .Ok(.Some(r)) => r.value.trim() == "true",
-        _ => false,
-    }
-    let provider = match try host_db_get_setting(db, "memory.provider") {
-        .Ok(.Some(r)) => {
-            let p = domain_conv_unquote_setting_str(r.value)
-            if p == "everos" { "everos" } else { "mastra" }
+    match domain_memory_read_longterm(db, rt.subs.data_dir, scope, page, eff_source, .None, now_ms) {
+        .Ok(res) => {
+            let w = std.json.Writer.with_capacity(128 + res.text.len())
+            w.begin_object()
+            w.field_str("provider", res.provider)
+            w.field_bool("enabled", res.enabled)
+            w.field_str("text", res.text)
+            w.field_bool("hasMore", res.has_more)
+            w.end_object()
+            .Ok { result_json: w.finish(), events: [] }
         },
-        _ => "mastra",
+        .Err((msg, code)) => .Err { message: msg, problem_code: .Some(code) },
     }
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_object()
-    w.field_str("provider", provider)
-    w.field_bool("enabled", enabled)
-    w.field_str("text", "")
-    w.field_bool("hasMore", false)
-    w.end_object()
-    .Ok { result_json: w.finish(), events: [] }
 }
 
 priv fn domain_conv_handle_read_memory_events(

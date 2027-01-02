@@ -48,6 +48,7 @@ pub struct HostBrokerConnection {
     pub pending_events: Vec<DriverEvent>
     pub pending_mcp_writes: Vec<(str, str)> = []
     pub pending_mcp_closes: Vec<str> = []
+    pub last_attach_bridges: Vec<str> = []
     pub closed: bool
 }
 
@@ -58,6 +59,7 @@ pub struct HostLocalBrokerManager {
     pub base_root: str
     pub fingerprint: str
     pub broker_bin: Option<str>
+    pub sanitized_env: Option<Vec<str>> = .None
     pub legacy_gens: Vec<HostBrokerGenRecord>
     pub session_sockets: Map<str, str>
     pub last_drain_check_ms: i64
@@ -154,6 +156,7 @@ pub fn host_broker_ensure_initialized(mut mgr: HostLocalBrokerManager) needs { s
     mgr.fingerprint = host_broker_default_fingerprint(bin)
     mgr.enabled = bin.is_some()
     mgr.broker_bin = bin
+    mgr.sanitized_env = .Some(host_sanitized_child_env())
 }
 
 /// Returns the generation root `<base_root>/gen-<fp>`.
@@ -319,7 +322,7 @@ priv fn broker_cli_handle_notify(
         let title = acp_json_opt_str(params, "title") ?? ""
         let raw_payload = match acp_json_opt_field(params, "form") {
             .Some(fc) => ext_raw(fc),
-            .None => "{}",
+            .None => ext_raw(params),
         }
         events.push(DriverEvent {
             session_id: host_session_id.clone(),
@@ -429,6 +432,26 @@ pub fn host_broker_send_mcp_write(
     let _ = broker_cli_send_json(mut conn, w.finish())
 }
 
+/// Sends a host `mcp.claim` notification so the broker flushes buffered MCP requests for `bridge_ids`.
+pub fn host_broker_send_mcp_claim(
+    mut conn: HostBrokerConnection,
+    bridge_ids: Vec<str>,
+) {
+    if conn.closed || bridge_ids.is_empty() {
+        return
+    }
+    let w = std.json.Writer.with_capacity(128u64 + bridge_ids.len() * 48u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "mcp.claim")
+    w.key("params")
+    w.begin_object()
+    host_json_write_str_array(mut w, "bridgeIds", bridge_ids)
+    w.end_object()
+    w.end_object()
+    let _ = broker_cli_send_json(mut conn, w.finish())
+}
+
 /// Sends a `session.commitAck` notification over the broker connection.
 pub fn host_broker_send_commit_ack(
     mut conn: HostBrokerConnection,
@@ -458,16 +481,20 @@ pub fn host_broker_send_commit_ack(
     let _ = broker_cli_send_json(mut conn, w.finish())
 }
 
-/// Issues a synchronous framed JSON-RPC call over `HostBrokerConnection`, collecting any
-/// interleaved notifications (`session.record`, etc.) into `side_events`.
-pub fn host_broker_rpc_call(
+/// Incremental poll outcome for `host_broker_rpc_poll_step`, allowing callers (e.g. `session.start`)
+/// to service interleaved `mcp.write` preloads live without deadlocking.
+pub enum HostBrokerRpcStep {
+    Pending
+    Ok { raw: str }
+    Err { code: i64, message: str }
+}
+
+/// Sends a framed JSON-RPC request on `conn` and returns its allocated `req_id`.
+pub fn host_broker_rpc_send_request(
     mut conn: HostBrokerConnection,
     method: str,
     params_json: str,
-    host_session_id: str,
-    timeout_ms: u64,
-    mut side_events: Vec<DriverEvent>,
-) -> Result<str, (i64, str)> needs { std.sys.Clock } {
+) -> Result<i64, (i64, str)> {
     if conn.closed {
         return .Err((-1i64, "broker connection closed"))
     }
@@ -483,64 +510,105 @@ pub fn host_broker_rpc_call(
     if broker_cli_send_json(mut conn, w.finish()) is .Err(msg) {
         return .Err((-1i64, msg))
     }
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    .Ok(req_id)
+}
+
+/// Performs one bounded wait/decode step for an in-flight broker JSON-RPC request `req_id`.
+pub fn host_broker_rpc_poll_step(
+    mut conn: HostBrokerConnection,
+    req_id: i64,
+    method: str,
+    host_session_id: str,
+    mut side_events: Vec<DriverEvent>,
+    wait_ns: u64,
+) -> HostBrokerRpcStep needs { std.sys.Clock } {
     loop {
-        loop {
-            let dec = match try decode_wire_frame(conn.inbox, WIRE_MAX_PAYLOAD_BYTES) {
-                .Ok(d) => move d,
-                .Err(err) => {
-                    conn.closed = true
-                    return .Err((-1i64, "broker frame decode: ${err.format()}"))
-                },
-            }
-            match move dec {
-                .Incomplete => break,
-                .Ready { frame, consumed } => {
-                    conn.inbox.consume(consumed)
-                    if frame.kind != FRAME_TYPE_REGULAR && frame.kind != FRAME_TYPE_HANDSHAKE {
-                        continue
-                    }
-                    let cur = std.json.Cursor.new(frame.payload.view_of())
-                    let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else { continue }
-                    if acp_json_opt_str(doc, "method") is .Some(nmethod) && !nmethod.is_empty() {
-                        if acp_json_opt_field(doc, "params") is .Some(np) {
-                            broker_cli_handle_notify(mut conn, nmethod, np, host_session_id, mut side_events)
-                        }
-                        continue
-                    }
-                    if acp_json_opt_i64(doc, "id") == .Some(req_id) {
-                        if acp_json_opt_field(doc, "error") is .Some(ec) {
-                            let code = acp_json_opt_i64(ec, "code") ?? -32000i64
-                            let msg = acp_json_opt_str(ec, "message") ?? "broker RPC error"
-                            return .Err((code, msg))
-                        }
-                        let res_raw = match acp_json_opt_field(doc, "result") {
-                            .Some(rc) => ext_raw(rc),
-                            .None => "{}",
-                        }
-                        return .Ok(res_raw)
-                    }
-                },
-            }
-        }
-        broker_cli_flush_ack(mut conn)
-        if conn.closed { return .Err((-1i64, "broker closed during RPC")) }
-        let now = std.sys.Clock.now()
-        if now >= deadline {
-            return .Err((-32000i64, "broker RPC '$method' timed out"))
-        }
-        let rem = deadline - now
-        let wait_ns = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
-        match try conn.child.read_stdout_within(mut conn.inbox, wait_ns) {
-            .Ok(0u64) => {
-                conn.closed = true
-                return .Err((-1i64, "broker disconnected during '$method'"))
-            },
-            .Ok(_) => continue,
-            .Err(std.sys.IoError { kind: .TimedOut, .. }) => continue,
+        let dec = match try decode_wire_frame(conn.inbox, WIRE_MAX_PAYLOAD_BYTES) {
+            .Ok(d) => move d,
             .Err(err) => {
                 conn.closed = true
-                return .Err((-1i64, "broker read error during '$method': ${err.kind.message()}"))
+                return .Err { code: -1i64, message: "broker frame decode: ${err.format()}" }
+            },
+        }
+        match move dec {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                conn.inbox.consume(consumed)
+                if frame.kind != FRAME_TYPE_REGULAR && frame.kind != FRAME_TYPE_HANDSHAKE {
+                    continue
+                }
+                let cur = std.json.Cursor.new(frame.payload.view_of())
+                let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else { continue }
+                if acp_json_opt_str(doc, "method") is .Some(nmethod) && !nmethod.is_empty() {
+                    if acp_json_opt_field(doc, "params") is .Some(np) {
+                        broker_cli_handle_notify(mut conn, nmethod, np, host_session_id, mut side_events)
+                    }
+                    continue
+                }
+                if acp_json_opt_i64(doc, "id") == .Some(req_id) {
+                    if acp_json_opt_field(doc, "error") is .Some(ec) {
+                        let code = acp_json_opt_i64(ec, "code") ?? -32000i64
+                        let msg = acp_json_opt_str(ec, "message") ?? "broker RPC error"
+                        return .Err { code, message: msg }
+                    }
+                    let res_raw = match acp_json_opt_field(doc, "result") {
+                        .Some(rc) => ext_raw(rc),
+                        .None => "{}",
+                    }
+                    return .Ok { raw: res_raw }
+                }
+            },
+        }
+    }
+    broker_cli_flush_ack(mut conn)
+    if conn.closed { return .Err { code: -1i64, message: "broker closed during RPC" } }
+    if !conn.pending_mcp_writes.is_empty() || !conn.pending_mcp_closes.is_empty() {
+        return .Pending
+    }
+    match try conn.child.read_stdout_within(mut conn.inbox, wait_ns) {
+        .Ok(0u64) => {
+            conn.closed = true
+            .Err { code: -1i64, message: "broker disconnected during '$method'" }
+        },
+        .Ok(_) => .Pending,
+        .Err(std.sys.IoError { kind: .TimedOut, .. }) => .Pending,
+        .Err(err) => {
+            conn.closed = true
+            .Err { code: -1i64, message: "broker read error during '$method': ${err.kind.message()}" }
+        },
+    }
+}
+
+/// Issues a synchronous framed JSON-RPC call over `HostBrokerConnection`, collecting any
+/// interleaved notifications (`session.record`, etc.) into `side_events`.
+pub fn host_broker_rpc_call(
+    mut conn: HostBrokerConnection,
+    method: str,
+    params_json: str,
+    host_session_id: str,
+    timeout_ms: u64,
+    mut side_events: Vec<DriverEvent>,
+) -> Result<str, (i64, str)> needs { std.sys.Clock } {
+    let req_id = match host_broker_rpc_send_request(mut conn, method, params_json) {
+        .Ok(id) => id,
+        .Err(e) => return .Err(e),
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let now = std.sys.Clock.now()
+        let wait_ns = if now >= deadline {
+            0u64
+        } else {
+            let rem = deadline - now
+            if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+        }
+        match host_broker_rpc_poll_step(mut conn, req_id, method, host_session_id, mut side_events, wait_ns) {
+            .Ok { raw } => return .Ok(raw),
+            .Err { code, message } => return .Err((code, message)),
+            .Pending => {
+                if std.sys.Clock.now() >= deadline {
+                    return .Err((-32000i64, "broker RPC '$method' timed out"))
+                }
             },
         }
     }
@@ -555,7 +623,10 @@ pub fn host_broker_poll_events(
     if conn.closed {
         return out
     }
-    for _ in 0..8 {
+    for _ in 0..64 {
+        if conn.inbox.len() >= 2_097_152u64 {
+            break
+        }
         match try conn.child.read_stdout_within(mut conn.inbox, 0u64) {
             .Ok(0u64) => { conn.closed = true; break },
             .Ok(_) => continue,
@@ -594,6 +665,7 @@ pub fn host_broker_connect_socket(
     socket_path: str,
     expected_fp: Option<str>,
     timeout_ms: u64,
+    env_opt: Option<Vec<str>> = .None,
 ) -> Result<HostBrokerConnection, str> needs { std.sys.Process, std.sys.Clock } {
     if broker_bin.is_empty() || socket_path.is_empty() {
         return .Err("missing broker binary or socket path")
@@ -603,6 +675,9 @@ pub fn host_broker_connect_socket(
     std.sys.arg(mut cmd, "--stdio-bridge")
     std.sys.arg(mut cmd, socket_path)
     std.sys.arg(mut cmd, "--raw")
+    if env_opt is .Some(env_pairs) {
+        cmd.env = .Some(env_pairs.clone())
+    }
     let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe,
         stdout: .Capture,
@@ -654,11 +729,14 @@ pub fn host_broker_connect_socket(
     }
     let hb = host_str_bytes(raw_hello)
     let hcur = std.json.Cursor.new(hb.view_of())
+    let had_sessions_field = false
     if (try hcur.next_doc()) is .Ok(.Some(hdoc)) {
         conn.conn_gen = acp_json_opt_u64(hdoc, "connGen") ?? 1u64
         conn.broker_pid = (acp_json_opt_u64(hdoc, "pid") ?? 0u64).to_u32()
         if acp_json_opt_str(hdoc, "fingerprint") is .Some(rfp) && !rfp.is_empty() {
             conn.fingerprint = rfp
+        } else if acp_json_opt_str(hdoc, "sha256") is .Some(rsha) && !rsha.is_empty() {
+            conn.fingerprint = rsha
         }
         if acp_json_opt_field(hdoc, "capabilities") is .Some(carr) {
             let it = carr
@@ -668,11 +746,30 @@ pub fn host_broker_connect_socket(
             }
         }
         if acp_json_opt_field(hdoc, "sessions") is .Some(sarr) {
+            had_sessions_field = true
             let it = sarr
             loop {
                 let .Some(el) = acp_json_next_elem(mut it) else { break }
                 let sid = acp_json_opt_str(el, "sessionId") ?? ""
                 if !sid.is_empty() { conn.initial_sessions.push(sid) }
+            }
+        }
+    }
+    // `broker_hello_result_json` omits `sessions`; query `daemon.status` for initial session routing (`#39` #23c).
+    if !had_sessions_field {
+        let st_side: Vec<DriverEvent> = []
+        if host_broker_rpc_call(mut conn, "daemon.status", "{}", "", 1_500u64, mut st_side) is .Ok(raw_st) {
+            let sb = host_str_bytes(raw_st)
+            let scur = std.json.Cursor.new(sb.view_of())
+            if (try scur.next_doc()) is .Ok(.Some(sdoc)) {
+                if acp_json_opt_field(sdoc, "sessions") is .Some(sarr) {
+                    let it = sarr
+                    loop {
+                        let .Some(el) = acp_json_next_elem(mut it) else { break }
+                        let sid = acp_json_opt_str(el, "sessionId") ?? acp_json_opt_str(el, "nativeId") ?? ""
+                        if !sid.is_empty() { conn.initial_sessions.push(sid) }
+                    }
+                }
             }
         }
     }
@@ -697,17 +794,90 @@ pub fn host_broker_daemon_stop_if_idle(mut conn: HostBrokerConnection) -> Result
     }
 }
 
-/// Starts a new ACP session inside the detached local `yuki-server broker`.
-pub fn host_broker_session_start(
-    mut conn: HostBrokerConnection,
+/// Encodes catalog `LibDomMcpSessionSpec` entries into `options.mcpServers` JSON matching
+/// `broker_parse_mcp_server_specs` (`{name, type:"http", url, headers:{...}}` or `{name, command, args, env:{...}}`).
+pub fn host_encode_broker_mcp_servers_json(specs: Vec<LibDomMcpSessionSpec>) -> str {
+    let w = std.json.Writer.with_capacity(128u64 + specs.len() * 128u64)
+    w.begin_array()
+    for i in 0..specs.len() {
+        let s = specs[i]
+        if s.name.is_empty() { continue }
+        let is_http = s.transport != "stdio"
+        if is_http {
+            let .Some(u) = s.url else { continue }
+            if u.is_empty() { continue }
+            w.begin_object()
+            w.field_str("name", s.name)
+            w.field_str("type", "http")
+            w.field_str("url", u)
+            if !s.headers.is_empty() {
+                w.key("headers")
+                w.begin_object()
+                for hi in 0..s.headers.len() {
+                    w.field_str(s.headers[hi].0, s.headers[hi].1)
+                }
+                w.end_object()
+            }
+            w.end_object()
+        } else {
+            let .Some(cmd) = s.command else { continue }
+            if cmd.is_empty() { continue }
+            w.begin_object()
+            w.field_str("name", s.name)
+            w.field_str("command", cmd)
+            host_json_write_str_array(mut w, "args", s.args)
+            if !s.env.is_empty() {
+                w.key("env")
+                w.begin_object()
+                for ei in 0..s.env.len() {
+                    w.field_str(s.env[ei].0, s.env[ei].1)
+                }
+                w.end_object()
+            }
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Converts catalog `LibDomMcpSessionSpec` entries to `BrokerMcpServerSpec` for direct ACP encoding.
+pub fn host_catalog_mcp_to_broker_specs(specs: Vec<LibDomMcpSessionSpec>) -> Vec<BrokerMcpServerSpec> {
+    let out: Vec<BrokerMcpServerSpec> = []
+    for i in 0..specs.len() {
+        let s = specs[i]
+        if s.name.is_empty() { continue }
+        let is_http = s.transport != "stdio"
+        let env_map: Map<str, str> = Map.new()
+        for ei in 0..s.env.len() { env_map.insert(s.env[ei].0.clone(), s.env[ei].1.clone()) }
+        let hdr_map: Map<str, str> = Map.new()
+        for hi in 0..s.headers.len() { hdr_map.insert(s.headers[hi].0.clone(), s.headers[hi].1.clone()) }
+        let cmd_str = match s.command { .Some(c) => c.clone(), .None => "" }
+        let url_str = match s.url { .Some(u) => u.clone(), .None => "" }
+        out.push(BrokerMcpServerSpec {
+            name: s.name.clone(),
+            is_http,
+            command: cmd_str,
+            args: s.args.clone(),
+            url: url_str,
+            env: env_map,
+            headers: hdr_map,
+        })
+    }
+    out
+}
+
+/// Encodes `session.start` JSON-RPC params including `options.appendSystemPrompt`,
+/// `options.openOptions` (JSON string per `broker_rpc_session_start`), and `options.mcpServers`.
+pub fn host_broker_session_start_encode_params(
     req: DriverOpenRequest,
     program: str,
     args: Vec<str>,
     profile_id: Option<str>,
     purpose_str: str,
     mcp_bridges: Vec<(str, str)>,
-    mut side_events: Vec<DriverEvent>,
-) -> Result<(str, DriverCapabilities), str> needs { std.sys.Clock } {
+    catalog_mcp_servers: Vec<LibDomMcpSessionSpec> = [],
+) -> str {
     let w = std.json.Writer.with_capacity(512)
     w.begin_object()
     w.field_str("hostId", req.host_id)
@@ -729,6 +899,20 @@ pub fn host_broker_session_start(
     w.field_str("cwd", req.cwd)
     if req.model is .Some(m) && !m.is_empty() { w.field_str("model", m) }
     if req.effort is .Some(ef) && !ef.is_empty() { w.field_str("effort", ef) }
+    if req.append_system_prompt is .Some(sp) && !sp.is_empty() {
+        w.field_str("appendSystemPrompt", sp)
+    }
+    if !req.open_options.trim().is_empty()
+        && acp_json_kind_or_null(std.json.Cursor.new(req.open_options)) == .Object
+    {
+        w.field_str("openOptions", req.open_options)
+    }
+    if !catalog_mcp_servers.is_empty() {
+        let encoded = host_encode_broker_mcp_servers_json(catalog_mcp_servers)
+        if encoded != "[]" {
+            w.field_raw("mcpServers", encoded) ?? ()
+        }
+    }
     if req.restricted { w.field_bool("restricted", true) }
     if !req.additional_directories.is_empty() {
         w.key("additionalDirectories")
@@ -760,11 +944,11 @@ pub fn host_broker_session_start(
     }
     w.end_object()
     w.end_object()
+    w.finish()
+}
 
-    let raw = match host_broker_rpc_call(mut conn, "session.start", w.finish(), req.host_id, 15_000u64, mut side_events) {
-        .Ok(r) => r,
-        .Err((_, msg)) => return .Err(msg),
-    }
+/// Parses a broker `session.start` result JSON into `(native_id, capabilities)`.
+pub fn host_broker_session_start_parse_response(raw: str) -> Result<(str, DriverCapabilities), str> {
     let b = host_str_bytes(raw)
     let cur = std.json.Cursor.new(b.view_of())
     let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else {
@@ -776,8 +960,23 @@ pub fn host_broker_session_start(
     .Ok((native_id, caps))
 }
 
+/// Extracts `bridges[].bridgeId` from a `session.attach` result JSON.
+pub fn host_broker_parse_attach_bridges(doc: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    if acp_json_opt_field(doc, "bridges") is .Some(barr) {
+        let it = barr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            let bid = acp_json_opt_str(el, "bridgeId") ?? ""
+            if !bid.is_empty() { out.push(bid) }
+        }
+    }
+    out
+}
+
 /// Attaches to an existing session on a detached broker with `expectedLaunch` verification
-/// and `BrokerRing` replay starting strictly after `after_seq`.
+/// and `BrokerRing` replay starting strictly after `after_seq`, recording returned `bridges`
+/// into `conn.last_attach_bridges` for immediate `mcp.claim` follow-up.
 pub fn host_broker_session_attach(
     mut conn: HostBrokerConnection,
     native_id: str,
@@ -818,6 +1017,7 @@ pub fn host_broker_session_attach(
     let to_seq = acp_json_opt_i64(doc, "toSeq") ?? after_seq
     let dead = acp_json_bool_or(doc, "dead", false)
     let running = acp_json_bool_or(doc, "running", false)
+    conn.last_attach_bridges = host_broker_parse_attach_bridges(doc)
     .Ok((caps, to_seq, dead, running))
 }
 
@@ -859,6 +1059,58 @@ priv fn host_broker_control_rpc(
     host_broker_rpc_call(mut conn, "session.control", w.finish(), req.host_id, timeout_ms, mut side_events)
 }
 
+/// Parses `session.nativeUsage` result (either canonical `NativeUsageRow[]` array from
+/// `broker_handle_session_native_usage` or legacy `{ filePath, totals }` object).
+pub fn host_broker_parse_native_usage_json(raw: str) -> (Option<str>, Option<SessionTokenTotals>) {
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else {
+        return (.None, .None)
+    }
+    if acp_json_kind_or_null(doc) == .Array {
+        let it = doc
+        let any = false
+        let sum_in: i64 = 0i64
+        let sum_out: i64 = 0i64
+        let sum_cr: i64 = 0i64
+        let has_cr = false
+        let sum_cw: i64 = 0i64
+        let has_cw = false
+        let sum_r: i64 = 0i64
+        let has_r = false
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            if acp_json_opt_field(el, "tokens") is .Some(tc) {
+                any = true
+                sum_in += acp_json_opt_i64(tc, "input") ?? 0i64
+                sum_out += acp_json_opt_i64(tc, "output") ?? 0i64
+                if acp_json_opt_i64(tc, "cacheRead") is .Some(cr) { has_cr = true; sum_cr += cr }
+                if acp_json_opt_i64(tc, "cacheWrite") is .Some(cw) { has_cw = true; sum_cw += cw }
+                if acp_json_opt_i64(tc, "reasoning") is .Some(r) { has_r = true; sum_r += r }
+            }
+        }
+        if !any { return (.None, .None) }
+        return (.None, .Some(SessionTokenTotals {
+            input: sum_in,
+            output: sum_out,
+            cache_read: if has_cr { .Some(sum_cr) } else { .None },
+            cache_write: if has_cw { .Some(sum_cw) } else { .None },
+            reasoning: if has_r { .Some(sum_r) } else { .None },
+        }))
+    }
+    let fpath = acp_json_opt_str(doc, "filePath")
+    let totals_opt: Option<SessionTokenTotals> = if acp_json_opt_field(doc, "totals") is .Some(tc) {
+        .Some(SessionTokenTotals {
+            input: acp_json_opt_i64(tc, "input") ?? 0i64,
+            output: acp_json_opt_i64(tc, "output") ?? 0i64,
+            cache_read: acp_json_opt_i64(tc, "cacheRead"),
+            cache_write: acp_json_opt_i64(tc, "cacheWrite"),
+            reasoning: acp_json_opt_i64(tc, "reasoning"),
+        })
+    } else { .None }
+    (fpath, totals_opt)
+}
+
 /// Queries Codex `session.nativeUsage` on a detached broker, returning `(native_session_file, totals)`.
 pub fn host_broker_session_native_usage(
     mut conn: HostBrokerConnection,
@@ -874,22 +1126,7 @@ pub fn host_broker_session_native_usage(
         .Ok(r) => r,
         .Err((_, msg)) => return .Err(msg),
     }
-    let b = host_str_bytes(raw)
-    let cur = std.json.Cursor.new(b.view_of())
-    let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else {
-        return .Ok((.None, .None))
-    }
-    let fpath = acp_json_opt_str(doc, "filePath")
-    let totals_opt: Option<SessionTokenTotals> = if acp_json_opt_field(doc, "totals") is .Some(tc) {
-        .Some(SessionTokenTotals {
-            input: acp_json_opt_i64(tc, "input") ?? 0i64,
-            output: acp_json_opt_i64(tc, "output") ?? 0i64,
-            cache_read: acp_json_opt_i64(tc, "cacheRead"),
-            cache_write: acp_json_opt_i64(tc, "cacheWrite"),
-            reasoning: acp_json_opt_i64(tc, "reasoning"),
-        })
-    } else { .None }
-    .Ok((fpath, totals_opt))
+    .Ok(host_broker_parse_native_usage_json(raw))
 }
 
 /// Queries `session.queryDispatch` on a detached broker.
@@ -965,7 +1202,7 @@ pub fn host_broker_discover_and_drain(
     for rec in move candidates {
         let sock = host_broker_resolve_socket_path(rec.root)
         if rec.fingerprint == mgr.fingerprint {
-            if host_broker_connect_socket(bin, sock, .Some(rec.fingerprint.clone()), 1_500u64) is .Ok(conn) {
+            if host_broker_connect_socket(bin, sock, .Some(rec.fingerprint.clone()), 1_500u64, mgr.sanitized_env) is .Ok(conn) {
                 let pid = conn.broker_pid
                 for sid in conn.initial_sessions {
                     mgr.session_sockets.insert(sid.clone(), sock.clone())
@@ -978,7 +1215,7 @@ pub fn host_broker_discover_and_drain(
             }
             continue
         }
-        match host_broker_connect_socket(bin, sock, .Some(rec.fingerprint.clone()), 1_500u64) {
+        match host_broker_connect_socket(bin, sock, .Some(rec.fingerprint.clone()), 1_500u64, mgr.sanitized_env) {
             .Ok(conn) => {
                 let stopped = match host_broker_daemon_stop_if_idle(mut conn) {
                     .Ok(true) => true,
@@ -1028,7 +1265,7 @@ pub fn host_broker_ensure_current_socket(
     let gen_root = host_broker_gen_root(mgr.base_root, mgr.fingerprint)
     let sock = host_broker_resolve_socket_path(gen_root)
     if (try std.sys.Fs.exists(sock)) == .Ok(true) {
-        if host_broker_connect_socket(bin, sock, .Some(mgr.fingerprint.clone()), 1_500u64) is .Ok(conn) {
+        if host_broker_connect_socket(bin, sock, .Some(mgr.fingerprint.clone()), 1_500u64, mgr.sanitized_env) is .Ok(conn) {
             let pid = conn.broker_pid
             host_broker_detach(move conn)
             host_broker_ensure_agent_sock_link(gen_root)
@@ -1049,6 +1286,7 @@ pub fn host_broker_ensure_current_socket(
     std.sys.arg(mut cmd, gen_root)
     std.sys.arg(mut cmd, "--fingerprint")
     std.sys.arg(mut cmd, mgr.fingerprint)
+    cmd.env = .Some(host_sanitized_child_env())
     let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Null,
@@ -1073,7 +1311,7 @@ pub fn host_broker_ensure_current_socket(
     let deadline = std.sys.Clock.now() + 5_000_000_000u64
     loop {
         if (try std.sys.Fs.exists(target_sock)) == .Ok(true) {
-            if host_broker_connect_socket(bin, target_sock, .Some(mgr.fingerprint.clone()), 1_000u64) is .Ok(conn) {
+            if host_broker_connect_socket(bin, target_sock, .Some(mgr.fingerprint.clone()), 1_000u64, mgr.sanitized_env) is .Ok(conn) {
                 let pid = conn.broker_pid
                 host_broker_detach(move conn)
                 host_broker_ensure_agent_sock_link(gen_root)
@@ -1131,7 +1369,7 @@ pub fn host_broker_connect_for_session(
     }
     if native_id_opt is .Some(nid) && !nid.is_empty() {
         if mgr.session_sockets.lookup(nid) is .Some(legacy_sock) {
-            if host_broker_connect_socket(bin, legacy_sock, .None, 2_000u64) is .Ok(conn) {
+            if host_broker_connect_socket(bin, legacy_sock, .None, 2_000u64, mgr.sanitized_env) is .Ok(conn) {
                 let fp = conn.fingerprint.clone()
                 return .Ok((move conn, fp))
             }
@@ -1141,7 +1379,7 @@ pub fn host_broker_connect_for_session(
         .Ok(s) => s,
         .Err(msg) => return .Err(msg),
     }
-    match host_broker_connect_socket(bin, sock, .Some(mgr.fingerprint.clone()), 2_500u64) {
+    match host_broker_connect_socket(bin, sock, .Some(mgr.fingerprint.clone()), 2_500u64, mgr.sanitized_env) {
         .Ok(conn) => {
             let fp = conn.fingerprint.clone()
             .Ok((move conn, fp))
@@ -1166,7 +1404,7 @@ pub fn host_broker_drain_tick(
     let stopped_count: u64 = 0u64
     for rec in move prev {
         let sock = host_broker_resolve_socket_path(rec.root)
-        let done = match host_broker_connect_socket(bin, sock, .Some(rec.fingerprint.clone()), 1_000u64) {
+        let done = match host_broker_connect_socket(bin, sock, .Some(rec.fingerprint.clone()), 1_000u64, mgr.sanitized_env) {
             .Ok(conn) => {
                 let ok = match host_broker_daemon_stop_if_idle(mut conn) {
                     .Ok(true) => true,
@@ -1236,9 +1474,22 @@ pub fn host_broker_reattach_local_dispatches(
         }
         let qres = remote_parse_query_dispatch_response(conn.broker_caps, true, qraw, .None, rec.dispatch_key, rec.run_token)
         let should_attach = qres.verified && (qres.status == .Running || qres.status == .Finished)
-        let attach_nid = match qres.session_id {
-            .Some(s) if !s.is_empty() => s.clone(),
-            _ => nid_hint ?? "",
+        // Prefer explicit `nativeId` from `session.queryDispatch` (when `sessionId` is `host_id`),
+        // falling back to `nid_hint` or `qres.session_id` (`#39` #4a).
+        let qraw_native_id: Option<str> = {
+            let qb = host_str_bytes(qraw)
+            let qcur = std.json.Cursor.new(qb.view_of())
+            match try qcur.next_doc() {
+                .Ok(.Some(qdoc)) => acp_json_opt_str(qdoc, "nativeId"),
+                _ => .None,
+            }
+        }
+        let attach_nid = match qraw_native_id {
+            .Some(n) if !n.is_empty() => n.clone(),
+            _ => match nid_hint {
+                .Some(h) if !h.is_empty() => h.clone(),
+                _ => qres.session_id ?? "",
+            },
         }
         if !should_attach || attach_nid.is_empty() {
             host_broker_detach(move conn)
@@ -1265,6 +1516,7 @@ pub fn host_broker_reattach_local_dispatches(
             host_broker_detach(move conn)
             continue
         }
+        let attached_bridges = std.mem.take(mut conn.last_attach_bridges)
         let new_conn_gen = rt.next_conn_gen
         rt.next_conn_gen += 1u64
         if (try host_db_dispatch_rebind(db, rec.dispatch_key, rt.writer_epoch, new_conn_gen, attach_nid, now_ms)) is .Err(err) {
@@ -1347,6 +1599,16 @@ pub fn host_broker_reattach_local_dispatches(
         let att_trid = live.task_run_id.clone()
         let att_sid = live.schedule_id.clone()
         let _ = host_api_attach_session_mcp(db, mut rt, mut live, purpose, att_trid, att_sid)
+        if !attached_bridges.is_empty() {
+            let b_claim = std.mem.replace(mut live.backend, .Closed)
+            match move b_claim {
+                .Broker { conn: bc, gen_fp: bfp, native_id: bnid, capabilities: bcaps } => {
+                    host_broker_send_mcp_claim(mut bc, attached_bridges)
+                    api_restore_backend(mut live, .Broker { conn: move bc, gen_fp: bfp, native_id: bnid, capabilities: bcaps })
+                },
+                other => api_restore_backend(mut live, move other),
+            }
+        }
         rt_put_session(mut rt, move live)
         attached_count += 1u64
     }

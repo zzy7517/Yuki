@@ -7,7 +7,7 @@ import { ListSkeleton } from "../../../components/loading-skeleton";
 
 import { uiText, useText } from "../../../i18n";
 import { useFeatures } from "../../../services/features";
-import { relativeTime } from "../../../services/host";
+import { relativeTime, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { useSshHosts } from "../../../services/ssh-hosts";
 import {
@@ -35,7 +35,7 @@ import {
   machineStatusTone,
   machineSystem,
 } from "./machine-detail";
-import { RemoveMachine } from "./machine-dialogs";
+import { canRemoveMachine, RemoveMachine } from "./machine-dialogs";
 import { MachineResourceSummary } from "./machine-resources";
 
 function MachineRow(props: {
@@ -43,9 +43,11 @@ function MachineRow(props: {
   phone: boolean;
   open: () => void;
 }): JSX.Element {
+  const host = useHost();
   const c = colors();
   const removing = signal(false);
   const primary = (): boolean => props.item.kind === "primary";
+  const removable = (): boolean => canRemoveMachine(host, props.item);
   const metadata = (): string =>
     [
       primary() && uiText("machinePrimary"),
@@ -98,22 +100,22 @@ function MachineRow(props: {
           }
           status={{ label: machineStatus(props.item), color: statusColor() }}
           wideMeta={props.phone}
-          caret={primary()}
+          caret={!removable()}
           menuLabel={uiText("machineActions", { name: props.item.name })}
           menu={
-            primary() ? undefined : (
+            removable() ? (
               <ActionItem
                 label={uiText("machineMenuRemove")}
                 onSelect={() => {
                   removing.set(true);
                 }}
               />
-            )
+            ) : undefined
           }
           onPress={props.open}
         />
       </SettingCell>
-      <If when={removing()}>
+      <If when={removing() && removable()}>
         <RemoveMachine
           item={props.item}
           phone={props.phone}

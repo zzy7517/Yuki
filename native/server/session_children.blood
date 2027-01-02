@@ -111,7 +111,8 @@ priv struct NativeChildEntry {
     output: Option<str>
     rounds: u32
     seq: u64
-    source_seq: i64
+    parent_source_seq: i64
+    child_source_seq: i64
     steps: Vec<SessionChildStep>
     approx_bytes: u64
     truncation_reasons: Vec<SessionChildTruncationReason>
@@ -400,7 +401,7 @@ priv fn redact_prefixed_secrets(s: str) -> str {
         }
         // 2. AWS access key IDs: AKIA/ASIA + 16 uppercase alphanumeric chars.
         if is_word_boundary_before(s, pos) && pos + 20 <= s.len()
-            && (s[pos..(pos + 4)] == "AKIA" || s[pos..(pos + 4)] == "ASIA")
+            && (host_str_eq_at(s, pos, "AKIA") || host_str_eq_at(s, pos, "ASIA"))
         {
             let all_ok = for k in (pos + 4)..(pos + 20) {
                 if !is_upper_alnum(s.byte(k)) {
@@ -418,10 +419,10 @@ priv fn redact_prefixed_secrets(s: str) -> str {
         }
         // 3. Slack tokens: xox[a-z](.xox[a-z])?-[0-9A-Za-z-]{10,}
         if is_word_boundary_before(s, pos) && pos + 5 <= s.len()
-            && s[pos..(pos + 3)] == "xox" && is_ascii_alpha(s.byte(pos + 3))
+            && host_str_eq_at(s, pos, "xox") && is_ascii_alpha(s.byte(pos + 3))
         {
             let dash = pos + 4
-            if dash + 5 <= s.len() && s.byte(dash) == '.' && s[(dash + 1)..(dash + 4)] == "xox" && is_ascii_alpha(s.byte(dash + 4)) {
+            if dash + 5 <= s.len() && s.byte(dash) == '.' && host_str_eq_at(s, dash + 1, "xox") && is_ascii_alpha(s.byte(dash + 4)) {
                 dash += 5
             }
             if dash < s.len() && s.byte(dash) == '-' {
@@ -437,7 +438,7 @@ priv fn redact_prefixed_secrets(s: str) -> str {
             }
         }
         // 4. GitHub PAT (`github_pat_...`) and classic tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`).
-        if is_word_boundary_before(s, pos) && pos + 11 < s.len() && s[pos..(pos + 11)] == "github_pat_" {
+        if is_word_boundary_before(s, pos) && pos + 11 < s.len() && host_str_eq_at(s, pos, "github_pat_") {
             let end = pos + 11
             while end < s.len() && (is_ascii_alnum(s.byte(end)) || s.byte(end) == '_') {
                 end += 1
@@ -449,11 +450,11 @@ priv fn redact_prefixed_secrets(s: str) -> str {
             }
         }
         if is_word_boundary_before(s, pos) && pos + 4 < s.len()
-            && (s[pos..(pos + 4)] == "ghp_"
-                || s[pos..(pos + 4)] == "gho_"
-                || s[pos..(pos + 4)] == "ghu_"
-                || s[pos..(pos + 4)] == "ghs_"
-                || s[pos..(pos + 4)] == "ghr_")
+            && (host_str_eq_at(s, pos, "ghp_")
+                || host_str_eq_at(s, pos, "gho_")
+                || host_str_eq_at(s, pos, "ghu_")
+                || host_str_eq_at(s, pos, "ghs_")
+                || host_str_eq_at(s, pos, "ghr_"))
         {
             let end = pos + 4
             while end < s.len() && (is_ascii_alnum(s.byte(end)) || s.byte(end) == '_') {
@@ -467,7 +468,7 @@ priv fn redact_prefixed_secrets(s: str) -> str {
         }
         // 5. Provider keys (`sk-`/`pk-`/`rk-`).
         if is_word_boundary_before(s, pos) && pos + 3 < s.len()
-            && (s[pos..(pos + 3)] == "sk-" || s[pos..(pos + 3)] == "pk-" || s[pos..(pos + 3)] == "rk-")
+            && (host_str_eq_at(s, pos, "sk-") || host_str_eq_at(s, pos, "pk-") || host_str_eq_at(s, pos, "rk-"))
         {
             let end = pos + 3
             while end < s.len() && is_key_token_char(s.byte(end)) {
@@ -514,8 +515,8 @@ priv fn redact_kv_secrets(s: str) -> str {
                         vstart += 1
                     }
                     // If already redacted as `Bearer [REDACTED]`, preserve it untouched.
-                    if vstart + 17 <= s.len() && s[vstart..(vstart + 17)] == "Bearer [REDACTED]" {
-                        out.push_str(s[pos..(vstart + 17)])
+                    if host_str_eq_at(s, vstart, "Bearer [REDACTED]") {
+                        host_push_str_range(mut out, s, pos, vstart + 17)
                         pos = vstart + 17
                         continue
                     }
@@ -523,8 +524,8 @@ priv fn redact_kv_secrets(s: str) -> str {
                     while vend < s.len() && !is_whitespace_byte(s.byte(vend)) && s.byte(vend) != ',' && s.byte(vend) != ';' {
                         vend += 1
                     }
-                    if vend > vstart && !s[vstart..vend].starts_with("[REDACTED") {
-                        out.push_str(s[pos..vstart])
+                    if vend > vstart && !host_str_eq_at(s, vstart, "[REDACTED") {
+                        host_push_str_range(mut out, s, pos, vstart)
                         out.push_str("[REDACTED]")
                         pos = vend
                         continue
@@ -558,8 +559,7 @@ priv fn clip_utf8_bytes(s: str, max_bytes: u64) -> (str, bool) {
     if s.len() <= max_bytes {
         return (s.clone(), false)
     }
-    let cut = s.floor_char_boundary(max_bytes)
-    (s[0..cut].clone(), true)
+    (host_utf8_prefix(s, max_bytes), true)
 }
 
 priv fn approx_step_bytes(step: SessionChildStep) -> u64 {
@@ -738,13 +738,14 @@ priv fn SessionChildren.evict_if_full(mut c: SessionChildren) {
     }
 }
 
-/// Track derived usage with the same source sequence as other child events.
+/// Track derived usage on the child's own sequence namespace (`child_source_seq`),
+/// independent of parent-stream `TaskStarted`/`TaskEnded` sequences (`parent_source_seq`).
 pub fn SessionChildren.accept_derived(mut c: SessionChildren, id: str, seq: i64) -> Option<str> {
     let .Some(key) = c.session_to_key.get_view(id) else { return .None }
     let .Some(entry) = c.entries.remove(key) else { return .None }
     let parent: Option<str> = .None
-    if seq > entry.source_seq {
-        entry.source_seq = seq
+    if seq > entry.child_source_seq {
+        entry.child_source_seq = seq
         parent = .Some(entry.owner_session_id.clone())
     }
     c.entries.insert(key.to_owned(), move entry)
@@ -825,17 +826,6 @@ priv fn SessionChildren.resolve_key_for_event(c: SessionChildren, event: Session
     .None
 }
 
-priv fn clip_tail_utf8(s: str, max_bytes: u64) -> str {
-    if s.len() <= max_bytes {
-        return s.clone()
-    }
-    let start = s.len() - max_bytes
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1
-    }
-    s[start..s.len()].clone()
-}
-
 /// Observes a session event to update native child lifecycles, steps, and redacted summaries.
 /// Deduplicates replayed events per-child via `entry.source_seq`.
 /// Returns `true` if any child state changed.
@@ -864,8 +854,8 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
             let display_name = clean_desc.clone() ?? task_type.clone()
 
             if c.entries.remove(key) is .Some(existing) {
-                // Replay deduplication: ignore already-processed seqs so reconnect never duplicates steps or bumps rounds!
-                if event.seq <= existing.source_seq {
+                // Replay deduplication on parent stream: ignore already-processed parent seqs.
+                if event.seq <= existing.parent_source_seq {
                     c.entries.insert(key.clone(), move existing)
                     return false
                 }
@@ -880,7 +870,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                 }
                 existing.status = .Running
                 existing.seq += 1
-                existing.source_seq = event.seq
+                existing.parent_source_seq = event.seq
                 existing.updated_at_ms = event.received_at_ms
                 if model is .Some(m) && !m.is_empty() {
                     existing.model = .Some(m.clone())
@@ -888,6 +878,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                 if child_session_id is .Some(csid) {
                     if existing.child_session_id is .Some(old) && old != csid {
                         let _ = c.session_to_key.remove(old)
+                        existing.child_source_seq = -1i64
                     }
                     existing.child_session_id = .Some(csid.clone())
                     c.session_to_key.insert(csid.clone(), key.clone())
@@ -924,7 +915,8 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                 output: .None,
                 rounds: 1,
                 seq: 1,
-                source_seq: event.seq,
+                parent_source_seq: event.seq,
+                child_source_seq: -1i64,
                 steps: [],
                 approx_bytes: 0,
                 truncation_reasons: [],
@@ -946,7 +938,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
         .TaskUpdated { task_id, status, description, summary } => {
             let key = child_key_of(event.session_id, event.agent_path.view_of(), task_id)
             let .Some(entry) = c.entries.remove(key) else { return false }
-            if event.seq <= entry.source_seq {
+            if event.seq <= entry.parent_source_seq {
                 c.entries.insert(key.clone(), move entry)
                 return false
             }
@@ -975,7 +967,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                     changed = true
                 }
             }
-            entry.source_seq = event.seq
+            entry.parent_source_seq = event.seq
             if changed {
                 entry.seq += 1
                 entry.updated_at_ms = event.received_at_ms
@@ -993,7 +985,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
         .TaskEnded { task_id, status, output, summary } => {
             let key = child_key_of(event.session_id, event.agent_path.view_of(), task_id)
             let .Some(entry) = c.entries.remove(key) else { return false }
-            if event.seq <= entry.source_seq {
+            if event.seq <= entry.parent_source_seq {
                 c.entries.insert(key.clone(), move entry)
                 return false
             }
@@ -1013,7 +1005,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                 }
             }
             entry.seq += 1
-            entry.source_seq = event.seq
+            entry.parent_source_seq = event.seq
             entry.updated_at_ms = event.received_at_ms
             let step = SessionChildStep {
                 seq: entry.seq,
@@ -1031,21 +1023,21 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                 return false
             }
             let .Some(entry) = c.entries.remove(key) else { return false }
-            if event.seq <= entry.source_seq {
+            if event.seq <= entry.child_source_seq {
                 c.entries.insert(key.clone(), move entry)
                 return false
             }
             let clean = session_redact_secret_text(text)
-            entry.source_seq = event.seq
+            entry.child_source_seq = event.seq
             entry.updated_at_ms = event.received_at_ms
             // Update bounded tail preview on the child view (`native-children.ts`).
             let next_preview = match entry.output {
                 .Some(prev_out) => {
                     let combined = prev_out.clone()
                     combined.push(clean)
-                    clip_tail_utf8(combined, 4096)
+                    host_utf8_suffix(combined, 4096)
                 },
-                .None => clip_tail_utf8(clean, 4096),
+                .None => host_utf8_suffix(clean, 4096),
             }
             entry.output = .Some(next_preview)
 
@@ -1096,7 +1088,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
         .ToolCallStarted { call_id, tool, input } => {
             let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
             let .Some(entry) = c.entries.remove(key) else { return false }
-            if event.seq <= entry.source_seq {
+            if event.seq <= entry.child_source_seq {
                 c.entries.insert(key.clone(), move entry)
                 return false
             }
@@ -1109,7 +1101,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
                 .None => .None,
             }
             entry.seq += 1
-            entry.source_seq = event.seq
+            entry.child_source_seq = event.seq
             entry.updated_at_ms = event.received_at_ms
             let step = SessionChildStep {
                 seq: entry.seq,
@@ -1132,11 +1124,11 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
         .ToolCallInput { call_id, input } => {
             let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
             let .Some(entry) = c.entries.remove(key) else { return false }
-            if event.seq <= entry.source_seq {
+            if event.seq <= entry.child_source_seq {
                 c.entries.insert(key.clone(), move entry)
                 return false
             }
-            entry.source_seq = event.seq
+            entry.child_source_seq = event.seq
             let red = session_redact_secret_text(input)
             let (clipped, _) = clip_utf8_bytes(red, SESSION_MAX_CHILD_OUTPUT_CHARS)
             let idx = entry.steps.len()
@@ -1182,11 +1174,11 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
         .ToolCallInputDelta { call_id, delta } => {
             let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
             let .Some(entry) = c.entries.remove(key) else { return false }
-            if event.seq <= entry.source_seq {
+            if event.seq <= entry.child_source_seq {
                 c.entries.insert(key.clone(), move entry)
                 return false
             }
-            entry.source_seq = event.seq
+            entry.child_source_seq = event.seq
             let idx = entry.steps.len()
             let updated = false
             while idx > 0 {
@@ -1234,7 +1226,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
         .ToolCallEnded { call_id, parts, failed, exit_code } => {
             let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
             let .Some(entry) = c.entries.remove(key) else { return false }
-            if event.seq <= entry.source_seq {
+            if event.seq <= entry.child_source_seq {
                 c.entries.insert(key.clone(), move entry)
                 return false
             }
@@ -1254,7 +1246,7 @@ pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent
             let out_opt: Option<str> = if clipped.is_empty() { .None } else { .Some(clipped) }
             let st: SessionChildStatus = if failed { .Failed } else { .Completed }
             entry.seq += 1
-            entry.source_seq = event.seq
+            entry.child_source_seq = event.seq
             entry.updated_at_ms = event.received_at_ms
             let updated = false
             let idx = entry.steps.len()
@@ -1404,7 +1396,7 @@ priv fn child_trunc_reason_str(r: SessionChildTruncationReason) -> str {
     }
 }
 
-priv fn write_child_step_json(mut w: std.json.Writer, step: SessionChildStep) {
+pub fn session_write_child_step_json(mut w: std.json.Writer, step: SessionChildStep) {
     w.begin_object()
     w.field_u64("seq", step.seq)
     w.field_i64("round", step.round.to_i64())
@@ -1485,7 +1477,7 @@ pub fn SessionChildren.to_persisted_json(c: SessionChildren) -> str {
             w.field_i64("rounds", e.rounds.to_i64())
             w.field_u64("stepCount", e.steps.len())
             w.field_u64("seq", e.seq)
-            w.field_i64("sourceSeq", e.source_seq)
+            w.field_i64("sourceSeq", e.parent_source_seq)
             w.field_bool("truncated", !e.truncation_reasons.is_empty())
             w.key("truncationReasons")
             w.begin_array()
@@ -1496,7 +1488,7 @@ pub fn SessionChildren.to_persisted_json(c: SessionChildren) -> str {
             w.key("steps")
             w.begin_array()
             for s in e.steps {
-                write_child_step_json(mut w, s)
+                session_write_child_step_json(mut w, s)
             }
             w.end_array()
             w.field_str("address", "")
@@ -1606,7 +1598,7 @@ pub fn SessionChildren.export_persist_rows(c: SessionChildren) -> Vec<SessionNat
             rw.end_array()
             let sw = std.json.Writer.with_capacity(512)
             sw.begin_array()
-            for s in e.steps { write_child_step_json(mut sw, s) }
+            for s in e.steps { session_write_child_step_json(mut sw, s) }
             sw.end_array()
             out.push(SessionNativeChildPersistRow {
                 child_key: e.child_key.clone(),
@@ -1624,7 +1616,7 @@ pub fn SessionChildren.export_persist_rows(c: SessionChildren) -> Vec<SessionNat
                 rounds: e.rounds,
                 step_count: e.steps.len(),
                 seq: e.seq,
-                source_seq: e.source_seq,
+                source_seq: e.parent_source_seq,
                 truncated: !e.truncation_reasons.is_empty(),
                 truncation_reasons_json: rw.finish(),
                 steps_json: sw.finish(),
@@ -1676,7 +1668,8 @@ pub fn SessionChildren.hydrate_row(
         output: row.output.clone(),
         rounds: if row.rounds == 0u32 { 1u32 } else { row.rounds },
         seq: row.seq,
-        source_seq: row.source_seq,
+        parent_source_seq: row.source_seq,
+        child_source_seq: -1i64,
         steps,
         approx_bytes: approx,
         truncation_reasons: reasons,

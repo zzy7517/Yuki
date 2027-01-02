@@ -60,41 +60,8 @@ priv fn dsub_env_get(env_pairs: Vec<str>, key: str) -> Option<str> {
     found
 }
 
-priv fn dsub_find_in_path_str(command: str, path_env: str) -> Option<str> needs { std.sys.Fs } {
-    if command.is_empty() {
-        return .None
-    }
-    for i in 0..command.len() {
-        if command.byte(i) == '/' {
-            return if mcli_is_user_executable(command) { .Some(command.clone()) } else { .None }
-        }
-    }
-    let n = path_env.len()
-    let pos: u64 = 0
-    while pos < n {
-        let end = pos
-        while end < n && path_env.byte(end) != ':' {
-            end += 1
-        }
-        let dir = host_str_slice(path_env, pos, end)
-        if !dir.is_empty() {
-            let cand = std.path.join(dir, command)
-            if mcli_is_user_executable(cand) {
-                return .Some(cand)
-            }
-        }
-        pos = end + 1
-    }
-    .None
-}
-
 priv fn dsub_find_in_env_path(command: str, env_pairs: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if dsub_env_get(env_pairs, "PATH") is .Some(p) && !p.is_empty() {
-        if dsub_find_in_path_str(command, p) is .Some(found) {
-            return .Some(found)
-        }
-    }
-    places_find_in_path(command)
+    host_find_in_path(command, dsub_env_get(env_pairs, "PATH"))
 }
 
 priv fn dsub_drain_stderr_bounded(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cap: u64) {

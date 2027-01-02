@@ -514,19 +514,48 @@ test "W3A-3 M-010 project-shared contexts, session_seen, handoff, and interrupte
         assert db.query_text("SELECT session_id FROM participant WHERE conversation_id='conv-a' AND agent_id='ag-claude';")? == "sess-handoff-1"
 
         // Interrupted turn continuation planner (chat + task).
+        // Only process-end restart failures (`code: "restart"` / `"host_restarted"` / `interruptedByProcessEnd`)
+        // auto-continue; ordinary failures (`code: "rate_limit"`) and `captain` conversations are EXCLUDED.
         db.exec(
             "UPDATE session SET native_id='nat-handoff-1' WHERE id='sess-handoff-1';
              INSERT INTO message (id, conversation_id, seq, kind, author, text, status, created_at, updated_at)
                VALUES ('msg-u-1', 'conv-a', 19, 'message', 'user', 'Please continue', 'done', 4350, 4350);
-             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, root_message_id, reply_to_id, created_at, updated_at)
-               VALUES ('msg-int-1', 'conv-a', 20, 'message', 'agent', 'ag-claude', '', 'failed', 'msg-u-1', 'msg-u-1', 4400, 4400);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, root_message_id, reply_to_id, created_at, updated_at)
+               VALUES ('msg-int-1', 'conv-a', 20, 'message', 'agent', 'ag-claude', '', 'failed', '{\"code\":\"restart\"}', 'msg-u-1', 'msg-u-1', 4400, 4400);
+             INSERT INTO conversation (id, project_id, kind, name, name_source, goal, decided, steward_id, direct_agent_id, archived, read_seq, last_seq, scope, own_context, created_at, updated_at)
+               VALUES ('conv-nonrestart', 'proj-w3', 'group', 'Non-restart fail', 'user', '', '', 'ag-claude', 'ag-claude', 0, 0, 2, 'project', 0, 4300, 4300);
+             INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+               VALUES ('conv-nonrestart', 'ag-claude', 'sess-handoff-1', 0, 4300);
+             INSERT INTO message (id, conversation_id, seq, kind, author, text, status, created_at, updated_at)
+               VALUES ('msg-nr-u', 'conv-nonrestart', 1, 'message', 'user', 'Do not auto-retry', 'done', 4350, 4350);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, root_message_id, reply_to_id, created_at, updated_at)
+               VALUES ('msg-nr-a', 'conv-nonrestart', 2, 'message', 'agent', 'ag-claude', '', 'failed', '{\"code\":\"rate_limit\"}', 'msg-nr-u', 'msg-nr-u', 4400, 4400);
+             INSERT INTO conversation (id, project_id, kind, name, name_source, goal, decided, steward_id, direct_agent_id, archived, read_seq, last_seq, scope, own_context, created_at, updated_at)
+               VALUES ('conv-cap', 'proj-w3', 'captain', 'Captain chat', 'user', '', '', 'ag-claude', 'ag-claude', 0, 0, 2, 'project', 0, 4300, 4300);
+             INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+               VALUES ('conv-cap', 'ag-claude', 'sess-handoff-1', 0, 4300);
+             INSERT INTO message (id, conversation_id, seq, kind, author, text, status, created_at, updated_at)
+               VALUES ('msg-cap-u', 'conv-cap', 1, 'message', 'user', 'Captain resume', 'done', 4350, 4350);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, root_message_id, reply_to_id, created_at, updated_at)
+               VALUES ('msg-cap-a', 'conv-cap', 2, 'message', 'agent', 'ag-claude', '', 'failed', '{\"interruptedByProcessEnd\":true}', 'msg-cap-u', 'msg-cap-u', 4400, 4400);
              INSERT INTO task (id, project_id, title, description, status, assignee_agent, created_at, updated_at)
                VALUES ('task-int-1', 'proj-w3', 'Interrupted Task', 'Resume me', 'in_progress', 'ag-codex', 4400, 4400);
              INSERT INTO task_run (id, task_id, role, session_id, status, error, reported, created_at, finished_at)
                VALUES ('run-int-1', 'task-int-1', 'executor', 'sess-x1', 'interrupted', 'host_restarted', 0, 4400, 4450);",
         )?
         let (chat_plans, task_plans) = host_plan_interrupted_continuations(db, 4500i64)?
-        assert chat_plans.len() >= 1u64
+        assert chat_plans.len() == 1u64
+        let saw_conv_a = false
+        let saw_conv_cap = false
+        let saw_nonrestart = false
+        for (cid, _) in chat_plans {
+            if cid == "conv-a" { saw_conv_a = true }
+            if cid == "conv-cap" { saw_conv_cap = true }
+            if cid == "conv-nonrestart" { saw_nonrestart = true }
+        }
+        assert saw_conv_a
+        assert !saw_conv_cap
+        assert !saw_nonrestart
         assert task_plans.len() >= 1u64
     }
 }
@@ -720,13 +749,14 @@ test "W3A-3 #967 regressions: conv mark_told, codex delta reconcile, Antigravity
         assert host_session_reconcile_codex_totals(db, "sess-x1", "nat-x1", tot1, 1000i64)? == 1u64
         // Re-running with identical cumulative totals at a later timestamp MUST insert 0 rows!
         assert host_session_reconcile_codex_totals(db, "sess-x1", "nat-x1", tot1, 2000i64)? == 0u64
-        // Advancing cumulative totals inserts ONLY the positive delta (250/50/60/10/5).
+        // Advancing cumulative totals inserts ONLY the positive delta (non-cached input = 750 - 160 - 30 = 560).
         let tot2 = SessionTokenTotals { input: 750i64, output: 170i64, cache_read: .Some(160i64), cache_write: .Some(30i64), reasoning: .Some(20i64) }
         assert host_session_reconcile_codex_totals(db, "sess-x1", "nat-x1", tot2, 3000i64)? == 1u64
-        assert db.query_i64("SELECT SUM(input) FROM usage WHERE session_id='sess-x1';")? == 750i64
+        assert db.query_i64("SELECT SUM(input) FROM usage WHERE session_id='sess-x1';")? == 560i64
         assert db.query_i64("SELECT SUM(output) FROM usage WHERE session_id='sess-x1';")? == 170i64
         assert db.query_i64("SELECT SUM(cache_read) FROM usage WHERE session_id='sess-x1';")? == 160i64
         assert db.query_i64("SELECT SUM(cache_write) FROM usage WHERE session_id='sess-x1';")? == 30i64
+        assert db.query_i64("SELECT SUM(total) FROM usage WHERE session_id='sess-x1';")? == 920i64
 
         // Regression #4: Live `SessionEngine.on_driver_event` preserves `raw_input` on `.ToolCallFinished` for Antigravity children.
         let ag_eng = w3a3_make_engine("sess-ag", "nat-ag", "antigravity", 1000i64)
@@ -830,5 +860,112 @@ test "W3A-3 #967 regressions: conv mark_told, codex delta reconcile, Antigravity
         assert host_broker_image_cap_opt(.Supported) == .Some(true)
         assert host_broker_image_cap_opt(.Unsupported) == .Some(false)
         assert host_broker_image_cap_opt(.Unknown) == .None
+    }
+}
+
+test "Swarm regressions: CJK redaction, split parent/child seq, child byte budget, fold details/redacted, TodoWrite & image" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a3-swarm-reg")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a3_seed_db(db)?
+
+        // 1. UTF-8 CJK/emoji secret redaction MUST NOT panic on byte-slicing (#28 #1 / #39 #6).
+        let cjk_red = session_redact_secret_text("你好世界 api_key=sk-1234567890abcdef1234567890 🎉完成")
+        assert cjk_red.contains("你好世界")
+        assert !cjk_red.contains("sk-1234567890abcdef1234567890")
+        assert cjk_red.contains("[REDACTED")
+        let cjk_json = session_redact_json_value("{\"msg\":\"你好\",\"token\":\"ghp_123456789012345678901234567890123456\"}")
+        assert cjk_json.contains("你好")
+        assert !cjk_json.contains("ghp_1234567890")
+
+        // 2. Split parent_source_seq vs child_source_seq (#28 #2):
+        //    parent TaskStarted(seq=100) -> derived child TextDelta(seq=1) + TextDelta(seq=200) -> parent TaskEnded(seq=101).
+        let ch = SessionChildren.new("claude", false)
+        assert ch.observe_event(SessionEvent {
+            session_id: "root-s", agent_path: [], span_id: .Some("t1"), seq: 100i64, received_at_ms: 1000i64,
+            kind: .TaskStarted {
+                task_id: "sub-1", task_type: "agent", description: .Some("Worker"),
+                child_session_id: .Some("child-s"), model: .None, background: false, ambient: false,
+            },
+        }, "root-s")
+        assert ch.observe_event(SessionEvent {
+            session_id: "child-s", agent_path: ["sub-1"], span_id: .Some("t1"), seq: 1i64, received_at_ms: 1010i64,
+            kind: .TextDelta { text: "first-child-step", message_id: .None },
+        }, "root-s")
+        assert ch.observe_event(SessionEvent {
+            session_id: "child-s", agent_path: ["sub-1"], span_id: .Some("t1"), seq: 200i64, received_at_ms: 1020i64,
+            kind: .TextDelta { text: "second-child-step", message_id: .None },
+        }, "root-s")
+        assert ch.observe_event(SessionEvent {
+            session_id: "root-s", agent_path: [], span_id: .Some("t1"), seq: 101i64, received_at_ms: 1030i64,
+            kind: .TaskEnded { task_id: "sub-1", status: "completed", summary: .Some("Done"), output: .Some("ok") },
+        }, "root-s")
+        let vs = ch.snapshot_views()
+        assert vs.len() == 1u64
+        assert vs[0].status == .Completed
+        assert vs[0].step_count >= 2u64
+
+        // 3. `session_bound_child_steps_json` preserves newest steps within budget (and clips single giant step) instead of wiping to "[]" (#28 #10).
+        let big_steps = "[{\"seq\":1,\"round\":1,\"at\":1,\"kind\":\"text\",\"text\":\"older-step-aaa\"},{\"seq\":2,\"round\":1,\"at\":2,\"kind\":\"text\",\"text\":\"newest-step-bbb\"}]"
+        let (bounded, b_cnt, b_trunc, b_rsn) = session_bound_child_steps_json(big_steps, 2u64, false, "[]", 80u64)
+        assert b_trunc
+        assert b_cnt == 1u64
+        assert bounded.len() <= 80u64
+        assert bounded.contains("newest-step-bbb")
+        assert !bounded.contains("older-step-aaa")
+        assert b_rsn.contains("size_limit")
+
+        let giant = std.bytes.Bytes.with_capacity(400)
+        giant.push_str("[{\"seq\":1,\"round\":1,\"at\":1,\"kind\":\"text\",\"text\":\"")
+        for _ in 0..300 { giant.push_byte('x') }
+        giant.push_str("\"}]")
+        let (clipped_one, c_cnt, c_trunc, _) = session_bound_child_steps_json(giant.into_str_lossy(), 1u64, false, "[]", 220u64)
+        assert c_trunc && c_cnt == 1u64 && clipped_one.len() <= 220u64 && clipped_one.contains("xxxx")
+
+        // 4. Fold `details.{exitCode,children}`, non-merge into redacted thinking, and TodoWrite/agent_image (#28 #5, #15, #18; #39 #30).
+        let eng = w3a3_make_engine("sess-c1", "nat-c1", "claude", 2000i64)
+        let _ = eng.begin_turn(.Some("t-fold"), .Some("Check"), 2000i64)
+        let _ = eng.ingest_event(1u64, "nat-c1", SessionEvent {
+            session_id: "nat-c1", agent_path: [], span_id: .Some("t-fold"), seq: 1i64, received_at_ms: 2010i64,
+            kind: .Reasoning { text: "", redacted: true, empty: false, message_id: .None },
+        })
+        let _ = eng.ingest_event(1u64, "nat-c1", SessionEvent {
+            session_id: "nat-c1", agent_path: [], span_id: .Some("t-fold"), seq: 2i64, received_at_ms: 2020i64,
+            kind: .Reasoning { text: "visible thought", redacted: false, empty: false, message_id: .None },
+        })
+        let _ = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 3u64, received_at_ms: 2030u64,
+            payload: .ToolCallStarted {
+                call_id: "tc-todo", name: "TodoWrite",
+                raw_input: "{\"todos\":[{\"id\":\"td-1\",\"content\":\"Fix bugs\",\"status\":\"in_progress\"}]}",
+            },
+        }, 2030i64)
+        assert eng.plan_tasks.len() == 1u64
+        assert eng.plan_tasks[0].content == "Fix bugs"
+        let _ = eng.ingest_event(1u64, "nat-c1", SessionEvent {
+            session_id: "nat-c1", agent_path: [], span_id: .Some("t-fold"), seq: 4i64, received_at_ms: 2040i64,
+            kind: .ToolCallEnded { call_id: "tc-todo", parts: [.Text { text: "ok" }], failed: false, exit_code: .Some(0) },
+        })
+        let _ = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 5u64, received_at_ms: 2050u64,
+            payload: .Signal { name: "agent_image", data: "{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}" },
+        }, 2050i64)
+        let .Some(batch) = eng.finish_turn(SessionRunEnd.completed(), 2060i64) else { assert false; return }
+        let saw_details_exit = false
+        let saw_visible_thought = false
+        let saw_img = false
+        for r in batch.rows {
+            let j = r.to_agent_message_json()
+            if j.contains("\"details\":{\"exitCode\":0}") { saw_details_exit = true }
+            if j.contains("\"thinking\":\"visible thought\"") && !j.contains("\"thinking\":\"visible thought\",\"redacted\":true") {
+                saw_visible_thought = true
+            }
+            if j.contains("iVBORw0KGgo=") { saw_img = true }
+        }
+        assert saw_details_exit
+        assert saw_visible_thought
+        assert saw_img
     }
 }

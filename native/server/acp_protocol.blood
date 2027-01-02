@@ -483,14 +483,10 @@ pub fn acp_bound_redacted_payload(raw: str, max_bytes: u64) -> str {
     }
     let suffix = "...[truncated]"
     if max_bytes <= suffix.len() {
-        let cut = clean.floor_char_boundary(max_bytes)
-        return clean[0..cut].clone()
+        return host_utf8_prefix(clean, max_bytes)
     }
-    let cut = clean.floor_char_boundary(max_bytes - suffix.len())
-    let out = std.bytes.Bytes.with_capacity(cut + suffix.len())
-    out.push_str(clean[0..cut])
-    out.push_str(suffix)
-    out.into_str_lossy()
+    let head = host_utf8_prefix(clean, max_bytes - suffix.len())
+    "$head$suffix"
 }
 
 /// Bounded 64 KiB redacted stderr accumulator for ACP agent processes.
@@ -524,12 +520,7 @@ pub fn AcpRedactedStderr.redacted_text(s: AcpRedactedStderr) -> str {
     copy.push_bytes(s.inner.retained.view_of())
     let raw = copy.into_str_lossy()
     let clean = acp_redact_text(raw)
-    if clean.len() <= s.inner.cap_bytes {
-        clean
-    } else {
-        let cut = clean.floor_char_boundary(s.inner.cap_bytes)
-        clean[0..cut].clone()
-    }
+    host_utf8_prefix(clean, s.inner.cap_bytes)
 }
 
 // ============================================================================
@@ -581,9 +572,7 @@ pub fn acp_parse_frame(line: str) -> AcpIncomingFrame fails { ServerError } {
     if line.is_empty() {
         fail ServerError.Framing { detail: "empty ACP frame on stdout" }
     }
-    let bytes = std.bytes.Bytes.with_capacity(line.len())
-    bytes.push_str(line)
-    let cur = std.json.Cursor.new(bytes.view_of())
+    let cur = std.json.Cursor.new(line)
     let doc_opt = try {
         cur.next_doc()?
     } catch {

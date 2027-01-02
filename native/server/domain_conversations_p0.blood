@@ -19,12 +19,13 @@ priv fn domain_conv_dequeue(db: SqliteDb, reply: str) needs { SqliteFfi } fails 
 
 priv fn domain_conv_restore_queue(db: SqliteDb) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
     domain_conv_ensure_temp_tables(db)?
+    let now_ms = db.query_i64("SELECT CAST(strftime('%s','now') AS INTEGER) * 1000;")?
     // M-054: Run Steers.recover() BEFORE draining conversation_input so crashed steers settle cleanly!
-    let _ = domain_conv_steers_recover(db, 0i64)?
+    let _ = domain_conv_steers_recover(db, now_ms)?
     // M-063: Mirror any waiting native asks into `inbox_item` (`ask:<msg>:<req>`).
-    conv_sync_pending_native_asks(db, 0i64)?
+    conv_sync_pending_native_asks(db, now_ms)?
     // M-063: Wake `@Name` mentions ONLY on latest completed agent replies (`seq == conv.last_seq`).
-    conv_sweep_latest_mention_wakes(db, 0i64)?
+    conv_sweep_latest_mention_wakes(db, now_ms)?
     let primary_mid = host_sql_primary_machine_id(db)?
     let q = db.prepare(
         "SELECT m.id, COALESCE(a.machine_id,'primary'), COALESCE(p.machine_id,'primary'), COALESCE(p.project_mode,'local')
@@ -119,6 +120,7 @@ priv fn domain_conv_handle_stop(
         }
     }
 
+    let swarm_to_stop: Option<str> = .None
     let stopped_rows: Vec<DomainMessageRow> = match try {
         db.exec("BEGIN IMMEDIATE")?
         errdefer { db.exec("ROLLBACK") ?? () }
@@ -156,7 +158,7 @@ priv fn domain_conv_handle_stop(
         }
         if msg_id_opt.is_none() {
             if task_sched_opt is .Some(tsched) {
-                conv_task_stop_pending_tx(db, mut rt, tsched, cid, now_ms)?
+                swarm_to_stop = conv_task_stop_pending_tx(db, tsched, cid, now_ms)?
             }
         }
         db.exec("COMMIT")?
@@ -164,6 +166,10 @@ priv fn domain_conv_handle_stop(
     } {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    // Stop active task Swarm strictly AFTER COMMIT to avoid nested SQLite `BEGIN IMMEDIATE`!
+    if swarm_to_stop is .Some(sw_id) {
+        let _ = domain_swarms_full_stop_swarm(db, mut rt, sw_id, "task_stopped", false, now_ms)
     }
     // For rows with NO live graceful cancel handler, remove from pending_replies / tombstone cancelled_turns.
     for row in stopped_rows {
@@ -194,8 +200,8 @@ priv fn domain_conv_approval_choice(answer: std.json.Cursor) -> Option<str> {
     let .Some(choice) = acp_json_opt_field(answers, "decision") else { return .None }
     let selected = domain_conv_json_str_array(choice, "selected")
     if selected.len() != 1 { return .None }
-    let v = selected[0]
-    if v == "allow_once" || v == "reject_once" { .Some(v.clone()) } else { .None }
+    let v = selected[0].trim()
+    if !v.is_empty() && !host_str_has_nul(v) { .Some(v) } else { .None }
 }
 
 priv fn domain_conv_form_args(ask: std.json.Cursor, answer: std.json.Cursor) -> str {
@@ -625,9 +631,31 @@ priv fn domain_conv_handle_rewind(
 
     let _ = host_api_reap_sessions_for_conversation(mut rt, cid, "rewind")
 
+    let cancelled_asks = false
     let res_json = match try {
         db.exec("BEGIN IMMEDIATE")?
         errdefer { db.exec("ROLLBACK") ?? () }
+        // Collect messages being discarded so we also cancel orphaned `ask:<msgId>:*` inbox items.
+        let discarded_ids: Vec<str> = []
+        {
+            let qd = db.prepare("SELECT id FROM message WHERE conversation_id = ?1 AND seq > ?2;")?
+            defer qd.finalize_quiet()
+            qd.bind_text(1, cid)?
+            qd.bind_i64(2, target_msg.seq)?
+            while qd.step()? is .Row {
+                discarded_ids.push(qd.column_text(0)?)
+            }
+        }
+        for i in 0..discarded_ids.len() {
+            let prefix = "ask:${host_escape_like_literal(discarded_ids[i])}:%"
+            let di = db.prepare("UPDATE inbox_item SET archived = 1, unread = 0, status = 'canceled' WHERE id LIKE ?1 ESCAPE '\\' AND archived = 0;")?
+            defer di.finalize_quiet()
+            di.bind_text(1, prefix)?
+            let _ = di.step()?
+            if db.query_i64("SELECT changes();")? > 0i64 {
+                cancelled_asks = true
+            }
+        }
         let del = db.prepare("DELETE FROM message WHERE conversation_id = ?1 AND seq > ?2;")?
         defer del.finalize_quiet()
         del.bind_text(1, cid)?
@@ -657,16 +685,49 @@ priv fn domain_conv_handle_rewind(
         rst_p.bind_text(1, cid)?
         let _ = rst_p.step()?
 
-        // Queue fresh reply for leader/participants (M-054: enqueue into `conversation_input` + `rt.pending_replies`!).
+        // Queue fresh reply for mentioned group agents (or leader/participant fallback).
         let dl_leases = db.prepare("DELETE FROM _conv_queued_edit_leases WHERE conversation_id = ?1;")?
         defer dl_leases.finalize_quiet()
         dl_leases.bind_text(1, cid)?
         let _ = dl_leases.step()?
 
-        let wake_aid = domain_conv_leader_of(conv)
+        let wake_targets: Vec<str> = []
+        if !target_msg.mentions_json.is_empty() && target_msg.mentions_json != "[]" {
+            let mb = host_str_bytes(target_msg.mentions_json)
+            let mc = std.json.Cursor.new(mb.view_of())
+            if (try mc.next_doc()) is .Ok(.Some(marr)) && acp_json_kind_or_null(marr) == .Array {
+                let it = marr
+                while acp_json_next_elem(mut it) is .Some(el) {
+                    if (try el.as_str()) is .Ok(raw_aid) {
+                        let aid = raw_aid.trim()
+                        if !aid.is_empty()
+                            && !host_vec_contains_str(wake_targets, aid)
+                            && host_sql_exists_1(db, "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", aid)?
+                        {
+                            wake_targets.push(aid)
+                        }
+                    }
+                }
+            }
+        }
+        if wake_targets.is_empty() {
+            if domain_conv_leader_of(conv) is .Some(aid)
+                && !aid.is_empty()
+                && host_sql_exists_1(db, "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", aid)?
+            {
+                wake_targets.push(aid)
+            }
+        }
         let last_seq = target_msg.seq
         let replies: Vec<DomainMessageRow> = []
-        if wake_aid is .Some(aid) && !aid.is_empty() {
+        for wi in 0..wake_targets.len() {
+            let aid = wake_targets[wi]
+            let ip = db.prepare("INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?1, ?2, NULL, 0, ?3);")?
+            defer ip.finalize_quiet()
+            ip.bind_text(1, cid)?
+            ip.bind_text(2, aid)?
+            ip.bind_i64(3, now_ms)?
+            let _ = ip.step()?
             last_seq += 1i64
             let rid = domain_conv_insert_reply(db, cid, aid, mid, last_seq, "queued", now_ms)?
             replies.push(DomainMessageRow {
@@ -714,9 +775,15 @@ priv fn domain_conv_handle_rewind(
         .Ok(j) => j,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:rewound", data_json: res_json.clone(), at_ms: now_ms },
+    ]
+    if cancelled_asks {
+        evs.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: res_json.clone(), at_ms: now_ms })
+    }
     .Ok {
-        result_json: res_json.clone(),
-        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:rewound", data_json: res_json, at_ms: now_ms }],
+        result_json: res_json,
+        events: move evs,
     }
 }
 
@@ -1307,6 +1374,7 @@ priv fn domain_conv_handle_deliver_now(
                 if fb is .Some(fb_rid) && !host_vec_contains_str(rt.pending_replies, fb_rid) {
                     rt.pending_replies.push(fb_rid)
                 }
+                out_landed = "queued"
             }
         }
         out_landed

@@ -251,6 +251,10 @@ priv fn dt_handle_rerun(
         // Fresh rerun cancels pending questions from previous run and resets non-cancelled bug review
         dt_cancel_pending_questions_tx(db, tid, now_ms)?
         let _ = dt_apply_bug_review_event_tx(db, tid, .HumanPreemptOrRerun, now_ms)?
+        if host_sql_has_table(db, "inbox_item") {
+            let _ = domain_inbox_reconsider_question(db, tid, false, now_ms)?
+            let _ = domain_inbox_sync_task(db, tid, now_ms)?
+        }
 
         let run_id = dt_unique_id(db, "run", now_ms)?
         let ri = db.prepare(
@@ -499,6 +503,9 @@ priv fn dt_handle_archive(
             let _ = ua.step()?
             dt_cancel_pending_questions_tx(db, sid, now_ms)?
             dt_archive_inbox_for_task_tx(db, sid)?
+            if host_sql_has_table(db, "inbox_item") {
+                let _ = domain_inbox_reconsider_question(db, sid, false, now_ms)?
+            }
 
             let aw = std.json.Writer.with_capacity(160)
             aw.begin_object()
@@ -520,12 +527,15 @@ priv fn dt_handle_archive(
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent { target: "tasks", name: "task:archived", data_json: detail.clone(), at_ms: now_ms },
                 HostWireOutboundEvent { target: "tasks.$tid", name: "task:archived", data_json: detail.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms },
             ]
             for i in 0..sub_ids.len() {
                 let _ = dt_stop_task_swarm_post_commit(db, mut rt, sub_ids[i], true, "task_archived", now_ms, mut evs)
                 if stop_runs {
                     let _ = host_api_reap_sessions_for_task(mut rt, sub_ids[i], "task_archived")
                 }
+                let br_evs = domain_browser_close_scope(db, mut rt, "task", sub_ids[i], "workspace_closed", now_ms)
+                for bev in move br_evs { evs.push(move bev) }
             }
             .Ok { result_json: "{\"task\":$detail}", events: move evs }
         },
@@ -583,6 +593,9 @@ priv fn dt_handle_unarchive(
             if db.query_i64("SELECT changes();")? > 0 {
                 let _ = domain_tasks_log_activity(db, tid, .None, "unarchived", "user", .None, .None, "{\"cause\":\"manual\"}", .None, now_ms)?
                 let _ = dt_queue_initial_run_tx(db, tid, now_ms + i.to_i64())?
+                if host_sql_has_table(db, "inbox_item") {
+                    let _ = domain_inbox_sync_task(db, tid, now_ms)?
+                }
                 let es = db.prepare("SELECT execution_mode, status FROM task WHERE id = ?1 LIMIT 1;")?
                 defer es.finalize_quiet()
                 es.bind_text(1, tid)?
@@ -725,7 +738,8 @@ priv fn dt_handle_set_settings(
         },
         .None => .None,
     }
-    let rev_raw: Option<str> = match acp_json_opt_field(doc, "defaultBugReviewer") {
+    let rev_field_opt: Option<std.json.Cursor> = try { doc.get_field("defaultBugReviewer")? } catch { std.json.Bad { .. } => .None }
+    let rev_raw: Option<str> = match rev_field_opt {
         .Some(c) => {
             let k = acp_json_kind_or_null(c)
             if k != .Null && k != .Object {
@@ -811,7 +825,143 @@ priv fn dt_handle_set_settings(
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "tasks", name: "tasks:settings_updated", data_json: settings_json.clone(), at_ms: now_ms },
     ]
+    if days_opt is .Some(.Some(_)) {
+        let arch_evs = domain_tasks_run_archiver(db, now_ms)
+        for ev in move arch_evs { evs.push(move ev) }
+    }
     .Ok { result_json: "{\"settings\":$settings_json}", events: move evs }
+}
+
+/// Runs the TaskArchiver sweep (`#37` #23, mirroring legacy `apps/host/src/tasks/archiver.ts`):
+/// 1. Prunes settled (`status <> 'pending'`) `task_question` rows older than 30 days.
+/// 2. If `tasks.archiveAfterDays` is set (3, 7, or 30), archives finished (`done`/`cancelled`)
+///    subtrees whose `lastActivityAt < now_ms - days * 86_400_000` and have zero open runs.
+pub fn domain_tasks_run_archiver(
+    db: SqliteDb,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi } {
+    let evs: Vec<HostWireOutboundEvent> = []
+    if !host_sql_has_table(db, "task") {
+        return evs
+    }
+
+    // 1. Prune old settled task_questions unconditionally (even when archiveAfterDays is null).
+    if host_sql_has_table(db, "task_question") {
+        let pruned = match try domain_inbox_prune_questions(db, now_ms) {
+            .Ok(n) => n,
+            .Err(_) => 0i64,
+        }
+        if pruned > 0i64 {
+            evs.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms })
+        }
+    }
+
+    // 2. Read `tasks.archiveAfterDays`.
+    let days_opt: Option<i64> = match try dt_read_setting_json(db, "tasks.archiveAfterDays") {
+        .Ok(.Some(raw)) => {
+            let t = raw.trim()
+            if t.is_empty() || t == "null" { .None } else {
+                let parsed_d: Option<i64> = try { std.num.parse_i64(t)? }
+                match parsed_d {
+                    .Some(d) if d > 0i64 => .Some(d),
+                    _ => .None,
+                }
+            }
+        },
+        _ => .None,
+    }
+    let .Some(days) = days_opt else { return evs }
+    let cutoff = now_ms - days * 86_400_000i64
+
+    let tx_arch: Result<Vec<str>, ServerError> = try db.with_transaction() {
+        let q = db.prepare(
+            "SELECT t.id, t.parent_id, t.status, t.archived_at,
+                    COALESCE((SELECT MAX(a.created_at) FROM task_activity a WHERE a.task_id = t.id), t.updated_at),
+                    EXISTS (SELECT 1 FROM task_run r WHERE r.task_id = t.id AND r.status IN ('queued', 'starting', 'running'))
+             FROM task t;",
+        )?
+        defer q.finalize_quiet()
+        let ids: Vec<str> = []
+        let archived_by_id: Map<str, bool> = Map.new()
+        let eligible_self: Map<str, bool> = Map.new()
+        let children_by_parent: Map<str, Vec<str>> = Map.new()
+        while q.step()? is .Row {
+            let id = q.column_text(0)?
+            let pid = q.column_text_opt(1)?
+            let st = q.column_text(2)?
+            let is_arch = q.column_i64_opt(3)?.is_some()
+            let last_at = q.column_i64(4)
+            let has_open = q.column_i64(5) != 0i64
+            ids.push(id.clone())
+            archived_by_id.insert(id.clone(), is_arch)
+            let ok = is_arch || ((st == "done" || st == "cancelled") && last_at < cutoff && !has_open)
+            eligible_self.insert(id.clone(), ok)
+            if pid is .Some(p) && !p.is_empty() {
+                let kids = children_by_parent.lookup(p) ?? []
+                kids.push(id.clone())
+                children_by_parent.insert(p, kids)
+            }
+        }
+        // Bottom-up fixed point: a node is ready iff self is eligible and every child is ready.
+        let ready: Map<str, bool> = Map.new()
+        for i in 0..ids.len() {
+            ready.insert(ids[i].clone(), eligible_self.lookup(ids[i]) ?? false)
+        }
+        let changed = true
+        while changed {
+            changed = false
+            for i in 0..ids.len() {
+                let id = ids[i]
+                if !(ready.lookup(id) ?? false) { continue }
+                if children_by_parent.lookup(id) is .Some(kids) {
+                    for k in 0..kids.len() {
+                        if !(ready.lookup(kids[k]) ?? false) {
+                            ready.insert(id.clone(), false)
+                            changed = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let done_ids: Vec<str> = []
+        for i in 0..ids.len() {
+            let id = ids[i]
+            if (archived_by_id.lookup(id) ?? false) || !(ready.lookup(id) ?? false) {
+                continue
+            }
+            let ua = db.prepare("UPDATE task SET archived_at = ?1, archived_by = 'auto', pinned = 0 WHERE id = ?2 AND archived_at IS NULL;")?
+            defer ua.finalize_quiet()
+            ua.bind_i64(1, now_ms)?
+            ua.bind_text(2, id)?
+            let _ = ua.step()?
+            if db.query_i64("SELECT changes();")? > 0 {
+                dt_cancel_pending_questions_tx(db, id, now_ms)?
+                dt_archive_inbox_for_task_tx(db, id)?
+                if host_sql_has_table(db, "inbox_item") {
+                    let _ = domain_inbox_reconsider_question(db, id, false, now_ms)?
+                }
+                let _ = domain_tasks_log_activity(
+                    db, id, .None, "archived", "system", .None, .None,
+                    "{\"by\":\"auto\",\"reason\":\"stale\",\"days\":$days}", .None, now_ms,
+                )?
+                done_ids.push(id.clone())
+            }
+        }
+        done_ids
+    }
+    let archived_ids: Vec<str> = match tx_arch {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    if !archived_ids.is_empty() {
+        evs.push(HostWireOutboundEvent { target: "tasks", name: "task:archived", data_json: "{}", at_ms: now_ms })
+        for i in 0..archived_ids.len() {
+            evs.push(HostWireOutboundEvent { target: "tasks.${archived_ids[i]}", name: "task:archived", data_json: "{}", at_ms: now_ms })
+        }
+        evs.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms })
+    }
+    evs
 }
 
 
@@ -1212,7 +1362,7 @@ priv fn dt_handle_skip_bug_review(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let tid_raw = match host_json_opt_str_checked(doc, "taskId") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => "",
@@ -1225,6 +1375,51 @@ priv fn dt_handle_skip_bug_review(
         .Ok(.Some(id)) => id,
         .Ok(.None) => return .Err { message: "task '$tid_raw' not found", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    // Look up pending Bug Review BEFORE entering the write TX so we verify skippable phase first,
+    // then stop any live reviewer session and run `dt_br_verify_and_restore` BEFORE clearing
+    // `snapshot_json` (`#37` #27).
+    let pre_lookup: Result<Option<(str, Option<str>, str, bool)>, ServerError> = try {
+        let bs = db.prepare(
+            "SELECT task_id, review_task_id, phase, snapshot_json IS NOT NULL FROM task_bug_review
+             WHERE task_id = ?1 OR review_task_id = ?1
+             LIMIT 1;",
+        )?
+        defer bs.finalize_quiet()
+        bs.bind_text(1, req_tid)?
+        match bs.step()? {
+            .Done => Option.None,
+            .Row => Option.Some((bs.column_text(0)?, bs.column_text_opt(1)?, bs.column_text(2)?, bs.column_i64(3) != 0i64)),
+        }
+    }
+    let (pre_parent_tid, pre_review_tid_opt, pre_phase, pre_has_snapshot) = match pre_lookup {
+        .Ok(.Some(tuple)) => tuple,
+        .Ok(.None) => return .Err { message: "No pending Bug Review", problem_code: .Some("no_bug_review") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if pre_phase != "idle" && pre_phase != "reviewing" && pre_phase != "waiting_fix" {
+        return .Err { message: "No pending Bug Review", problem_code: .Some("no_bug_review") }
+    }
+    let pre_run_tid = match pre_review_tid_opt {
+        .Some(rtid) if !rtid.is_empty() => rtid.clone(),
+        _ => pre_parent_tid.clone(),
+    }
+    // 1. Stop live Bug Review session only when actively reviewing (never reap an executor turn).
+    if pre_phase == "reviewing" {
+        let _ = host_api_reap_sessions_for_task(mut rt, pre_run_tid, "bug_review_skipped")
+    }
+    // 2. Verify & restore any reviewer edits while `snapshot_json` is still intact (#37 #27).
+    // `dt_br_verify_and_restore` itself logs `bug_review_write_reverted` when files are restored;
+    // record a warning on verification failure rather than bricking explicit human `skipBugReview`.
+    let br_restore_warn: Option<str> = if pre_phase == "reviewing" || pre_has_snapshot {
+        match try dt_br_verify_and_restore(db, pre_parent_tid, now_ms) {
+            .Ok(.Ok(_)) => .None,
+            .Ok(.Err(msg)) => .Some(msg),
+            .Err(err) => .Some(err.format()),
+        }
+    } else {
+        .None
     }
 
     let tx_res: Result<Result<(str, str, Vec<(str, str)>), (str, str)>, ServerError> = try {
@@ -1261,6 +1456,17 @@ priv fn dt_handle_skip_bug_review(
                             let _ = ir.step()?
 
                             let _ = domain_tasks_log_activity(db, parent_tid, .None, "run_interrupted", "user", .None, .Some("Bug Review skipped."), "{\"action\":\"skipped\"}", .None, now_ms)?
+                            if br_restore_warn is .Some(wmsg) {
+                                let _ = domain_tasks_log_activity(
+                                    db, parent_tid, .None, "comment", "system", .None,
+                                    .Some("Workspace verification failed while skipping Bug Review: $wmsg"),
+                                    "{\"code\":\"bug_review_verify_warning\"}", .None, now_ms,
+                                )?
+                            }
+                            if host_sql_has_table(db, "inbox_item") {
+                                let _ = domain_inbox_reconsider_question(db, parent_tid, false, now_ms)?
+                                let _ = domain_inbox_sync_task(db, parent_tid, now_ms)?
+                            }
                             let prop_ids = domain_tasks_propagate_parents_tx(db, now_ms)?
                             let seen_ids: Map<str, u32> = Map.new()
                             let affected_ids: Vec<str> = []
@@ -1326,6 +1532,12 @@ priv fn dt_handle_skip_bug_review(
                     target: "tasks.$req_tid",
                     name: "task:bug_review_skipped",
                     data_json: result_json.clone(),
+                    at_ms: now_ms,
+                },
+                HostWireOutboundEvent {
+                    target: "inbox",
+                    name: "inbox:updated",
+                    data_json: "{}",
                     at_ms: now_ms,
                 },
             ]

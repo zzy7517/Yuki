@@ -1310,6 +1310,287 @@ test "0085 relay/device tables: live_state, pending_invite/revoke, revoke_pairin
     }
 }
 
+test "Audit #48/#35 unit regressions: UTF-8 close truncation, lstat keypair/lock guards, E2EE outbox pre-check, macOS ifconfig LAN picker, empty req_id & transport E2EE check, nonce real expiry, splice drain/wedged, and Devbox prebind" {
+    provide { SqliteFfi, TlsFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("a48u")?
+        defer tmp.close_quiet()
+
+        // 1. `#48` #5: `RelayLiveSnapshot.initial("local")` NEVER seeds `relay_url` with literal `"local"`.
+        let local_snap = RelayLiveSnapshot.initial("local")
+        assert local_snap.relay_url.is_empty()
+        assert local_snap.managed_local
+        let ext_snap = RelayLiveSnapshot.initial("wss://relay.example.test")
+        assert ext_snap.relay_url == "wss://relay.example.test"
+        assert !ext_snap.managed_local
+        let cloned_snap = RelayLiveSnapshot.clone_snap(ext_snap)
+        assert cloned_snap.relay_url == "wss://relay.example.test" && cloned_snap.status == "connecting"
+
+        // 2. `#48` #8: macOS `ifconfig` parser prefers UP `en0` LAN IPv4 over virtual/VPN interfaces (`utun`/`awdl`/`bridge`)
+        //    and excludes loopback, link-local, and DOWN interfaces.
+        let mac_ifcfg = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\nutun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380\n\tinet 10.64.0.2 --> 10.64.0.1 netmask 0xffff0000\nawdl0: flags=8843<UP,BROADCAST,RUNNING> mtu 1500\n\tinet 169.254.1.2 netmask 0xffff0000\nbridge100: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tinet 192.168.64.1 netmask 0xffffff00\nen0: flags=8863<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255\n"
+        assert host_relay_pick_lan_ipv4_from(host_relay_parse_ifconfig_output(mac_ifcfg)) == .Some("192.168.1.42")
+        let only_excl = "lo0: flags=8049<UP,LOOPBACK,RUNNING>\n\tinet 127.0.0.1 netmask 0xff000000\nawdl0: flags=8843<UP,BROADCAST,RUNNING>\n\tinet 169.254.5.6 netmask 0xffff0000\nen0: flags=8822<BROADCAST,SMART,SIMPLEX>\n\tinet 192.168.1.99 netmask 0xffffff00\n"
+        assert host_relay_pick_lan_ipv4_from(host_relay_parse_ifconfig_output(only_excl)).is_none()
+
+        // 3. `#48` #9: `relay_nonce_get_expiry` reads real issued `expires_at` without consuming the nonce.
+        let ns = relay_nonce_store_new()
+        relay_nonce_issue(mut ns, "nonce-exact-1", .Relay, 123_456i64, 1_000i64)?
+        assert relay_nonce_get_expiry(ns, "nonce-exact-1", .Relay, 2_000i64) == .Some(123_456i64)
+        // Still claimable because `relay_nonce_get_expiry` did NOT consume it!
+        assert relay_nonce_claim(mut ns, "nonce-exact-1", .Relay, 2_000i64) is .Valid
+        assert relay_nonce_get_expiry(ns, "nonce-exact-1", .Relay, 2_000i64).is_none()
+
+        // 4. `#48` #11: `relay_splice_on_drain` decrements `queued_frames` on partial drains under continuous flow (>4096 frames);
+        //    `relay_splice_check_wedged` detects a stalled paused splice after `stall_window_ms`.
+        let sp = relay_splice_state_new(64, 128, 256, 4, 4096)
+        for _ in 0..5000 {
+            let dec = relay_splice_push(mut sp, true, 128, 64)
+            assert dec == .Enqueue
+            // Drain 64B while keeping 128B remaining in outbox (never hitting 0!).
+            relay_splice_on_drain(mut sp, 64, 128)
+        }
+        assert sp.queued_frames == 0u64 && sp.queued_bytes == 0u64
+        // Trigger pause and verify wedged detection after stall_window_ms with zero bytes drained.
+        let sp_w = relay_splice_state_new(64, 128, 512, 16, 4096)
+        assert relay_splice_push(mut sp_w, true, 128, 128) == .Enqueue
+        assert sp_w.paused
+        assert !relay_splice_check_wedged(mut sp_w, 128, 1_000i64, 5_000u64, 1024u64)
+        assert !relay_splice_check_wedged(mut sp_w, 128, 4_000i64, 5_000u64, 1024u64)
+        assert relay_splice_check_wedged(mut sp_w, 128, 6_500i64, 5_000u64, 1024u64)
+
+        // 5. `#48` #20: `relay_authorize_device` rejects empty `req_id`; `device_store_transport_allows_e2ee` blocks bearer-only devices.
+        let rdb = SqliteDb.open(std.path.join(tmp.path(), "relay-auth.sqlite"), 5000)?
+        defer rdb.close_quiet()
+        relay_init_schema(rdb)?
+        relay_register_host(rdb, "host_auth_000001", "xpub", "edpub", .MacHost, 1, 1000)?
+        assert (try relay_authorize_device(rdb, RelayAuthorizeRequest {
+            relay_host_id: "host_auth_000001",
+            device_id: "dev-empty-req",
+            device_name: "Phone",
+            device_pub_key: "pk",
+            req_id: "",
+            resume_hash: "h1",
+            expires_at: 500_000,
+            grace_ms: 86_400,
+            now_ms: 1000,
+        })) is .Err(_)
+        assert !device_store_transport_allows_e2ee("bearer")
+        assert !device_store_transport_allows_e2ee("")
+        assert device_store_transport_allows_e2ee("relay")
+        assert device_store_transport_allows_e2ee("devbox")
+        assert device_store_transport_allows_e2ee("relay+devbox")
+
+        // 6. `#48` #21: `host_relay_load_or_create_identity` rejects symlinked & hardlinked `relay-keypair.json`;
+        //    `device_store_open_bridge(..., standalone: true)` rejects symlinked `host.lock`.
+        let sym_dir = std.path.join(tmp.path(), "sym-kp")
+        std.sys.Fs.create_dir_mode(sym_dir, 448u32)?
+        let decoy = std.path.join(tmp.path(), "decoy.json")
+        std.sys.write_text(decoy, "{}")?
+        std.sys.Fs.symlink(decoy, std.path.join(sym_dir, "relay-keypair.json"))?
+        assert (try host_relay_load_or_create_identity(sym_dir)) is .Err(_)
+
+        let lock_dir = std.path.join(tmp.path(), "sym-lock")
+        std.sys.Fs.create_dir_mode(lock_dir, 448u32)?
+        std.sys.Fs.symlink(decoy, std.path.join(lock_dir, "host.lock"))?
+        match try device_store_open_bridge(lock_dir, true, 1000) {
+            .Ok(opened_db) => {
+                opened_db.close_quiet()
+                assert false
+            },
+            .Err(_) => (),
+        }
+
+        // 7. `#48` #22: WS close frame reason truncation at 123 bytes respects UTF-8 char boundaries (`floor_char_boundary`).
+        let long_cjk = std.bytes.Bytes.with_capacity(140)
+        for _ in 0..45 {
+            long_cjk.push_str("界") // 3 bytes each -> 135 bytes total (123 is divisible by 3; prefix 'a' makes 122+3=125 split 123!)
+        }
+        let split_reason = "a${long_cjk.into_str_lossy()}"
+        let srv_close = std.bytes.Bytes.with_capacity(200)
+        host_ws_encode_close(mut srv_close, 4401u16, split_reason)
+        match host_ws_client_decode_frame(srv_close, 512u64) {
+            .Frame { payload, .. } => {
+                assert payload.len() <= 125u64 && payload.len() >= 2u64
+                let r_slice = payload.view_range(2u64, payload.len())
+                assert (try std.text.from_utf8_slice(r_slice)) is .Ok(rs) && rs.len() == 121u64
+            },
+            _ => assert false,
+        }
+        let cli_close = std.bytes.Bytes.with_capacity(200)
+        host_ws_client_encode_close(mut cli_close, 4401u16, split_reason)
+        match host_ws_decode_frame(cli_close, 512u64) {
+            .Frame { payload, .. } => {
+                assert payload.len() <= 125u64 && payload.len() >= 2u64
+                let r_slice = payload.view_range(2u64, payload.len())
+                assert (try std.text.from_utf8_slice(r_slice)) is .Ok(rs) && rs.len() == 121u64
+            },
+            _ => assert false,
+        }
+
+        // 8. `#48` #15: `devbox_send_e2ee_server` checks outbox cap BEFORE `encrypt()`, preserving `send_auth_ctr` on `false`!
+        let kp_dir = std.path.join(tmp.path(), "e2ee-ctr")
+        std.sys.Fs.create_dir_mode(kp_dir, 448u32)?
+        let id = host_relay_load_or_create_identity(kp_dir)?
+        let client_eph_priv: [u8; 32] = [7u8; 32]
+        let client_eph_pub = std.crypto.x25519_public(client_eph_priv)
+        let client_nonce: [u8; 16] = [9u8; 16]
+        let (sess, _) = host_relay_e2ee_prepare(
+            id,
+            HostRelayE2eeHello {
+                client_ephemeral_pub_b64: host_relay_b64url_encode(client_eph_pub),
+                client_nonce_b64: host_relay_b64url_encode(client_nonce),
+            },
+        )?
+        let conn = DevboxClientConn {
+            fd: 1,
+            mode: .E2eeDirect,
+            inbox: std.bytes.Bytes.new(),
+            outbox: std.bytes.Bytes.new(),
+            handled: false,
+            waiting_ctl: false,
+            closing: false,
+            frag: RelayWsFragmenter.new(),
+            e2ee: [move sess],
+            e2ee_authed: true,
+            conn_id: "c1",
+            last_notified_relay_url: "",
+            device_id: .None,
+            opened_at_ms: 1000i64,
+            last_activity_ms: 1000i64,
+            upstream_fd: -1,
+            upstream_stage: .None,
+            upstream_expected_accept: "",
+            upstream_inbox: std.bytes.Bytes.new(),
+            upstream_outbox: std.bytes.Bytes.new(),
+            upstream_frag: RelayWsFragmenter.new(),
+            early_wire_frames: [],
+        }
+        let plain = "{\"type\":\"e2ee-relay-available\"}"
+        let exact_need = host_relay_e2ee_outbox_need(plain.len())
+        // 1 byte short of `exact_need` -> MUST return false AND leave `send_auth_ctr == 0`!
+        assert !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, plain, exact_need - 1u64)
+        assert conn.e2ee[0].send_auth_ctr == 0u64
+        assert conn.outbox.len() == 0u64
+        // At `exact_need` -> MUST succeed AND advance `send_auth_ctr` to 1!
+        assert devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, plain, exact_need)
+        assert conn.e2ee[0].send_auth_ctr == 1u64
+        assert conn.outbox.len() > 0u64
+
+        // 9. `#48` #14 & #25: `host_devbox_prebind` fails synchronously on non-socket file, succeeds on clean 0700 dir,
+        //    and default `HostDevboxConfig.host_name` resolves OS hostname (never literal `"devbox"`).
+        let bad_dbx_dir = std.path.join(tmp.path(), "b")
+        std.sys.Fs.create_dir_mode(bad_dbx_dir, 448u32)?
+        std.sys.write_text(std.path.join(bad_dbx_dir, "host.sock"), "not-a-socket")?
+        assert (try host_devbox_prebind(bad_dbx_dir, .None)) is .Err(_)
+
+        let good_dbx_dir = std.path.join(tmp.path(), "g")
+        std.sys.Fs.create_dir_mode(good_dbx_dir, 448u32)?
+        let pre = host_devbox_prebind(good_dbx_dir, .None)?
+        assert broker_socket_id(std.sys.Fs.lstat(pre.socket_path)?).is_some()
+        host_devbox_release_prebound(move pre)
+        assert !std.sys.Fs.exists(std.path.join(good_dbx_dir, "host.sock"))?
+
+        let def_cfg = HostDevboxConfig { data_dir: good_dbx_dir, host_ws_url: "ws://127.0.0.1:1/ws" }
+        assert def_cfg.host_name.is_empty()
+        assert !host_relay_os_hostname().is_empty()
+    }
+}
+
+test "Wave 2 regressions: canonical RFC 9112 chunked decoder (overflow/trailers/stream), u64 word-XOR WS mask, and caller scope headers" {
+    provide { SqliteFfi, std.sys.Host } {
+        // 1. Canonical `host_wire_parse_chunk_size_hex`: overflow, extensions, OWS, invalid input.
+        assert host_wire_parse_chunk_size_hex(host_str_bytes("1a;ext=1").view_of()) == .Some(26u64)
+        assert host_wire_parse_chunk_size_hex(host_str_bytes("  0  ").view_of()) == .Some(0u64)
+        assert host_wire_parse_chunk_size_hex(host_str_bytes("ffffffffffffffff").view_of()) == .Some(std.u64.MAX)
+        assert host_wire_parse_chunk_size_hex(host_str_bytes("10000000000000000").view_of()).is_none()
+        assert host_wire_parse_chunk_size_hex(host_str_bytes("fffffffffffffffff").view_of()).is_none()
+        assert host_wire_parse_chunk_size_hex(host_str_bytes("5 junk").view_of()).is_none()
+        assert host_wire_parse_chunk_size_hex(host_str_bytes("").view_of()).is_none()
+
+        // 2. Canonical `host_wire_try_decode_chunked` & `host_wire_decode_chunked_bytes`:
+        //    multi-chunk + trailers + overflow/limit + incomplete + malformed.
+        let ok_chunked = host_str_bytes("5;foo=bar\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n")
+        match move host_wire_try_decode_chunked(ok_chunked.view_of(), 0u64, 64u64) {
+            .Complete { body, consumed } => {
+                assert body.into_str_lossy() == "hello world"
+                assert consumed == ok_chunked.len()
+            },
+            _ => assert false,
+        }
+        let ovf_chunked = host_str_bytes("ffffffffffffffff\r\nabcd\r\n0\r\n\r\n")
+        assert host_wire_try_decode_chunked(ovf_chunked.view_of(), 0u64, 1024u64) is .TooLarge
+        assert host_wire_decode_chunked_bytes(ovf_chunked.view_of(), 1024u64) is .Err(_)
+        let huge_hex = host_str_bytes("10000000000000000\r\nabcd\r\n0\r\n\r\n")
+        assert host_wire_try_decode_chunked(huge_hex.view_of(), 0u64, 1024u64) is .Malformed { .. }
+        let inc_chunked = host_str_bytes("5\r\nhel")
+        assert host_wire_try_decode_chunked(inc_chunked.view_of(), 0u64, 64u64) is .Incomplete
+        let bad_crlf = host_str_bytes("5\r\nhelloXX0\r\n\r\n")
+        assert host_wire_try_decode_chunked(bad_crlf.view_of(), 0u64, 64u64) is .Malformed { .. }
+
+        // 3. Streaming `host_wire_decode_chunked_stream`: partial tail retained, EOF detected, overflow rejected.
+        let s_out = std.bytes.Bytes.new()
+        let s_part = host_str_bytes("5\r\nhello\r\n6\r\nwor")
+        let .Ok((s_used, s_eof)) = host_wire_decode_chunked_stream(s_part.view_of(), mut s_out, 1024u64) else { assert false; return }
+        assert s_used == 10u64 && !s_eof
+        assert s_out.to_str()? == "hello"
+        let s_rest = host_str_bytes("6\r\n world\r\n0\r\n\r\n")
+        let .Ok((s_used2, s_eof2)) = host_wire_decode_chunked_stream(s_rest.view_of(), mut s_out, 1024u64) else { assert false; return }
+        assert s_used2 == s_rest.len() && s_eof2
+        assert s_out.into_str_lossy() == "hello world"
+        let s_ovf = std.bytes.Bytes.new()
+        assert host_wire_decode_chunked_stream(ovf_chunked.view_of(), mut s_ovf, 1024u64) is .Err(_)
+
+        // 4. `host_ws_push_xor_masked`: exact RFC 6455 XOR across unaligned and multi-word lengths!
+        let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+        let lens: Vec<u64> = [0u64, 1u64, 3u64, 7u64, 8u64, 9u64, 15u64, 16u64, 33u64, 4097u64]
+        for li in 0..lens.len() {
+            let n = lens[li]
+            let src = std.bytes.Bytes.with_capacity(n)
+            for i in 0..n {
+                src.push_byte(((i * 31u64 + 7u64) & 0xFFu64).to_u8())
+            }
+            let masked = std.bytes.Bytes.with_capacity(n)
+            host_ws_push_xor_masked(mut masked, src.view_of(), mask)
+            assert masked.len() == n
+            for i in 0..n {
+                let mb = mask[(i & 3u64)]
+                assert masked.byte(i) == (src.byte(i) ^ mb)
+            }
+            let unmasked = std.bytes.Bytes.with_capacity(n)
+            host_ws_push_xor_masked(mut unmasked, masked.view_of(), mask)
+            assert std.bytes.eq(unmasked.view_of(), src.view_of())
+        }
+
+        // 5. `host_relay_append_caller_headers`: forwards device ID, transport, and persisted JSON scopes.
+        let tmp = std.r#test.TempDir.with_prefix("w2-hdrs")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let _ = device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_w2_scoped_1",
+                device_name: "Scoped Phone",
+                pub_key: "EdKeyW2Scoped1AAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            1000,
+        )?
+        let hdrs_star: Vec<(str, str)> = []
+        host_relay_append_caller_headers(db, mut hdrs_star, .Some("dev_w2_scoped_1"), "devbox")
+        assert hdrs_star.len() == 3u64
+        assert hdrs_star[2].0 == HOST_CALLER_HEADER_SCOPES && hdrs_star[2].1 == "[\"client\"]"
+        host_relay_set_device_scopes(db, "dev_w2_scoped_1", ["client", "tasks.read"], 1001)?
+        let hdrs: Vec<(str, str)> = []
+        host_relay_append_caller_headers(db, mut hdrs, .Some("dev_w2_scoped_1"), "relay")
+        assert hdrs.len() == 3u64
+        assert hdrs[0].0 == HOST_CALLER_HEADER_DEVICE_ID && hdrs[0].1 == "dev_w2_scoped_1"
+        assert hdrs[1].0 == HOST_CALLER_HEADER_TRANSPORT && hdrs[1].1 == "relay"
+        assert hdrs[2].0 == HOST_CALLER_HEADER_SCOPES && hdrs[2].1 == "[\"client\",\"tasks.read\"]"
+    }
+}
+
 priv fn yuki_db_check_zero_legacy_device_settings(db: SqliteDb) -> bool needs { SqliteFfi } fails { ServerError } {
     db.query_i64(
         "SELECT COUNT(*) FROM setting

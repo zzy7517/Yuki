@@ -736,6 +736,10 @@ pub fn dt_finish_task_run_tx(
             db, task_id, if run_id.is_empty() { .None } else { .Some(run_id.clone()) },
             act_kind, "system", .None, .Some(err_msg.clone()), aw.finish(), .None, now_ms,
         )?
+        if host_sql_has_table(db, "inbox_item") {
+            let _ = domain_inbox_reconsider_question(db, task_id, false, now_ms)?
+            let _ = domain_inbox_sync_task(db, task_id, now_ms)?
+        }
         return DtFinishRunOutcome {
             run_status: eff_run_status,
             next_task_status: cur_task_status,
@@ -819,6 +823,16 @@ pub fn dt_finish_task_run_tx(
         let down = dt_sync_downstream_deps_tx(db, now_ms)?
         for di in 0..down.len() {
             changed_ids.push(down[di].clone())
+        }
+    }
+    if host_sql_has_table(db, "inbox_item") {
+        let _ = domain_inbox_reconsider_question(db, task_id, false, now_ms)?
+        let _ = domain_inbox_sync_task(db, task_id, now_ms)?
+        for ci in 0..changed_ids.len() {
+            if changed_ids[ci] != task_id {
+                let _ = domain_inbox_reconsider_question(db, changed_ids[ci], false, now_ms)?
+                let _ = domain_inbox_sync_task(db, changed_ids[ci], now_ms)?
+            }
         }
     }
 

@@ -90,12 +90,37 @@ pub fn host_registry_ops() -> Vec<HostWireOpDesc> {
 }
 
 /// Returns the caller-scoped union of static core ops and currently active dynamic plugin ops.
+/// Filters out loopback-only `relay.devbox` / `relay.devboxPair` ops on devbox hosts,
+/// non-loopback listeners, or paired remote device callers (`#35` #8 / `#48` #13), and gates
+/// `plugins.setEnabled` when no plugin worker command is configured (`#62` P1-1 / `#36` #5b).
 pub fn host_registry_effective_ops(
     _db: SqliteDb,
     rt: HostRuntimeState,
     caller: CallerContext,
 ) -> Vec<HostWireOpDesc> {
-    rt.wire.catalog.effective_ops(caller)
+    let raw = rt.wire.catalog.effective_ops(caller)
+    let allow_devbox_ops = !rt.is_devbox && rt.is_loopback && caller.device_id.is_none()
+    let allow_plugin_toggle = domain_plugins_worker_configured(rt)
+    if allow_devbox_ops && allow_plugin_toggle {
+        return raw
+    }
+    let filtered: Vec<HostWireOpDesc> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let op = raw[i]
+        if !allow_devbox_ops && op.target == "relay" && (op.action == "devbox" || op.action == "devboxPair") {
+            continue
+        }
+        if !allow_plugin_toggle && op.target == "plugins" && op.action == "setEnabled" {
+            continue
+        }
+        filtered.push(HostWireOpDesc {
+            name: op.name.clone(),
+            target: op.target.clone(),
+            action: op.action.clone(),
+            description: op.description.clone(),
+        })
+    }
+    filtered
 }
 
 /// Returns `true` when `(target, action)` may execute on the unordered fast lane
@@ -123,6 +148,8 @@ pub fn host_registry_dispatch(
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
+    std.sys.Poll,
+    std.sys.Dns,
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
@@ -204,7 +231,7 @@ pub fn host_registry_dispatch(
             return res
         }
     } else if target == "memory" {
-        if domain_memory_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+        if domain_memory_dispatch_full(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
             return res
         }
     } else if target == "artifacts" {
@@ -624,11 +651,30 @@ pub fn host_registry_dirty_targets_for_call(
         reg_push_unique(mut dirty, "tasks")
     } else if target == "conversations" {
         reg_push_unique(mut dirty, "conversations")
-        reg_push_unique(mut dirty, "archivedConversations")
-        reg_push_unique(mut dirty, "inbox")
-        reg_push_unique(mut dirty, "taskChats")
-        reg_push_unique(mut dirty, "tasks")
-        reg_push_unique(mut dirty, "swarms")
+        if action == "read" || action == "unread" || action == "markRead" {
+            reg_push_unique(mut dirty, "inbox")
+            reg_push_unique(mut dirty, "taskChats")
+        } else if action == "archive" || action == "unarchive" || action == "deleteArchived" {
+            reg_push_unique(mut dirty, "archivedConversations")
+            reg_push_unique(mut dirty, "inbox")
+        } else if action == "setMemory" {
+            reg_push_unique(mut dirty, "plugins")
+        } else if action == "send" || action == "stop" || action == "rewind" || action == "clear"
+            || action == "answerAsk" || action == "approval" || action == "withdrawQueued"
+            || action == "deliverNow" || action == "rename" || action == "regenerateName"
+        {
+            reg_push_unique(mut dirty, "inbox")
+            reg_push_unique(mut dirty, "taskChats")
+            reg_push_unique(mut dirty, "swarms")
+        } else if action == "saveDraft" || action == "discardDraft" || action == "draftAttach" || action == "draftUnattach" {
+            reg_push_unique(mut dirty, "inbox")
+        } else {
+            reg_push_unique(mut dirty, "archivedConversations")
+            reg_push_unique(mut dirty, "inbox")
+            reg_push_unique(mut dirty, "taskChats")
+            reg_push_unique(mut dirty, "tasks")
+            reg_push_unique(mut dirty, "swarms")
+        }
     } else if target == "sessions" {
         reg_push_unique(mut dirty, "conversations")
         reg_push_unique(mut dirty, "inbox")
@@ -646,6 +692,7 @@ pub fn host_registry_dirty_targets_for_call(
         reg_push_unique(mut dirty, "tasks")
         reg_push_unique(mut dirty, "taskChats")
         reg_push_unique(mut dirty, "conversations")
+        reg_push_unique(mut dirty, "swarms")
     } else if target == "swarms" {
         reg_push_unique(mut dirty, "swarms")
         reg_push_unique(mut dirty, "tasks")
@@ -669,6 +716,7 @@ pub fn host_registry_dirty_targets_for_call(
         reg_push_unique(mut dirty, "skills")
     } else if target == "memory" {
         reg_push_unique(mut dirty, "conversations")
+        reg_push_unique(mut dirty, "plugins")
     } else if target == "artifacts" {
         reg_push_unique(mut dirty, "artifacts")
     } else if target == "prompts" {
@@ -680,6 +728,8 @@ pub fn host_registry_dirty_targets_for_call(
         reg_push_unique(mut dirty, "conversations")
     } else if target == "usage" {
         reg_push_unique(mut dirty, "usage")
+        reg_push_unique(mut dirty, "tasks")
+        reg_push_unique(mut dirty, "conversations")
     } else if target == "machines" {
         reg_push_unique(mut dirty, "machines")
     } else if target == "relay" {
@@ -743,6 +793,9 @@ pub fn host_registry_dynamic_prefixes_for_call(target: str, action: str) -> Vec<
     }
     if target == "channels" || target == "collaboration" || target == "memory" {
         return ["conversations."]
+    }
+    if target == "usage" {
+        return ["tasks.", "conversations."]
     }
     []
 }

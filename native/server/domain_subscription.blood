@@ -577,12 +577,20 @@ priv fn dsub_ask(
             if job.kind != .UpgradeChild { sub_probe_count += 1 }
         }
         if sub_probe_count >= 32 {
+            if mutated {
+                dsub_save_cache(db, machine_id, cache, now_ms) ?? ()
+            }
             return .Err { message: "Quota probes busy", problem_code: .Some("busy") }
         }
         next.asked_at = .Some(now_ms)
         let reason = match try dsub_probe_source(db, mut rt, machine_id, next) {
             .Ok(s) => s,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            .Err(err) => {
+                if mutated {
+                    dsub_save_cache(db, machine_id, cache, now_ms) ?? ()
+                }
+                return .Err { message: err.format(), problem_code: .Some("db_error") }
+            },
         }
         if !reason.is_empty() {
             let reading = prev ?? next

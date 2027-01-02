@@ -1198,6 +1198,45 @@ priv fn lib_skill_forget_placement(
     let _ = stmt.step()?
 }
 
+/// Moves `src` into a collision-free backup path under `bdir` starting with `base_name`
+/// (appending `-1`, `-2`, ... if a sibling already exists in the same millisecond).
+pub fn lib_skill_backup_move(
+    src: str,
+    bdir: str,
+    base_name: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(bdir)?
+    } catch {
+        err => return .Err(err.kind.message()),
+    }
+    let attempt: u64 = 0
+    while attempt < 1024u64 {
+        let cand = if attempt == 0u64 {
+            std.path.join(bdir, base_name)
+        } else {
+            std.path.join(bdir, "$base_name-$attempt")
+        }
+        let occupied = match try std.sys.Fs.lstat(cand) {
+            .Ok(_) => true,
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => false,
+            .Err(err) => return .Err(err.kind.message()),
+        }
+        if !occupied {
+            match try std.sys.Fs.rename(src, cand) {
+                .Ok(()) => return .Ok(cand),
+                .Err(std.sys.IoError { kind: .Exists, .. }) => {
+                    attempt += 1
+                    continue
+                },
+                .Err(err) => return .Err(err.kind.message()),
+            }
+        }
+        attempt += 1
+    }
+    .Err("failed to allocate unique skill backup path")
+}
+
 /// Places a skill at `req.target_path` for `req.machine_id`, enforcing Postmortem 103:
 /// - Verifies source `library_dir` exists first.
 /// - Never overwrites user files, directories, or foreign links.
@@ -1243,21 +1282,14 @@ pub fn lib_skill_place(
                     backed_up_to: .None,
                 },
             }
-            let bdest = std.path.join(bdir, "${req.skill_id}-backup-${req.now_ms}")
-            let backup_res: Option<ServerError> = try {
-                std.sys.Fs.make_dir_all(bdir)?
-                std.sys.Fs.rename(req.target_path, bdest)?
-                .None
-            } catch {
-                err => .Some(io_err("lib_skill.backup", err)),
-            }
-            if backup_res is .Some(err) {
-                return LibSkillPlaceResult {
-                    standing: .Error { detail: err.format() },
+            let backup_res = lib_skill_backup_move(req.target_path, bdir, "${req.skill_id}-backup-${req.now_ms}")
+            match backup_res {
+                .Ok(bdest) => { backed_up = .Some(bdest) },
+                .Err(msg) => return LibSkillPlaceResult {
+                    standing: .Error { detail: "lib_skill.backup: $msg" },
                     backed_up_to: .None,
-                }
+                },
             }
-            backed_up = .Some(bdest)
         },
         .Absent => (),
         .Linked => {
@@ -1371,12 +1403,9 @@ pub fn lib_skill_retract(
             LibSkillPlaceResult { standing: .Absent, backed_up_to: .None }
         },
         .Copied => {
-            let bdest = std.path.join(req.backup_dir, "${req.skill_id}-retract-${req.now_ms}")
-            try {
-                std.sys.Fs.make_dir_all(req.backup_dir)?
-                std.sys.Fs.rename(req.target_path, bdest)?
-            } catch {
-                err => fail io_err("lib_skill.backup_retract", err),
+            let bdest = match lib_skill_backup_move(req.target_path, req.backup_dir, "${req.skill_id}-retract-${req.now_ms}") {
+                .Ok(p) => p,
+                .Err(msg) => fail ServerError.Io { context: "lib_skill.backup_retract", detail: msg },
             }
             lib_skill_forget_placement(db, req.machine_id, req.skill_id, req.placement_key)?
             LibSkillPlaceResult { standing: .Absent, backed_up_to: .Some(bdest) }

@@ -1153,6 +1153,37 @@ priv fn broker_mark_session_dispatches_finished(
     }
 }
 
+priv fn broker_query_dispatch_result_json(
+    dispatch_key: str,
+    run_token: str,
+    result: DispatchQueryResult,
+) -> str {
+    let base = result.to_json()
+    let (sealed, verified, host_id_opt): (bool, bool, Option<str>) = match result {
+        .NotAccepted { .. } => (true, true, .None),
+        .Running { identity, .. } => (false, true, .Some(identity.session_id.clone())),
+        .Finished { .. } => (false, true, .None),
+        .Unknown { .. } => (false, false, .None),
+    }
+    let w = std.json.Writer.with_capacity(base.len() + 160u64)
+    w.begin_object()
+    w.field_str("dispatchKey", dispatch_key)
+    w.field_str("runToken", run_token)
+    w.field_bool("sealed", sealed)
+    w.field_bool("verified", verified)
+    if host_id_opt is .Some(hid) {
+        w.field_str("hostId", hid)
+    }
+    w.end_object()
+    let prefix = w.finish()
+    if base.len() > 2u64 && base.byte(0) == '{' && prefix.len() > 2u64 {
+        let head = prefix[0..(prefix.len() - 1u64)].clone()
+        let tail = base[1..base.len()].clone()
+        return "$head,$tail"
+    }
+    base
+}
+
 /// W13-00 `session.queryDispatch` RPC handler.
 /// - Queries per-dispatch status by `(dispatchKey, runToken)`.
 /// - Session open (`session.start`) alone NEVER returns `Running`; only actual prompt delivery does.
@@ -1189,7 +1220,7 @@ priv fn broker_handle_query_dispatch(
         .Some(rec) if rec.run_token != run_token => .Unknown { reason: "dispatch token mismatch" },
         .Some(rec) if !rec.delivered => {
             state.sealed_run_tokens.insert(run_token.clone())
-            .NotAccepted { sealed_token: run_token }
+            .NotAccepted { sealed_token: run_token.clone() }
         },
         .Some(rec) => {
             let host_ok = match expected_host_id {
@@ -1306,7 +1337,7 @@ priv fn broker_handle_query_dispatch(
             state.dispatches.insert(dispatch_key.clone(), move rec)
         }
     }
-    broker_send_result(mut state, mut client, req_id, result.to_json())
+    broker_send_result(mut state, mut client, req_id, broker_query_dispatch_result_json(dispatch_key, run_token, result))
 }
 
 /// Dispatches a single decoded JSON-RPC 2.0 frame for `client` (removed from `state.clients`
@@ -1418,9 +1449,15 @@ pub fn broker_dispatch_json_frame(
     }
 
     if method == "hello" {
-        state.conn_gen += 1
-        client.conn_gen = state.conn_gen
-        broker_send_result(mut state, mut client, req_id, broker_hello_result_json(state, client.conn_gen))
+        let is_probe = acp_json_bool_or(params, "readOnly", false)
+            || acp_json_bool_or(params, "probe", false)
+            || acp_json_opt_str(params, "mode") == .Some("probe")
+        if !is_probe {
+            state.conn_gen += 1
+            client.conn_gen = state.conn_gen
+        }
+        let reported_conn_gen = if is_probe { state.conn_gen } else { client.conn_gen }
+        broker_send_result(mut state, mut client, req_id, broker_hello_result_json(state, reported_conn_gen))
     } else if method == "ping" {
         broker_send_result(mut state, mut client, req_id, broker_ping_result_json(state, now_ms))
     } else if method == "daemon.status" {
@@ -1623,9 +1660,9 @@ pub fn broker_dispatch_json_frame(
     } else if method == "mcp.open" || method == "mcp.write" || method == "mcp.claim" || method == "mcp.close" {
         let _ = broker_handle_mcp_method(mut state, mut client, method, params, now_ms)
         broker_send_result(mut state, mut client, req_id, "{\"ok\":true}")
-    } else if method == "machine.resources" && std.os.target() is .Linux {
+    } else if method == "machine.resources" && (std.os.target() is .Linux || std.os.target() is .MacOs) {
         let snapshot = try {
-            broker_resources(mut state.resources, state.sessions, now_ms, now_ns)?
+            broker_resources_with_disk(mut state.resources, state.sessions, state.paths.root, now_ms, now_ns)?
         } catch {
             _ => {
                 broker_send_error(mut state, mut client, req_id, BrokerRpcError {

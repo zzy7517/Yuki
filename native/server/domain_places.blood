@@ -264,44 +264,14 @@ pub fn places_valid_folder_name(name: str) -> bool {
     true
 }
 
-/// Checks if a regular executable file exists at `path` (`S_IFREG + 0o111`).
+/// Checks if a regular executable file exists at `path` (following leaf symlinks, PM 249).
 pub fn places_is_exec_file(path: str) -> bool needs { std.sys.Fs } {
-    let st = try {
-        std.sys.Fs.stat(path)?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    (st.mode & 0xf000u16) == 0x8000u16 && (st.mode & 0x0049u16) != 0u16
+    host_is_exec_file(path)
 }
 
-/// Searches `PATH` for an executable binary matching `command` (zero subprocesses).
+/// Searches `PATH` for an executable binary matching `command` (zero subprocesses, symlink-aware).
 pub fn places_find_in_path(command: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if command.is_empty() {
-        return .None
-    }
-    for i in 0..command.len() {
-        if command.byte(i) == '/' {
-            return if places_is_exec_file(command) { .Some(command.clone()) } else { .None }
-        }
-    }
-    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
-    let n = path_env.len()
-    let pos: u64 = 0
-    while pos < n {
-        let end = pos
-        while end < n && path_env.byte(end) != ':' {
-            end += 1
-        }
-        let dir = host_str_slice(path_env, pos, end)
-        if !dir.is_empty() {
-            let cand = std.path.join(dir, command)
-            if places_is_exec_file(cand) {
-                return .Some(cand)
-            }
-        }
-        pos = end + 1
-    }
-    .None
+    host_find_in_path(command, .None)
 }
 
 /// Checks if `git_dir` is a common Git directory (`HEAD` file + `objects/` + `refs/` dirs).
@@ -1216,7 +1186,7 @@ pub fn domain_places_dispatch(
         .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
     }
     if action == "capabilities" {
-        return .Some(dpl_handle_capabilities(db, rt, doc))
+        return .Some(dpl_handle_capabilities(db, rt, doc, now_ms))
     }
     if action == "resolve" {
         return .Some(dpl_handle_resolve(db, rt, doc))
@@ -1240,7 +1210,7 @@ pub fn domain_places_dispatch(
         return .Some(dpl_handle_search(db, rt, doc))
     }
     if action == "repos" {
-        return .Some(dpl_handle_repos(db, rt, doc))
+        return .Some(dpl_handle_repos(db, rt, doc, now_ms))
     }
     if action == "importRecent" {
         return .Some(dpl_handle_import_recent())

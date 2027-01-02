@@ -1149,7 +1149,7 @@ priv fn broker_capabilities_json(mut w: std.json.Writer) {
     w.str("session.contextBreakdown")
     w.str("session.nativeUsage")
     w.str("session.records")
-    if std.os.target() is .Linux { w.str("machine.resources") }
+    if std.os.target() is .Linux || std.os.target() is .MacOs { w.str("machine.resources") }
     w.str("session.engineV1")
     w.str("session.driverConfigV1")
     w.str("session.acpEnvV1")
@@ -1212,7 +1212,7 @@ priv fn broker_engine_members_flags_json(
     w.field_bool("goalControl", supports_goal)
     w.field_bool("nativeSessionFile", false)
     w.field_bool("contextBreakdown", true)
-    w.field_bool("resources", std.os.target() is .Linux)
+    w.field_bool("resources", std.os.target() is .Linux || std.os.target() is .MacOs)
     w.end_object()
 }
 

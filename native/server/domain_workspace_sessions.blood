@@ -176,7 +176,7 @@ priv fn dws_agent_fits_workspace(
 ) -> bool needs { SqliteFfi } {
     if ag.system_role.is_some() { return false }
     let ag_mid = dws_agent_machine_id(db, ag.id, primary_id)
-    if ag_mid != target_machine_id { return false }
+    if !api_same_machine(ag_mid, target_machine_id, primary_id) { return false }
     if proj_meta.kind == "agent_home" && proj_meta.owner_agent_id != .Some(ag.id.clone()) { return false }
     true
 }
@@ -237,7 +237,7 @@ priv fn dws_handle_session_create(
                         return .Err { message: "Choose a regular agent.", problem_code: .Some("unknown_agent") }
                     }
                     let ag_mid = dws_agent_machine_id(db, ag.id, primary_id)
-                    if ag_mid != where.machine_id {
+                    if !api_same_machine(ag_mid, where.machine_id, primary_id) {
                         return .Err { message: "Agent is on another machine.", problem_code: .Some("agent_other_machine") }
                     }
                     if proj_meta.kind == "agent_home" && proj_meta.owner_agent_id != .Some(ag.id.clone()) {

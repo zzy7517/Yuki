@@ -434,6 +434,7 @@ test "W13-09 PM 131 pre-delete live safety re-check blocks on late untracked/hid
             keep_ignored_files: true,
             delete_branch: false,
             branch: .Some("yuki/u1"),
+            base: .None,
         }
         let out_u = ws_safe_take_away_worktree_live(
             mut guard,
@@ -465,6 +466,7 @@ test "W13-09 PM 131 pre-delete live safety re-check blocks on late untracked/hid
             keep_ignored_files: true,
             delete_branch: false,
             branch: .Some("yuki/i1"),
+            base: .None,
         }
         let out_i = ws_safe_take_away_worktree_live(
             mut guard,

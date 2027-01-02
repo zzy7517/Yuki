@@ -481,11 +481,28 @@ priv fn dsched_resolve_target(
     }
 }
 
-/// Resolves directory path strictly verifying membership in `project_directory` or git-mode `project_repo_checkout`.
-priv fn dsched_resolve_effective_cwd(db: SqliteDb, project_id: str, directory_id: str) -> str needs { SqliteFfi } {
-    let res: Result<Option<str>, ServerError> = try {
+/// Resolves directory path verifying membership in `project_directory` OR git-mode
+/// `project_repo_checkout`, normalizing `'primary'` literal vs primary UUID when `machine_id`
+/// is non-empty. When `directory_id` is `.Some(non_empty)`, checks that exact directory;
+/// when `.None` (or empty), selects the project's first bound directory on `machine_id`.
+pub fn dsched_resolve_effective_cwd(
+    db: SqliteDb,
+    project_id: str,
+    directory_id: Option<str>,
+    machine_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let primary_id = host_sql_primary_machine_id(db)?
+    let mid_trim = machine_id.trim()
+    let check_machine = !mid_trim.is_empty()
+    let want_primary = check_machine && sched_is_primary_machine(mid_trim, primary_id)
+
+    let explicit_dir: Option<str> = match directory_id {
+        .Some(d) if !d.trim().is_empty() => .Some(d.trim()),
+        _ => .None,
+    }
+    if explicit_dir is .Some(did) {
         let s = db.prepare(
-            "SELECT d.path FROM directory d
+            "SELECT d.path, d.machine_id FROM directory d
              WHERE d.id = ?2 AND (
                EXISTS (SELECT 1 FROM project_directory pd WHERE pd.project_id = ?1 AND pd.directory_id = d.id)
                OR EXISTS (
@@ -496,21 +513,77 @@ priv fn dsched_resolve_effective_cwd(db: SqliteDb, project_id: str, directory_id
         )?
         defer s.finalize_quiet()
         s.bind_text(1, project_id)?
-        s.bind_text(2, directory_id)?
-        match s.step()? {
-            .Row => .Some(s.column_text(0)?),
+        s.bind_text(2, did)?
+        return match s.step()? {
+            .Row => {
+                let path = s.column_text(0)?
+                let d_mid = s.column_text(1)?
+                let mid_ok = if !check_machine {
+                    true
+                } else if want_primary {
+                    sched_is_primary_machine(d_mid, primary_id)
+                } else {
+                    d_mid == mid_trim
+                }
+                if mid_ok { .Some(path) } else { .None }
+            },
             .Done => .None,
         }
     }
-    match res {
-        .Ok(.Some(p)) => p,
-        _ => "",
+
+    // No explicit directory_id: pick first matching `project_directory`, then `project_repo_checkout`.
+    {
+        let s1 = db.prepare(
+            "SELECT d.path, d.machine_id FROM project_directory pd
+             JOIN directory d ON d.id = pd.directory_id
+             WHERE pd.project_id = ?1
+             ORDER BY pd.position ASC, d.created_at ASC;",
+        )?
+        defer s1.finalize_quiet()
+        s1.bind_text(1, project_id)?
+        while s1.step()? is .Row {
+            let path = s1.column_text(0)?
+            let d_mid = s1.column_text(1)?
+            let mid_ok = if !check_machine {
+                true
+            } else if want_primary {
+                sched_is_primary_machine(d_mid, primary_id)
+            } else {
+                d_mid == mid_trim
+            }
+            if mid_ok { return .Some(path) }
+        }
     }
+    {
+        let s2 = db.prepare(
+            "SELECT d.path, d.machine_id FROM project_repo pr
+             JOIN project_repo_checkout pc ON pc.repo_id = pr.id
+             JOIN directory d ON d.id = pc.directory_id
+             WHERE pr.project_id = ?1
+             ORDER BY pr.position ASC, pc.created_at ASC;",
+        )?
+        defer s2.finalize_quiet()
+        s2.bind_text(1, project_id)?
+        while s2.step()? is .Row {
+            let path = s2.column_text(0)?
+            let d_mid = s2.column_text(1)?
+            let mid_ok = if !check_machine {
+                true
+            } else if want_primary {
+                sched_is_primary_machine(d_mid, primary_id)
+            } else {
+                d_mid == mid_trim
+            }
+            if mid_ok { return .Some(path) }
+        }
+    }
+    .None
 }
 
 priv fn dsched_resolve_cwd(db: SqliteDb, project_id: str, directory_id: str) -> str needs { SqliteFfi } {
-    let eff = dsched_resolve_effective_cwd(db, project_id, directory_id)
-    if !eff.is_empty() { return eff }
+    if (try dsched_resolve_effective_cwd(db, project_id, .Some(directory_id.clone()), "")) is .Ok(.Some(p)) && !p.is_empty() {
+        return p
+    }
     match try host_sql_query_opt_text_1(db, "SELECT path FROM directory WHERE id = ?1 LIMIT 1;", directory_id) {
         .Ok(.Some(p)) => p,
         _ => "",
@@ -1210,6 +1283,10 @@ priv fn dsched_handle_update_policy(
         }
     }
 
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(pid) => pid,
+        .Err(err) => return dsched_db_err(err),
+    }
     let target_changed = current.machine_id != target.machine_id
         || current.project_id != target.project_id
         || current.directory_id != target.directory_id
@@ -1217,15 +1294,48 @@ priv fn dsched_handle_update_policy(
         || next_agent != current.agent_id
         || next_rt != current.runtime_id
         || (current.status == "active" && next_status == "completed")
-    if dsched_guard_for_rec(db, rt, .DeleteSchedule, current, transfer_or_complete) is .Some(err) { return err }
+
+    // Only destructive transfers / active->completed transitions require a 2-phase `delete`
+    // remote guard (matching legacy `apps/host/src/schedules/index.ts:updateSchedule`).
+    // Non-destructive name/prompt/cron edits MUST still fail closed when the remote machine
+    // is offline/unreachable/unbound (ADR-0013), without sending `operation="delete"` so
+    // online running schedules can still edit metadata while a run is in flight.
+    let guard_opt: Option<DschedRemoteGuardHandle> = if !sched_is_primary_machine(current.machine_id, primary_id) {
+        if transfer_or_complete {
+            match dsched_remote_guard_open(
+                db, rt, current.machine_id, "delete", [current.id.clone()], .None, "busy", now_ms,
+            ) {
+                .Ok(h) => .Some(move h),
+                .Err(err) => return err,
+            }
+        } else {
+            if dsched_remote_guard_live(db, rt, .PauseSchedule, DschedGuardTarget {
+                schedule_id: "new",
+                machine_id: current.machine_id.clone(),
+                project_id: current.project_id.clone(),
+                cron_expr: next_cron.clone(),
+                status_str: next_status.clone(),
+            }, false) is .Some(err) {
+                return err
+            }
+            .None
+        }
+    } else {
+        .None
+    }
+
     if target.machine_id != current.machine_id {
         if dsched_remote_guard_live(db, rt, .PauseSchedule, DschedGuardTarget {
-            schedule_id: current.id.clone(),
+            schedule_id: "new",
             machine_id: target.machine_id.clone(),
             project_id: target.project_id.clone(),
             cron_expr: next_cron.clone(),
             status_str: next_status.clone(),
         }, false) is .Some(err) {
+            match move guard_opt {
+                .Some(g) => dsched_remote_guard_release_and_close(move g),
+                .None => (),
+            }
             return err
         }
     }
@@ -1291,15 +1401,39 @@ priv fn dsched_handle_update_policy(
             dsched_get(db, id)?
         })?
     }
-    if policy_err is .Some(msg) { return dsched_bad_args(msg) }
+    if policy_err is .Some(msg) {
+        match move guard_opt {
+            .Some(g) => dsched_remote_guard_release_and_close(move g),
+            .None => (),
+        }
+        return dsched_bad_args(msg)
+    }
     let updated = match upd_res {
         .Ok(.Some(r)) => {
             if should_revoke { dsched_purge_pending(mut rt, id) }
+            match move guard_opt {
+                .Some(g) => {
+                    let _ = dsched_remote_guard_apply_and_close(move g)
+                },
+                .None => (),
+            }
             if r.machine_id != current.machine_id { dsched_remote_forget_unused_endpoint(db, current.machine_id) }
             dsched_publish_remote_if_needed(db, rt, r, now_ms)
         },
-        .Ok(.None) => return .Err { message: "schedule missing after update", problem_code: .Some("db_error") },
-        .Err(err) => return dsched_db_err(err),
+        .Ok(.None) => {
+            match move guard_opt {
+                .Some(g) => dsched_remote_guard_release_and_close(move g),
+                .None => (),
+            }
+            return .Err { message: "schedule missing after update", problem_code: .Some("db_error") }
+        },
+        .Err(err) => {
+            match move guard_opt {
+                .Some(g) => dsched_remote_guard_release_and_close(move g),
+                .None => (),
+            }
+            return dsched_db_err(err)
+        },
     }
     let view_json = match try dsched_encode_view(db, updated) {
         .Ok(v) => v,
@@ -1350,8 +1484,29 @@ priv fn dsched_handle_pause(
     if current.status == "completed" {
         return .Err { message: "Schedule is already completed", problem_code: .Some("bad_state") }
     }
-    if dsched_guard_for_rec(db, rt, .PauseSchedule, current, true) is .Some(err) { return err }
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(pid) => pid,
+        .Err(err) => return dsched_db_err(err),
+    }
+    let guard_opt: Option<DschedRemoteGuardHandle> = if !sched_is_primary_machine(current.machine_id, primary_id) {
+        match dsched_remote_guard_open(
+            db, rt, current.machine_id, "pause", [current.id.clone()], .None, "busy", now_ms,
+        ) {
+            .Ok(h) => .Some(move h),
+            .Err(err) => return err,
+        }
+    } else {
+        .None
+    }
     if current.status == "paused" {
+        match move guard_opt {
+            .Some(g) => {
+                if dsched_remote_guard_apply_and_close(move g) is .Err(err) {
+                    return err
+                }
+            },
+            .None => (),
+        }
         let view_json = match try dsched_encode_view(db, current) {
             .Ok(v) => v,
             .Err(err) => return dsched_db_err(err),
@@ -1387,9 +1542,21 @@ priv fn dsched_handle_pause(
     let paused = match upd_res {
         .Ok(r) => {
             dsched_purge_pending(mut rt, id)
+            match move guard_opt {
+                .Some(g) => {
+                    let _ = dsched_remote_guard_apply_and_close(move g)
+                },
+                .None => (),
+            }
             dsched_publish_remote_if_needed(db, rt, r, now_ms)
         },
-        .Err(err) => return dsched_db_err(err),
+        .Err(err) => {
+            match move guard_opt {
+                .Some(g) => dsched_remote_guard_release_and_close(move g),
+                .None => (),
+            }
+            return dsched_db_err(err)
+        },
     }
     let view_json = match try dsched_encode_view(db, paused) {
         .Ok(v) => v,
@@ -1508,7 +1675,20 @@ priv fn dsched_handle_delete(
     let .Some(current) = current_opt else {
         return .Ok { result_json: "{\"deleted\":false}", events: [] }
     }
-    if dsched_guard_for_rec(db, rt, .DeleteSchedule, current, true) is .Some(err) { return err }
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(pid) => pid,
+        .Err(err) => return dsched_db_err(err),
+    }
+    let guard_opt: Option<DschedRemoteGuardHandle> = if !sched_is_primary_machine(current.machine_id, primary_id) {
+        match dsched_remote_guard_open(
+            db, rt, current.machine_id, "delete", [current.id.clone()], .None, "busy", now_ms,
+        ) {
+            .Ok(h) => .Some(move h),
+            .Err(err) => return err,
+        }
+    } else {
+        .None
+    }
     let pending_run_ids = dsched_collect_pending_run_ids(rt, id)
     let del_res: Result<DschedDeleteTxOutcome, ServerError> = try {
         db.with_transaction({ =>
@@ -1534,15 +1714,39 @@ priv fn dsched_handle_delete(
     let deleted = match del_res {
         .Ok(.Deleted) => {
             dsched_purge_pending(mut rt, id)
+            match move guard_opt {
+                .Some(g) => {
+                    let _ = dsched_remote_guard_apply_and_close(move g)
+                },
+                .None => (),
+            }
             dsched_remote_forget_unused_endpoint(db, current.machine_id)
             true
         },
-        .Ok(.NotFound) => false,
-        .Ok(.Busy) => return .Err {
-            message: "Schedule '$id' has a run in progress; wait for completion before deleting",
-            problem_code: .Some("busy"),
+        .Ok(.NotFound) => {
+            match move guard_opt {
+                .Some(g) => dsched_remote_guard_release_and_close(move g),
+                .None => (),
+            }
+            false
         },
-        .Err(err) => return dsched_db_err(err),
+        .Ok(.Busy) => {
+            match move guard_opt {
+                .Some(g) => dsched_remote_guard_release_and_close(move g),
+                .None => (),
+            }
+            return .Err {
+                message: "Schedule '$id' has a run in progress; wait for completion before deleting",
+                problem_code: .Some("busy"),
+            }
+        },
+        .Err(err) => {
+            match move guard_opt {
+                .Some(g) => dsched_remote_guard_release_and_close(move g),
+                .None => (),
+            }
+            return dsched_db_err(err)
+        },
     }
     let ev_data = "{\"id\":${std.json.encode<str>(id)},\"deleted\":${if deleted { "true" } else { "false" }}}"
     .Ok {

@@ -155,9 +155,12 @@ priv fn mem_dom_merge_legacy_sqlite(legacy_path: str, mdb: SqliteDb) needs { Sql
                 ins.bind_i64(16, sel.column_i64(15))?
                 ins.bind_i64(17, sel.column_i64(16))?
                 let _ = ins.step()?
-                let tstr = tool ?? ""
-                insert_fts_row(mdb, "INSERT OR IGNORE INTO memory_events_fts_u61 (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
-                insert_fts_row(mdb, "INSERT OR IGNORE INTO memory_events_fts_tri (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
+                // FTS5 rejects `INSERT OR IGNORE` on existing rowid with SQLITE_CONSTRAINT!
+                if mdb.query_i64("SELECT changes();")? > 0i64 {
+                    let tstr = tool ?? ""
+                    insert_fts_row(mdb, "INSERT INTO memory_events_fts_u61 (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
+                    insert_fts_row(mdb, "INSERT INTO memory_events_fts_tri (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
+                }
             }
         }
         if host_sql_has_table(old_db, "memory_event_texts") {
@@ -239,7 +242,13 @@ priv fn mem_dom_open_db(data_dir: str) -> SqliteDb needs { SqliteFfi, std.sys.Fs
              );",
         )?
         if should_merge_legacy {
-            mem_dom_merge_legacy_sqlite(legacy_path, mdb) ?? ()
+            if (try mem_dom_merge_legacy_sqlite(legacy_path, mdb)) is .Ok(()) {
+                // Remove merged legacy `memory.sqlite` (and WAL sidecars) so subsequent opens
+                // do not repeatedly re-scan or risk stale-file drift.
+                std.sys.Fs.remove(legacy_path) ?? ()
+                std.sys.Fs.remove("$legacy_path-wal") ?? ()
+                std.sys.Fs.remove("$legacy_path-shm") ?? ()
+            }
         }
     }) is .Err(err) {
         mdb.close_quiet()
@@ -277,11 +286,11 @@ priv fn mem_dom_refresh_visibility_only(
     leader_id: Option<str>,
 ) needs { SqliteFfi } fails { ServerError } {
     let conv_rows = load_host_conversations(host_db)?
-    let host_conv_ids: Vec<str> = Vec.with_capacity(conv_rows.len())
+    let host_conv_ids: Set<str> = Set.new()
     mdb.with_transaction() {
         for i in 0..conv_rows.len() {
             let c = conv_rows[i]
-            host_conv_ids.push(c.id.clone())
+            let _ = host_conv_ids.insert(c.id.clone())
             let sid = "conv:${c.id}"
             if mem_conversation_scope(c, leader_id) is .Some(scope) {
                 // Only refresh existing rows while indexing is paused.
@@ -299,7 +308,71 @@ priv fn mem_dom_refresh_visibility_only(
                 hide_memory_session(mdb, sid, is_arch, c.deleted || c.project_deleted || !is_arch)?
             }
         }
-        mark_removed_conversations_deleted(mdb, host_conv_ids.slice(0, host_conv_ids.len()))?
+        mark_removed_conversations_deleted(mdb, host_conv_ids)?
+
+        // PM 166 / PM 218: Also refresh existing `task:*` sessions' archived/deleted/scope
+        // visibility while log indexing is paused!
+        if host_sql_has_table(host_db, "task") {
+            let has_pdel = host_table_has_col(host_db, "project", "deleted_at")?
+            let has_tarch = host_table_has_col(host_db, "task", "archived_at")?
+            let has_pname = host_table_has_col(host_db, "project", "name")?
+            let pdel_col = if has_pdel { "p.deleted_at" } else { "NULL" }
+            let tarch_col = if has_tarch { "t.archived_at" } else { "NULL" }
+            let pname_col = if has_pname { "p.name" } else { "NULL" }
+            let host_task_sids: Set<str> = Set.new()
+            {
+                let tstmt = host_db.prepare(
+                    "SELECT t.id, t.project_id, t.title, $tarch_col, t.created_at, t.updated_at,
+                            $pname_col, p.kind, p.archived, $pdel_col
+                     FROM task t JOIN project p ON p.id = t.project_id;",
+                )?
+                defer tstmt.finalize_quiet()
+                while tstmt.step()? is .Row {
+                    let tid = tstmt.column_text(0)?
+                    let pid = tstmt.column_text(1)?
+                    let title = tstmt.column_text(2)?
+                    let t_arch = !tstmt.column_is_null(3)?
+                    let created = tstmt.column_i64(4)
+                    let updated = tstmt.column_i64(5)
+                    let pname = tstmt.column_text_opt(6)?
+                    let pkind = tstmt.column_text(7)?
+                    let p_arch = tstmt.column_i64(8) != 0
+                    let p_del = !tstmt.column_is_null(9)?
+                    let sid = "task:$tid"
+                    let _ = host_task_sids.insert(sid.clone())
+                    if pkind == "project" && !t_arch && !p_arch && !p_del && !pid.is_empty() {
+                        let scope = "project:$pid"
+                        let changed = mdb.prepare(
+                            "SELECT 1 FROM memory_sessions WHERE id = ?1
+                             AND (archived OR deleted OR scope <> ?2 OR project_id IS NOT ?3);",
+                        )?
+                        defer changed.finalize_quiet()
+                        changed.bind_text(1, sid)?
+                        changed.bind_text(2, scope)?
+                        changed.bind_text(3, pid)?
+                        if changed.step()? is .Row {
+                            upsert_memory_session(
+                                mdb, sid, scope, .Some(pid), pname, .None, .Some(tid),
+                                title, "task", created, updated, false, false,
+                            )?
+                        }
+                    } else {
+                        let is_arch = t_arch || p_arch
+                        hide_memory_session(mdb, sid, is_arch, p_del || !is_arch)?
+                    }
+                }
+            }
+            let to_del: Vec<str> = []
+            {
+                let dsel = mdb.prepare("SELECT id FROM memory_sessions WHERE id LIKE 'task:%' AND deleted = 0;")?
+                defer dsel.finalize_quiet()
+                while dsel.step()? is .Row {
+                    let sid = dsel.column_text(0)?
+                    if !host_task_sids.contains(sid) { to_del.push(sid) }
+                }
+            }
+            for i in 0..to_del.len() { hide_memory_session(mdb, to_del[i], false, true)? }
+        }
     }?
 }
 
@@ -322,17 +395,7 @@ priv fn mem_dom_sync_if_enabled(host_db: SqliteDb, mdb: SqliteDb) needs { Sqlite
         return
     }
     let leader_id = mem_dom_global_leader_conv_id(host_db)?
-    let log_disabled = match host_db_get_setting(host_db, "memory.logIndexEnabled")? {
-        .Some(row) => row.value.trim() == "false",
-        .None => match host_db_get_setting(host_db, "leader.memory")? {
-            .Some(lrow) => match host_json_with_object(lrow.value, { d => acp_json_opt_bool(d, "logIndexEnabled") }) {
-                .Ok(.Some(false)) => true,
-                _ => false,
-            },
-            .None => false,
-        },
-    }
-    if log_disabled {
+    if !mem_log_index_is_enabled(host_db)? {
         mem_dom_refresh_visibility_only(host_db, mdb, leader_id)?
         return
     }
@@ -818,10 +881,11 @@ priv fn mem_dom_handle_overview(
     .Ok { result_json: w.finish(), events: [] }
 }
 
-priv fn mem_dom_handle_read_scope(
+priv fn mem_dom_handle_read_scope_inner(
     host_db: SqliteDb,
     data_dir: str,
     doc: std.json.Cursor,
+    lt_json_opt: Option<str>,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let raw_scope = acp_json_opt_str(doc, "scope") ?? ""
@@ -830,7 +894,6 @@ priv fn mem_dom_handle_read_scope(
         .Err(err_res) => return err_res,
     }
     let include_inactive = acp_json_opt_bool(doc, "includeInactive") ?? false
-    let include_lt = acp_json_opt_bool(doc, "includeLongTerm") ?? true
     let raw_limit = acp_json_opt_i64(doc, "sessionLimit") ?? 50i64
     let session_limit = if raw_limit < 1i64 { 1i64 } else if raw_limit > 100i64 { 100i64 } else { raw_limit }
     let lt_page = acp_json_opt_i64(doc, "longTermPage") ?? 1i64
@@ -898,27 +961,6 @@ priv fn mem_dom_handle_read_scope(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
     }
 
-    let lt_json_opt: Option<str> = if include_lt {
-        match try mem_load_longterm_config(host_db, data_dir) {
-            .Ok((lt_cfg, _)) if lt_cfg.provider == "mastra" => {
-                match try mem_mastra_inspect(data_dir, resolved.scope, lt_page) {
-                    .Ok((txt, more)) => {
-                        let lw = std.json.Writer.with_capacity(128 + txt.len())
-                        lw.begin_object()
-                        lw.field_str("provider", "mastra")
-                        lw.field_bool("enabled", lt_cfg.enabled)
-                        lw.field_str("text", txt)
-                        lw.field_bool("hasMore", more)
-                        lw.end_object()
-                        .Some(lw.finish())
-                    },
-                    .Err(_) => .None,
-                }
-            },
-            _ => .None,
-        }
-    } else { .None }
-
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"entries\":[")
     for i in 0..entries.len() {
@@ -941,6 +983,96 @@ priv fn mem_dom_handle_read_scope(
     }
     out.push_byte('}')
     .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn mem_dom_encode_lt_inspect(lt_res: MemLongTermInspectResult) -> str {
+    let lw = std.json.Writer.with_capacity(128 + lt_res.text.len())
+    lw.begin_object()
+    lw.field_str("provider", lt_res.provider)
+    lw.field_bool("enabled", lt_res.enabled)
+    lw.field_str("text", lt_res.text)
+    lw.field_bool("hasMore", lt_res.has_more)
+    lw.end_object()
+    lw.finish()
+}
+
+priv fn mem_dom_handle_read_scope(
+    host_db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let raw_scope = acp_json_opt_str(doc, "scope") ?? ""
+    let resolved = match mem_dom_require_scope(host_db, raw_scope) {
+        .Ok(r) => r,
+        .Err(err_res) => return err_res,
+    }
+    let include_lt = acp_json_opt_bool(doc, "includeLongTerm") ?? true
+    let lt_page = acp_json_opt_i64(doc, "longTermPage") ?? 1i64
+    if lt_page < 1i64 {
+        return .Err { message: "Choose a valid memory page.", problem_code: .Some("invalid_page") }
+    }
+    let lt_json_opt: Option<str> = if include_lt {
+        let cfg_opt: Option<MemLongTermConfig> = match try mem_load_longterm_config(host_db, data_dir) {
+            .Ok((c, _)) => .Some(c),
+            .Err(_) => .None,
+        }
+        match cfg_opt {
+            .Some(cfg) if cfg.enabled && cfg.provider == "mastra" => {
+                let (text, has_more) = match try mem_mastra_inspect(data_dir, resolved.scope, lt_page) {
+                    .Ok(pair) => pair,
+                    .Err(_) => ("", false),
+                }
+                .Some(mem_dom_encode_lt_inspect(MemLongTermInspectResult {
+                    provider: "mastra",
+                    enabled: true,
+                    text,
+                    has_more,
+                }))
+            },
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    mem_dom_handle_read_scope_inner(host_db, data_dir, doc, lt_json_opt, now_ms)
+}
+
+priv fn mem_dom_handle_read_scope_full(
+    host_db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
+    let raw_scope = acp_json_opt_str(doc, "scope") ?? ""
+    let resolved = match mem_dom_require_scope(host_db, raw_scope) {
+        .Ok(r) => r,
+        .Err(err_res) => return err_res,
+    }
+    let include_lt = acp_json_opt_bool(doc, "includeLongTerm") ?? true
+    let lt_page = acp_json_opt_i64(doc, "longTermPage") ?? 1i64
+    if lt_page < 1i64 {
+        return .Err { message: "Choose a valid memory page.", problem_code: .Some("invalid_page") }
+    }
+    let lt_json_opt: Option<str> = if include_lt {
+        let cfg_enabled = match try mem_load_longterm_config(host_db, data_dir) {
+            .Ok((c, _)) => c.enabled,
+            .Err(_) => false,
+        }
+        if cfg_enabled {
+            match domain_memory_read_longterm(
+                host_db, data_dir, resolved.scope, lt_page, .Some("long_term"), .None, now_ms,
+            ) {
+                .Ok(lt_res) => .Some(mem_dom_encode_lt_inspect(lt_res)),
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    mem_dom_handle_read_scope_inner(host_db, data_dir, doc, lt_json_opt, now_ms)
 }
 
 priv fn mem_dom_handle_set_note(
@@ -1001,31 +1133,37 @@ priv fn mem_dom_handle_set_note(
         .Err(_) => "$now_ms",
     }
     let note_id = "note-$now_ms-$tok"
+    let scope_vars = mem_scope_variants(resolved.scope)
     let write_res: Result<(), ServerError> = try {
         mdb.with_transaction() {
-            // Find any currently active note ids for this (scope, key) to record superseded_by.
+            // Find any currently active note ids for this (scope, key) across both `project:` and legacy `project-`.
             let old_ids: Vec<str> = []
-            {
+            if !scope_vars.is_empty() {
+                let v_ph = mem_build_qmarks(1, scope_vars.len())
+                let key_idx = 1 + scope_vars.len().to_i32()
                 let sel = mdb.prepare(
                     "SELECT id FROM memory_hot_cache
-                     WHERE scope = ?1 AND cache_key = ?2 AND status = 'active';",
+                     WHERE scope IN ($v_ph) AND cache_key = ?$key_idx AND status = 'active';",
                 )?
                 defer sel.finalize_quiet()
-                sel.bind_text(1, resolved.scope)?
-                sel.bind_text(2, redacted_key)?
+                for vi in 0..scope_vars.len() { sel.bind_text(1 + vi.to_i32(), scope_vars[vi])? }
+                sel.bind_text(key_idx, redacted_key)?
                 while sel.step()? is .Row {
                     old_ids.push(sel.column_text(0)?)
                 }
             }
             if !old_ids.is_empty() {
+                let v_ph = mem_build_qmarks(3, scope_vars.len())
+                let key_idx = 3 + scope_vars.len().to_i32()
                 let sup = mdb.prepare(
-                    "UPDATE memory_hot_cache SET status = 'superseded', updated_at = ?1
-                     WHERE scope = ?2 AND cache_key = ?3 AND status = 'active';",
+                    "UPDATE memory_hot_cache SET status = 'superseded', superseded_by = ?1, updated_at = ?2
+                     WHERE scope IN ($v_ph) AND cache_key = ?$key_idx AND status = 'active';",
                 )?
                 defer sup.finalize_quiet()
-                sup.bind_i64(1, now_ms)?
-                sup.bind_text(2, resolved.scope)?
-                sup.bind_text(3, redacted_key)?
+                sup.bind_text(1, note_id)?
+                sup.bind_i64(2, now_ms)?
+                for vi in 0..scope_vars.len() { sup.bind_text(3 + vi.to_i32(), scope_vars[vi])? }
+                sup.bind_text(key_idx, redacted_key)?
                 let _ = sup.step()?
 
                 for i in 0..old_ids.len() {
@@ -1132,24 +1270,27 @@ priv fn mem_dom_handle_remove_note(
         return .Ok { result_json: "{\"removed\":false}", events: [] }
     }
 
-    let upd_res: Result<(), ServerError> = try {
+    let scope_vars = mem_scope_variants(resolved.scope)
+    let upd_res: Result<bool, ServerError> = try {
+        let v_ph = mem_build_qmarks(3, scope_vars.len())
         let stmt = mdb.prepare(
             "UPDATE memory_hot_cache SET status = 'invalidated', updated_at = ?1
-             WHERE id = ?2 AND scope = ?3;",
+             WHERE id = ?2 AND scope IN ($v_ph);",
         )?
         defer stmt.finalize_quiet()
         stmt.bind_i64(1, now_ms)?
         stmt.bind_text(2, note_id)?
-        stmt.bind_text(3, resolved.scope)?
+        for vi in 0..scope_vars.len() { stmt.bind_text(3 + vi.to_i32(), scope_vars[vi])? }
         let _ = stmt.step()?
-        .Ok(())
+        .Ok(mdb.query_i64("SELECT changes();")? > 0i64)
     } catch {
         err => .Err(err),
     }
-    if upd_res is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
+    let removed = match upd_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
     }
-    .Ok { result_json: "{\"removed\":true}", events: [] }
+    .Ok { result_json: if removed { "{\"removed\":true}" } else { "{\"removed\":false}" }, events: [] }
 }
 
 priv fn mem_dom_handle_restore_note(
@@ -1189,33 +1330,42 @@ priv fn mem_dom_handle_restore_note(
         return .Ok { result_json: "{\"restored\":false,\"entry\":null}", events: [] }
     }
 
-    let tx_res: Result<(), ServerError> = try {
+    let scope_vars = mem_scope_variants(resolved.scope)
+    let tx_res: Result<bool, ServerError> = try {
+        let updated = false
         mdb.with_transaction() {
-            // Supersede any other active note with the same key in this scope.
+            // Supersede any other active note with the same key in this scope (both `project:` & `project-`).
             let old_active: Vec<str> = []
-            {
+            if !scope_vars.is_empty() {
+                let v_ph = mem_build_qmarks(1, scope_vars.len())
+                let key_idx = 1 + scope_vars.len().to_i32()
+                let id_idx = key_idx + 1i32
                 let sel = mdb.prepare(
                     "SELECT id FROM memory_hot_cache
-                     WHERE scope = ?1 AND cache_key = ?2 AND status = 'active' AND id != ?3;",
+                     WHERE scope IN ($v_ph) AND cache_key = ?$key_idx AND status = 'active' AND id != ?$id_idx;",
                 )?
                 defer sel.finalize_quiet()
-                sel.bind_text(1, resolved.scope)?
-                sel.bind_text(2, row.key)?
-                sel.bind_text(3, note_id)?
+                for vi in 0..scope_vars.len() { sel.bind_text(1 + vi.to_i32(), scope_vars[vi])? }
+                sel.bind_text(key_idx, row.key)?
+                sel.bind_text(id_idx, note_id)?
                 while sel.step()? is .Row {
                     old_active.push(sel.column_text(0)?)
                 }
             }
             if !old_active.is_empty() {
+                let v_ph = mem_build_qmarks(3, scope_vars.len())
+                let key_idx = 3 + scope_vars.len().to_i32()
+                let id_idx = key_idx + 1i32
                 let sup = mdb.prepare(
-                    "UPDATE memory_hot_cache SET status = 'superseded', updated_at = ?1
-                     WHERE scope = ?2 AND cache_key = ?3 AND status = 'active' AND id != ?4;",
+                    "UPDATE memory_hot_cache SET status = 'superseded', superseded_by = ?1, updated_at = ?2
+                     WHERE scope IN ($v_ph) AND cache_key = ?$key_idx AND status = 'active' AND id != ?$id_idx;",
                 )?
                 defer sup.finalize_quiet()
-                sup.bind_i64(1, now_ms)?
-                sup.bind_text(2, resolved.scope)?
-                sup.bind_text(3, row.key)?
-                sup.bind_text(4, note_id)?
+                sup.bind_text(1, note_id)?
+                sup.bind_i64(2, now_ms)?
+                for vi in 0..scope_vars.len() { sup.bind_text(3 + vi.to_i32(), scope_vars[vi])? }
+                sup.bind_text(key_idx, row.key)?
+                sup.bind_text(id_idx, note_id)?
                 let _ = sup.step()?
 
                 for i in 0..old_active.len() {
@@ -1233,20 +1383,22 @@ priv fn mem_dom_handle_restore_note(
             }
 
             {
+                let v_ph = mem_build_qmarks(3, scope_vars.len())
                 let act = mdb.prepare(
                     "UPDATE memory_hot_cache
                      SET status = 'active', superseded_by = NULL,
                          expires_at = CASE WHEN expires_at IS NOT NULL AND expires_at <= ?1 THEN NULL ELSE expires_at END,
                          updated_at = ?1
-                     WHERE id = ?2 AND scope = ?3;",
+                     WHERE id = ?2 AND scope IN ($v_ph);",
                 )?
                 defer act.finalize_quiet()
                 act.bind_i64(1, now_ms)?
                 act.bind_text(2, note_id)?
-                act.bind_text(3, resolved.scope)?
+                for vi in 0..scope_vars.len() { act.bind_text(3 + vi.to_i32(), scope_vars[vi])? }
                 let _ = act.step()?
+                updated = mdb.query_i64("SELECT changes();")? > 0i64
             }
-            {
+            if updated {
                 let ext = mdb.prepare(
                     "INSERT INTO memory_hot_cache_ext (id, created_at, expires_at, superseded_by)
                      VALUES (?1, ?2, NULL, NULL)
@@ -1261,12 +1413,16 @@ priv fn mem_dom_handle_restore_note(
                 let _ = ext.step()?
             }
         }?
-        .Ok(())
+        .Ok(updated)
     } catch {
         err => .Err(err),
     }
-    if tx_res is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
+    let did_restore = match tx_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
+    }
+    if !did_restore {
+        return .Ok { result_json: "{\"restored\":false,\"entry\":null}", events: [] }
     }
 
     let restored = match try mem_dom_read_cache_row(mdb, resolved.scope, note_id) {
@@ -1341,6 +1497,8 @@ priv fn mem_dom_handle_read_events(
         return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
     }
 
+    let scope_vars = mem_scope_variants(resolved.scope)
+    let ev_sc_ph = mem_build_qmarks(2, scope_vars.len())
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"events\":[")
     let emitted: u64 = 0
@@ -1354,12 +1512,12 @@ priv fn mem_dom_handle_read_events(
                  FROM memory_events e
                  JOIN memory_sessions s ON s.id = e.session_id
                  LEFT JOIN memory_event_texts t ON t.event_id = e.id
-                 WHERE e.id = ?1 AND s.scope = ?2 AND s.archived = 0 AND s.deleted = 0
+                 WHERE e.id = ?1 AND s.scope IN ($ev_sc_ph) AND s.archived = 0 AND s.deleted = 0
                  LIMIT 1;",
             )?
             defer stmt.finalize_quiet()
             stmt.bind_i64(1, eid)?
-            stmt.bind_text(2, resolved.scope)?
+            for vi in 0..scope_vars.len() { stmt.bind_text(2 + vi.to_i32(), scope_vars[vi])? }
             match stmt.step()? {
                 .Done => .Ok(.None),
                 .Row => {
@@ -1516,15 +1674,17 @@ priv fn mem_dom_handle_read_session(
         return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
     }
 
+    let scope_vars = mem_scope_variants(resolved.scope)
+    let rs_sc_ph = mem_build_qmarks(2, scope_vars.len())
     let sess_meta_res: Result<Option<(str, str, i64)>, ServerError> = try {
         let s = mdb.prepare(
             "SELECT title, scope, event_count FROM memory_sessions
-             WHERE id = ?1 AND scope = ?2 AND archived = 0 AND deleted = 0
+             WHERE id = ?1 AND scope IN ($rs_sc_ph) AND archived = 0 AND deleted = 0
              LIMIT 1;",
         )?
         defer s.finalize_quiet()
         s.bind_text(1, session_id)?
-        s.bind_text(2, resolved.scope)?
+        for vi in 0..scope_vars.len() { s.bind_text(2 + vi.to_i32(), scope_vars[vi])? }
         match s.step()? {
             .Done => .Ok(.None),
             .Row => .Ok(.Some((s.column_text(0)?, s.column_text(1)?, s.column_i64(2)))),
@@ -1653,7 +1813,37 @@ pub fn domain_memory_ops() -> Vec<HostWireOpDesc> {
     ops
 }
 
-/// Dispatches all 8 canonical P0 `memory.*` operations.
+priv fn mem_dom_validate_dispatch_args(
+    caller: CallerContext,
+    target: str,
+    action: str,
+    args_raw: str,
+) -> Result<std.bytes.Bytes, HostApiCallResult> {
+    if !caller_permits_op(caller, target, action) {
+        return .Err(.Err {
+            message: "insufficient_scope: $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let bytes = std.bytes.Bytes.with_capacity(src.len())
+    bytes.push_str(src)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Err(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err(.Err { message: "empty JSON arguments", problem_code: .Some("bad_args") })
+    }
+    if acp_json_kind_or_null(doc) != .Object {
+        return .Err(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    }
+    .Ok(bytes)
+}
+
+/// Dispatches all 8 canonical P0 `memory.*` operations (local SQLite + Mastra without network).
 pub fn domain_memory_dispatch(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1666,26 +1856,13 @@ pub fn domain_memory_dispatch(
     if target != "memory" {
         return .None
     }
-    if !caller_permits_op(caller, target, action) {
-        return .Some(.Err {
-            message: "insufficient_scope: $target.$action",
-            problem_code: .Some("insufficient_scope"),
-        })
+    let bytes = match mem_dom_validate_dispatch_args(caller, target, action, args_raw) {
+        .Ok(b) => b,
+        .Err(err_res) => return .Some(err_res),
     }
-    let src = if args_raw.is_empty() { "{}" } else { args_raw }
-    let bytes = std.bytes.Bytes.with_capacity(src.len())
-    bytes.push_str(src)
     let cur = std.json.Cursor.new(bytes.view_of())
-    let doc_opt = try {
-        cur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
-    }
-    let .Some(doc) = doc_opt else {
-        return .Some(.Err { message: "empty JSON arguments", problem_code: .Some("bad_args") })
-    }
-    if acp_json_kind_or_null(doc) != .Object {
-        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else {
+        return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") })
     }
     let data_dir = rt.subs.data_dir.clone()
     if action == "overview" {
@@ -1713,6 +1890,35 @@ pub fn domain_memory_dispatch(
         return .Some(mem_dom_handle_read_session(db, data_dir, doc))
     }
     .None
+}
+
+/// Full network-capable `memory.*` dispatcher for `host_registry_dispatch`: supports EverOS Cloud v2
+/// reads in `memory.readScope` in addition to SQLite + Mastra.
+pub fn domain_memory_dispatch_full(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, TlsFfi } {
+    if target != "memory" {
+        return .None
+    }
+    if action != "readScope" {
+        return domain_memory_dispatch(db, mut rt, target, action, args_raw, caller, now_ms)
+    }
+    let bytes = match mem_dom_validate_dispatch_args(caller, target, action, args_raw) {
+        .Ok(b) => b,
+        .Err(err_res) => return .Some(err_res),
+    }
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else {
+        return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") })
+    }
+    let data_dir = rt.subs.data_dir.clone()
+    .Some(mem_dom_handle_read_scope_full(db, data_dir, doc, now_ms))
 }
 
 /// `D14 Memory` has no independent top-level state target (notes refresh `conversations.memory`).

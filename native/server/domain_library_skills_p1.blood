@@ -292,6 +292,40 @@ priv fn lib_dom_is_safe_git_user(user: str) -> bool {
     true
 }
 
+/// Extracts normalized `owner/repo` from a git URL (`https://github.com/owner/repo.git`,
+/// `git@github.com:owner/repo.git`, or `owner/repo`) for skills market `have` matching.
+priv fn lib_dom_skill_owner_repo(url: str) -> str {
+    let end = for i in 0..url.len() {
+        let c = url.byte(i)
+        if c == '?' || c == '#' { break i }
+    } else { url.len() }
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    let trimmed = url[0..end].clone()
+    let clean = if trimmed.ends_with(".git") && trimmed.len() > 4 {
+        trimmed[0..(trimmed.len() - 4)].clone()
+    } else {
+        trimmed
+    }
+    let repo_start = clean.len()
+    while repo_start > 0 && clean.byte(repo_start - 1) != '/' && clean.byte(repo_start - 1) != ':' {
+        repo_start -= 1
+    }
+    if repo_start == 0 {
+        return clean
+    }
+    let repo = clean[repo_start..clean.len()].clone()
+    let owner_end = repo_start - 1
+    let owner_start = owner_end
+    while owner_start > 0 && clean.byte(owner_start - 1) != '/' && clean.byte(owner_start - 1) != ':' {
+        owner_start -= 1
+    }
+    let owner = clean[owner_start..owner_end].clone()
+    if owner.is_empty() || repo.is_empty() || owner == "https:" || owner == "http:" || owner == "ssh:" {
+        return repo
+    }
+    "$owner/$repo"
+}
+
 priv fn lib_dom_skill_repo_name(url: str) -> str {
     let end = for i in 0..url.len() {
         let c = url.byte(i)
@@ -366,8 +400,7 @@ pub fn lib_dom_skill_git_env() -> Vec<str> needs { std.sys.Env } {
             || k == "SSH_ASKPASS_REQUIRE"
             || k == "GIT_SSH"
             || k == "LC_ALL"
-            || k == "YUKI_SUPERVISOR"
-            || k == "YUKI_SUPERVISOR_TOKEN"
+            || host_is_supervisor_env_key(k)
         {
             continue
         }
@@ -873,24 +906,72 @@ priv fn lib_dom_skill_check_one_update(
         .Ok(a) => a,
         .Err(msg) => return .Err((msg, "gitAddress")),
     }
+    let new_commit_opt: Option<str> = .None
     let (up_state, up_note): (str, Option<str>) = match lib_dom_skill_remote_head(data_dir, addr.url, addr.ref_name, now_ms) {
         .Ok(.Some(head_sha)) => {
             if row.commit_id == .Some(head_sha.clone()) {
                 ("current", .None)
             } else {
-                ("available", .Some(head_sha))
+                // Shallow-checkout upstream to check whether `subPath` still has `SKILL.md`
+                // and whether its tree hash actually changed (avoids false positives on
+                // unrelated monorepo commits and detects deleted subpaths as `gone`).
+                match lib_dom_skill_git_checkout(data_dir, addr, now_ms) {
+                    .Ok((scratch_dir, checked_sha)) => {
+                        defer lib_dom_rm_tree_quiet(scratch_dir)
+                        let src_dir_res: Result<str, str> = match addr.sub_path {
+                            .Some(sp) => lib_dom_skill_safe_subpath(scratch_dir, sp),
+                            .None => Result.Ok(scratch_dir.clone()),
+                        }
+                        match src_dir_res {
+                            .Err(_) => ("gone", .None),
+                            .Ok(src_dir) => {
+                                let has_md = lib_skill_preview_file(src_dir, "SKILL.md", LIB_DOM_SKILL_MAX_TEXT_BYTES) is .Ok { .. }
+                                if !has_md {
+                                    ("gone", .None)
+                                } else {
+                                    let up_hash = lib_dom_skill_tree_hash(src_dir)
+                                    let sha_final = if checked_sha.is_empty() { head_sha.clone() } else { checked_sha }
+                                    if up_hash == .Some(row.hash.clone()) {
+                                        new_commit_opt = .Some(sha_final)
+                                        ("current", .None)
+                                    } else {
+                                        let short_sha = if sha_final.len() > 7 {
+                                            sha_final[0..7].clone()
+                                        } else {
+                                            sha_final
+                                        }
+                                        ("available", .Some(short_sha))
+                                    }
+                                }
+                            },
+                        }
+                    },
+                    .Err(msg) => ("failed", .Some(msg)),
+                }
             }
         },
         .Ok(.None) => ("gone", .None),
         .Err(msg) => ("failed", .Some(msg)),
     }
     let res: Result<(), ServerError> = try {
-        let s = db.prepare("UPDATE skill SET update_state = ?1, update_note = ?2, updated_at = ?3 WHERE id = ?4;")?
+        let s = if new_commit_opt.is_some() {
+            db.prepare("UPDATE skill SET commit_id = ?1, update_state = ?2, update_note = ?3, updated_at = ?4 WHERE id = ?5;")?
+        } else {
+            db.prepare("UPDATE skill SET update_state = ?1, update_note = ?2, updated_at = ?3 WHERE id = ?4;")?
+        }
         defer s.finalize_quiet()
-        s.bind_text(1, up_state)?
-        s.bind_opt_text(2, up_note)?
-        s.bind_i64(3, now_ms)?
-        s.bind_text(4, row.id)?
+        if new_commit_opt is .Some(nc) {
+            s.bind_text(1, nc)?
+            s.bind_text(2, up_state)?
+            s.bind_opt_text(3, up_note)?
+            s.bind_i64(4, now_ms)?
+            s.bind_text(5, row.id)?
+        } else {
+            s.bind_text(1, up_state)?
+            s.bind_opt_text(2, up_note)?
+            s.bind_i64(3, now_ms)?
+            s.bind_text(4, row.id)?
+        }
         let _ = s.step()?
         .Ok(())
     } catch {
@@ -947,9 +1028,13 @@ priv fn lib_dom_skill_apply_one_update(
         return .Err(("only git skills can be updated", "notGit"))
     }
     let folder = lib_dom_skill_folder(data_dir, row.id)
+    let edited = false
     if lib_dom_skill_tree_hash(folder) is .Some(cur_h) {
-        if cur_h != row.hash && !replace_edited {
-            return .Err(("skill was changed in the library; pass replaceEdited to replace it", "edited"))
+        if cur_h != row.hash {
+            edited = true
+            if !replace_edited {
+                return .Err(("skill was changed in the library; pass replaceEdited to replace it", "edited"))
+            }
         }
     }
     let addr = match lib_dom_skill_parse_git_address(row.source, row.ref_name, row.sub_path) {
@@ -1067,7 +1152,24 @@ priv fn lib_dom_skill_apply_one_update(
         if had_old { match try std.sys.Fs.rename(backup, folder) { .Ok(_) | .Err(_) => () } }
         return .Err((err.format(), "db_error"))
     }
-    if had_old { lib_dom_rm_tree_quiet(backup) }
+    if had_old {
+        if edited {
+            let bdir = lib_dom_skill_backups_dir(data_dir)
+            let bstem = "edited-${lib_dom_safe_backup_seg(row.name)}-$now_ms"
+            match lib_skill_backup_move(backup, bdir, bstem) {
+                .Ok(bdest) => {
+                    let note_path = "$bdest.txt"
+                    let note = host_str_bytes("Local edits to skill \"${row.name}\" were backed up here before updating from ${row.source}.\n")
+                    match try std.sys.Fs.write_atomic(note_path, note.view_of()) {
+                        .Ok(()) | .Err(_) => (),
+                    }
+                },
+                .Err(_) => lib_dom_rm_tree_quiet(backup),
+            }
+        } else {
+            lib_dom_rm_tree_quiet(backup)
+        }
+    }
     if (try lib_dom_skill_get_row(db, row.id)) is .Ok(.Some(after_row)) {
         lib_dom_skill_reconcile(db, data_dir, after_row, .Some(row.name.clone()), true, now_ms)
     }
@@ -1337,7 +1439,7 @@ priv fn lib_skill_market_fetch_live(
     q: str,
     now_ms: i64,
 ) -> Option<(Vec<LibDomSkillMarketItem>, Option<str>)> needs {
-    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock
+    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock
 } {
     let base = lib_skill_market_base(db)
     let is_lo = lib_http_is_loopback_url(base)
@@ -1418,7 +1520,7 @@ priv fn lib_dom_skill_handle_market(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let q = host_ascii_lower((acp_json_opt_str(doc, "query") ?? "").trim().clone())
     let rows = match try lib_dom_skill_list_rows(db) {
         .Ok(r) => r,
@@ -1430,8 +1532,10 @@ priv fn lib_dom_skill_handle_market(
     let market_err: Option<str> = .None
     match lib_skill_market_fetch_live(db, data_dir, q, now_ms) {
         .Some((live_items, err_opt)) => {
+            let had_err = err_opt.is_some()
             market_err = err_opt
-            if !live_items.is_empty() {
+            if !had_err || !live_items.is_empty() {
+                // Live search succeeded (including legitimate 0-result queries) — do not inject unrelated bundled entries!
                 items = live_items
             } else {
                 let bundled = lib_dom_skill_market_catalog()
@@ -1475,9 +1579,13 @@ priv fn lib_dom_skill_handle_market(
             if row.name == it.skill_id {
                 break .Some(row.name.clone())
             }
+            let sub_matches = match row.sub_path {
+                .None => true,
+                .Some(sp) => sp == it.skill_id || lib_dom_skill_basename(sp) == it.skill_id,
+            }
             if row.source_kind == "git"
-                && host_ascii_lower(lib_dom_skill_repo_name(row.source)) == host_ascii_lower(it.source)
-                && (row.sub_path == .Some(it.skill_id.clone()) || row.sub_path.is_none())
+                && host_ascii_lower(lib_dom_skill_owner_repo(row.source)) == host_ascii_lower(it.source)
+                && sub_matches
             {
                 break .Some(row.name.clone())
             }

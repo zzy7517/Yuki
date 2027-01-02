@@ -41,7 +41,7 @@ test "D19 P1 domain_conversations_ops exports exact 50 canonical ops (30 P0 + 20
 }
 
 test "D19 P1 conversations membership, settings, archiveSettings, naming, replySuggestions, dictation, inventory" {
-    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-d19-p1a")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
@@ -254,7 +254,7 @@ test "D19 P1 conversations membership, settings, archiveSettings, naming, replyS
 }
 
 test "D19 P1 conversations 9 Memory ops enforce PM 142/150/157 redaction and scope isolation" {
-    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-d19-p1m")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?

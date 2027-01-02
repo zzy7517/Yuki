@@ -254,12 +254,18 @@ pub fn HostRelayIdentity.wipe(mut id: HostRelayIdentity) {
     relay_wipe_redacted_vec(mut id.ed25519_priv)
 }
 
-/// Tightens an existing file's POSIX permissions to `0600` atomically via `std.sys.Fs`.
+/// Tightens an existing regular file's POSIX permissions to `0600` atomically via `std.sys.Fs`.
+/// Enforces `lstat` (`kind == .File && nlink == 1`) to refuse symlinks and hardlinks.
 priv fn relay_enforce_file_mode_0600(path: str) needs { std.sys.Fs } fails { ServerError } {
     let st = try {
-        std.sys.Fs.stat(path)?
+        std.sys.Fs.lstat(path)?
     } catch {
         err => fail io_err("relay.keypair_stat", err),
+    }
+    if st.kind != .File || st.nlink != 1 {
+        fail ServerError.InvalidArg {
+            detail: "relay keypair at $path must be a regular file with one link (refusing symlink/hardlink)",
+        }
     }
     if (st.mode & 511u16) == 384u16 {
         return
@@ -309,11 +315,7 @@ pub fn host_relay_load_or_create_identity(
     }
     host_ensure_private_dir(data_dir)?
     let path = std.path.join(data_dir, "relay-keypair.json")
-    let exists = try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        err => fail io_err("relay.keypair_exists", err),
-    }
+    let exists = host_verify_regular_file_or_absent(path, "relay.keypair_lstat")?
     if exists {
         let raw = try {
             std.sys.Fs.read_text(path)?
@@ -641,6 +643,13 @@ priv fn relay_e2ee_build_iv(direction: u8, payload_type: u8, counter: u64) -> [u
         ((counter >> 8) & 0xFFu64).to_u8(),
         (counter & 0xFFu64).to_u8(),
     ]
+}
+
+/// Exact outbox-cap reservation (42B E2EE header + plaintext + 16B GCM tag + 14B max WS frame header)
+/// required before calling `HostRelayE2eeSession.encrypt`, guaranteeing the AEAD counter never advances
+/// when the destination outbox lacks capacity.
+pub fn host_relay_e2ee_outbox_need(plain_len: u64) -> u64 {
+    HOST_RELAY_E2EE_HEADER_BYTES + plain_len + HOST_RELAY_E2EE_TAG_BYTES + 14u64
 }
 
 /// Seals a Host -> Client E2EE v1 frame (42-byte header AAD + AES-256-GCM ciphertext + 16-byte tag)
@@ -1088,6 +1097,59 @@ priv fn relay_lan_parse_ip_addr_output(text: str) -> Vec<(str, str)> {
     out
 }
 
+/// Parses macOS/BSD `ifconfig` output into `(iface, ipv4)` pairs for UP interfaces.
+pub fn host_relay_parse_ifconfig_output(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = text.len()
+    let pos: u64 = 0u64
+    let current_iface = ""
+    let current_up = false
+    while pos < n {
+        let line_end = host_str_find_byte(text, '\n', pos) ?? n
+        let raw_line = host_str_slice(text, pos, line_end)
+        pos = line_end + 1u64
+        if raw_line.is_empty() {
+            continue
+        }
+        let first = raw_line.byte(0u64)
+        if first != ' ' && first != '\t' && first != '\r' {
+            if host_str_find_byte(raw_line, ':', 0u64) is .Some(colon) {
+                current_iface = host_str_slice(raw_line, 0u64, colon).trim()
+                if raw_line.contains("flags=") {
+                    current_up = raw_line.contains("UP") && raw_line.contains("RUNNING")
+                } else {
+                    current_up = true
+                }
+            }
+            continue
+        }
+        if current_iface.is_empty() || !current_up {
+            continue
+        }
+        let trimmed = raw_line.trim()
+        if host_starts_with(trimmed, "inet ") {
+            let p: u64 = 5u64
+            while p < trimmed.len() && (trimmed.byte(p) == ' ' || trimmed.byte(p) == '\t') {
+                p += 1u64
+            }
+            let ip_end = p
+            while ip_end < trimmed.len()
+                && trimmed.byte(ip_end) != ' '
+                && trimmed.byte(ip_end) != '\t'
+                && trimmed.byte(ip_end) != '/'
+                && trimmed.byte(ip_end) != '\r'
+            {
+                ip_end += 1u64
+            }
+            let ip = host_str_slice(trimmed, p, ip_end)
+            if !relay_lan_is_excluded_ipv4(ip) {
+                out.push((current_iface.clone(), ip))
+            }
+        }
+    }
+    out
+}
+
 /// Discovers non-loopback LAN IPv4 using `std.sys.Net.local_addrs()` only (no subprocess needed).
 pub fn host_relay_pick_lan_ipv4_net() -> Option<str> needs { std.sys.Net } {
     let addrs = match try std.sys.Net.local_addrs() {
@@ -1104,10 +1166,11 @@ pub fn host_relay_pick_lan_ipv4_net() -> Option<str> needs { std.sys.Net } {
     host_relay_pick_lan_ipv4_from(fallback)
 }
 
-/// Discovers physical LAN IPv4 addresses, preferring `ip -o -4 addr show` interface names
-/// when available and falling back to `std.sys.Net.local_addrs()`.
+/// Discovers physical LAN IPv4 addresses using OS interface names (`ip -o -4 addr show` on Linux,
+/// `ifconfig` on macOS) so virtual/VPN interfaces (`docker*`/`utun*`/`awdl*`/`tailscale*`) never
+/// outrank physical NICs, falling back to `std.sys.Net.local_addrs()` only if the tool is unavailable.
 pub fn host_relay_pick_lan_ipv4() -> Option<str> needs { std.sys.Net, std.sys.Process } {
-    if std.os.linux() {
+    if std.os.target() is .Linux {
         let cmd = std.sys.command("ip")
         std.sys.arg(mut cmd, "-o")
         std.sys.arg(mut cmd, "-4")
@@ -1117,9 +1180,16 @@ pub fn host_relay_pick_lan_ipv4() -> Option<str> needs { std.sys.Net, std.sys.Pr
         if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
             if out.status is .Code { code: 0u8 } {
                 let parsed = relay_lan_parse_ip_addr_output(out.stdout)
-                if host_relay_pick_lan_ipv4_from(parsed) is .Some(ip) {
-                    return .Some(ip)
-                }
+                return host_relay_pick_lan_ipv4_from(parsed)
+            }
+        }
+    } else if std.os.target() is .MacOs {
+        let cmd = std.sys.command("ifconfig")
+        std.sys.timeout(mut cmd, 2_000_000_000u64)
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+            if out.status is .Code { code: 0u8 } {
+                let parsed = host_relay_parse_ifconfig_output(out.stdout)
+                return host_relay_pick_lan_ipv4_from(parsed)
             }
         }
     }
@@ -1191,8 +1261,12 @@ priv struct PendingCtlInvite {
 priv struct RelayBridgeDynState {
     active_enabled: bool
     active_managed_local: bool
+    pending_local_start: bool
+    local_srv_confirmed: bool
     active_advertise_url: str
+    active_dial_url: str
     active_join_secret: Option<str>
+    last_error: Option<str>
     relay_parsed: HostRelayUrl
     relay_addr: std.sys.SocketAddr
     control_resume_secret: Option<str>
@@ -1200,6 +1274,36 @@ priv struct RelayBridgeDynState {
     next_connect_at_ms: i64
     last_cfg_updated_at: i64
     last_db_sync_ms: i64
+}
+
+priv fn relay_dyn_status(dyn: RelayBridgeDynState, connected: bool) -> str {
+    if connected {
+        return "connected"
+    }
+    if !dyn.active_enabled && !dyn.pending_local_start {
+        return "disabled"
+    }
+    if dyn.last_error.is_some() {
+        return "error"
+    }
+    "connecting"
+}
+
+priv fn relay_bridge_fail_start_local_waiters(
+    mut poll: std.sys.Poller,
+    mut ctl_conns: Map<i32, RelayCtlConn>,
+    mut pending_start_local_fds: Vec<i32>,
+    reason: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    for sli in 0..pending_start_local_fds.len() {
+        relay_ctl_finish_reply(
+            mut poll,
+            mut ctl_conns,
+            pending_start_local_fds[sli],
+            relay_ctl_err_json("local_relay_failed", reason),
+        )
+    }
+    pending_start_local_fds.clear()
 }
 
 priv fn relay_bridge_fail_ctl_waiters(
@@ -1257,6 +1361,7 @@ priv fn relay_bridge_disconnect_ctrl_for_reconfig(
     mut ctl_conns: Map<i32, RelayCtlConn>,
     mut pending_ctl_invites: Map<str, PendingCtlInvite>,
     mut pending_ctl_installs: Map<str, i32>,
+    mut pending_start_local_fds: Vec<i32>,
 ) needs { TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let cs_opt: Option<RelayControlSock> = try {
         .Some(ctrl.swap_remove(0)?)
@@ -1276,13 +1381,20 @@ priv fn relay_bridge_disconnect_ctrl_for_reconfig(
     pending_db_invites.clear()
     pending_db_revokes.clear()
     relay_bridge_fail_ctl_waiters(mut poll, mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs, "relay control disconnected")
+    relay_bridge_fail_start_local_waiters(mut poll, mut ctl_conns, mut pending_start_local_fds, "relay reconfigured")
 }
 
 priv fn relay_bridge_handle_ctl_client(
+    db: SqliteDb,
     ev: std.sys.PollEvent,
     ctl_token: str,
     config: HostRelayBridgeConfig,
+    identity: HostRelayIdentity,
     relay_epoch: i64,
+    generation: i64,
+    reconnect_count: u64,
+    last_close_code: u16,
+    snapshot_slot: view Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>>,
     mut dyn: RelayBridgeDynState,
     mut poll: std.sys.Poller,
     mut ctrl: Vec<RelayControlSock>,
@@ -1300,7 +1412,7 @@ priv fn relay_bridge_handle_ctl_client(
     mut pending_ctl_installs: Map<str, i32>,
     mut pending_start_local_fds: Vec<i32>,
     tick_ms: i64,
-) needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let cfd = (ev.token.raw - HOST_RELAY_CTL_FD_BASE).to_i32()
     let .Some(cc) = ctl_conns.remove(cfd) else { return }
     let keep_cc = !ev.error || ev.readable
@@ -1425,6 +1537,33 @@ priv fn relay_bridge_handle_ctl_client(
                         } else if op == "reconfigure" {
                             dyn.last_cfg_updated_at = 0i64
                             dyn.last_db_sync_ms = 0i64
+                            relay_bridge_apply_dynamic_config(
+                                db,
+                                config,
+                                identity,
+                                relay_epoch,
+                                generation,
+                                reconnect_count,
+                                last_close_code,
+                                snapshot_slot,
+                                mut dyn,
+                                mut poll,
+                                mut ctrl,
+                                mut legs,
+                                mut upstream_to_leg,
+                                mut nonces,
+                                mut nonce_scopes,
+                                mut pending_installs,
+                                mut pending_invite,
+                                mut pending_db_invites,
+                                mut pending_db_revokes,
+                                mut local_srv,
+                                mut ctl_conns,
+                                mut pending_ctl_invites,
+                                mut pending_ctl_installs,
+                                mut pending_start_local_fds,
+                                tick_ms,
+                            )
                             cc.outbox.push_str("{\"ok\":true}\n")
                             cc.handled = true
                         } else if op == "start-local" {
@@ -1434,24 +1573,45 @@ priv fn relay_bridge_handle_ctl_client(
                                 _ => config.local_relay_port,
                             }
                             let req_sec = acp_json_opt_str(cdoc, "joinSecret")
-                            if local_srv.len() > 0 && dyn.active_managed_local && ctrl.len() > 0 && ctrl[0].authed {
-                                let w = std.json.Writer.with_capacity(192)
-                                w.begin_object()
-                                w.field_bool("ok", true)
-                                w.field_str("url", dyn.active_advertise_url)
-                                w.field_str("connectUrl", local_srv[0].ws_url)
-                                w.field_u64("port", local_srv[0].bound_port.to_u64())
-                                w.field_i64("relayEpoch", relay_epoch)
-                                w.end_object()
-                                cc.outbox.push_str(w.finish())
-                                cc.outbox.push_byte('\n')
-                                cc.handled = true
+                            // Postmortem 100: Reuse the live managed local server even while the control
+                            // WS is transiently reconnecting or connecting; never rebind & drop active legs!
+                            if local_srv.len() > 0 && dyn.active_managed_local {
+                                let bp = local_srv[0].bound_port
+                                let refreshed_ip: Option<str> = match req_lan {
+                                    .Some(ip) if !ip.is_empty() => .Some(ip),
+                                    _ => match config.lan_ip_override {
+                                        .Some(ip) if !ip.is_empty() => .Some(ip.clone()),
+                                        _ => host_relay_pick_lan_ipv4(),
+                                    },
+                                }
+                                if refreshed_ip is .Some(lip) {
+                                    dyn.active_advertise_url = "ws://$lip:$bp"
+                                }
+                                if ctrl.len() > 0 && ctrl[0].authed {
+                                    let w = std.json.Writer.with_capacity(224)
+                                    w.begin_object()
+                                    w.field_bool("ok", true)
+                                    w.field_str("url", dyn.active_advertise_url)
+                                    w.field_str("connectUrl", local_srv[0].ws_url)
+                                    w.field_u64("port", bp.to_u64())
+                                    w.field_i64("relayEpoch", relay_epoch)
+                                    if dyn.active_join_secret is .Some(js) {
+                                        w.field_str("joinSecret", js)
+                                    }
+                                    w.end_object()
+                                    cc.outbox.push_str(w.finish())
+                                    cc.outbox.push_byte('\n')
+                                    cc.handled = true
+                                } else {
+                                    pending_start_local_fds.push(cc.fd)
+                                    cc.waiting = true
+                                }
                             } else {
                                 let picked_ip: Option<str> = match req_lan {
                                     .Some(ip) if !ip.is_empty() => .Some(ip),
                                     _ => match config.lan_ip_override {
                                         .Some(ip) if !ip.is_empty() => .Some(ip.clone()),
-                                        _ => host_relay_pick_lan_ipv4_net(),
+                                        _ => host_relay_pick_lan_ipv4(),
                                     },
                                 }
                                 let .Some(lan_ip) = picked_ip else {
@@ -1464,6 +1624,7 @@ priv fn relay_bridge_handle_ctl_client(
                                     mut poll, mut ctrl, mut pending_installs, mut pending_invite,
                                     mut pending_db_invites, mut pending_db_revokes,
                                     mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs,
+                                    mut pending_start_local_fds,
                                 )
                                 relay_close_all_legs(mut poll, mut legs, mut upstream_to_leg, mut pending_installs, RELAY_CLOSE_PEER_GONE.to_u16(), "relay_reconfigured")
                                 nonces = relay_nonce_store_new()
@@ -1492,8 +1653,12 @@ priv fn relay_bridge_handle_ctl_client(
                                             dyn.relay_addr = std.sys.SocketAddr.localhost(bp)
                                             dyn.active_enabled = true
                                             dyn.active_managed_local = true
+                                            dyn.pending_local_start = false
+                                            dyn.local_srv_confirmed = false
                                             dyn.active_advertise_url = "ws://$lan_ip:$bp"
+                                            dyn.active_dial_url = dial_u
                                             dyn.active_join_secret = .Some(js)
+                                            dyn.last_error = .None
                                             dyn.control_resume_secret = .None
                                             dyn.reconnect_attempts = 0u32
                                             dyn.next_connect_at_ms = 0i64
@@ -1556,7 +1721,7 @@ priv fn relay_bridge_apply_dynamic_config(
     generation: i64,
     reconnect_count: u64,
     last_close_code: u16,
-    snapshot_slot: Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>>,
+    snapshot_slot: view Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>>,
     mut dyn: RelayBridgeDynState,
     mut poll: std.sys.Poller,
     mut ctrl: Vec<RelayControlSock>,
@@ -1572,8 +1737,9 @@ priv fn relay_bridge_apply_dynamic_config(
     mut ctl_conns: Map<i32, RelayCtlConn>,
     mut pending_ctl_invites: Map<str, PendingCtlInvite>,
     mut pending_ctl_installs: Map<str, i32>,
+    mut pending_start_local_fds: Vec<i32>,
     tick_ms: i64,
-) needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+) needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let .Ok(bcfg) = (try host_relay_boot_load_config(db)) else { return }
     if bcfg.updated_at <= dyn.last_cfg_updated_at {
         return
@@ -1584,6 +1750,7 @@ priv fn relay_bridge_apply_dynamic_config(
             mut poll, mut ctrl, mut pending_installs, mut pending_invite,
             mut pending_db_invites, mut pending_db_revokes,
             mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs,
+            mut pending_start_local_fds,
         )
         relay_close_all_legs(mut poll, mut legs, mut upstream_to_leg, mut pending_installs, RELAY_CLOSE_PEER_GONE.to_u16(), "relay_reconfigured")
         nonces = relay_nonce_store_new()
@@ -1591,89 +1758,171 @@ priv fn relay_bridge_apply_dynamic_config(
         relay_bridge_stop_local_srv(mut local_srv, mut poll)
         dyn.active_enabled = false
         dyn.active_managed_local = false
+        dyn.pending_local_start = false
+        dyn.local_srv_confirmed = false
         dyn.active_advertise_url = ""
+        dyn.active_dial_url = ""
         dyn.active_join_secret = .None
+        dyn.last_error = .None
         dyn.control_resume_secret = .None
         relay_persist_live_state(db, false, "", relay_epoch, identity.relay_host_id, [], tick_ms)
-        relay_publish_snapshot(snapshot_slot, false, "", identity, relay_epoch, generation, reconnect_count, 0u64, relay_count_active_devices(db, tick_ms), 0, last_close_code, tick_ms)
+        relay_publish_snapshot(snapshot_slot, false, "", identity, relay_epoch, generation, reconnect_count, 0u64, relay_count_active_devices(db, tick_ms), 0, last_close_code, tick_ms, "disabled", .None, .Some(false))
     } else if bcfg.mode == "external" {
         if bcfg.url is .Some(new_url) {
             let dial_target = bcfg.connect_url ?? new_url.clone()
+            let url_changed = dyn.active_managed_local || (!dyn.active_advertise_url.is_empty() && dyn.active_advertise_url != new_url)
+            // Always tear down previous relay/local_srv before applying new external target so DNS/TLS errors
+            // never silently leave an old relay running!
+            relay_bridge_disconnect_ctrl_for_reconfig(
+                mut poll, mut ctrl, mut pending_installs, mut pending_invite,
+                mut pending_db_invites, mut pending_db_revokes,
+                mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs,
+                mut pending_start_local_fds,
+            )
+            if url_changed {
+                relay_close_all_legs(mut poll, mut legs, mut upstream_to_leg, mut pending_installs, RELAY_CLOSE_PEER_GONE.to_u16(), "relay_reconfigured")
+                nonces = relay_nonce_store_new()
+                nonce_scopes.clear()
+            }
+            relay_bridge_stop_local_srv(mut local_srv, mut poll)
+            dyn.active_enabled = true
+            dyn.active_managed_local = false
+            dyn.pending_local_start = false
+            dyn.local_srv_confirmed = false
+            dyn.active_advertise_url = new_url
+            dyn.active_dial_url = dial_target.clone()
+            dyn.active_join_secret = bcfg.join_secret
+            dyn.control_resume_secret = .None
+            dyn.reconnect_attempts = 0u32
+
             let parsed_res = try {
                 let p = host_relay_parse_url(dial_target, true)?
                 host_relay_require_tls_if_needed(p)?
                 let a = host_relay_resolve_addr(p.host, p.port)?
                 (p, a)
             }
-            if parsed_res is .Ok((np, na)) {
-                let url_changed = dyn.active_managed_local || (!dyn.active_advertise_url.is_empty() && dyn.active_advertise_url != new_url)
-                relay_bridge_disconnect_ctrl_for_reconfig(
-                    mut poll, mut ctrl, mut pending_installs, mut pending_invite,
-                    mut pending_db_invites, mut pending_db_revokes,
-                    mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs,
-                )
-                if url_changed {
-                    relay_close_all_legs(mut poll, mut legs, mut upstream_to_leg, mut pending_installs, RELAY_CLOSE_PEER_GONE.to_u16(), "relay_reconfigured")
-                    nonces = relay_nonce_store_new()
-                    nonce_scopes.clear()
-                }
-                relay_bridge_stop_local_srv(mut local_srv, mut poll)
-                dyn.relay_parsed = np
-                dyn.relay_addr = na
-                dyn.active_enabled = true
-                dyn.active_managed_local = false
-                dyn.active_advertise_url = new_url
-                dyn.active_join_secret = bcfg.join_secret
-                dyn.control_resume_secret = .None
-                dyn.reconnect_attempts = 0u32
-                dyn.next_connect_at_ms = 0i64
-                relay_persist_live_state(db, false, dyn.active_advertise_url, relay_epoch, identity.relay_host_id, relay_collect_connected_devices(legs), tick_ms)
-                relay_publish_snapshot(snapshot_slot, false, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, legs.len(), relay_count_active_devices(db, tick_ms), 0, last_close_code, tick_ms)
+            match parsed_res {
+                .Ok((np, na)) => {
+                    dyn.relay_parsed = np
+                    dyn.relay_addr = na
+                    dyn.last_error = .None
+                    dyn.next_connect_at_ms = 0i64
+                },
+                .Err(err) => {
+                    let msg = err.format()
+                    dyn.last_error = .Some(msg)
+                    dyn.reconnect_attempts = 1u32
+                    let jit = relay_jitter_or_half()
+                    let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
+                    dyn.next_connect_at_ms = tick_ms + delay.to_i64()
+                },
             }
+            relay_persist_live_state(db, false, dyn.active_advertise_url, relay_epoch, identity.relay_host_id, relay_collect_connected_devices(legs), tick_ms)
+            relay_publish_snapshot(
+                snapshot_slot,
+                false,
+                dyn.active_advertise_url,
+                identity,
+                relay_epoch,
+                generation,
+                reconnect_count,
+                legs.len(),
+                relay_count_active_devices(db, tick_ms),
+                0,
+                last_close_code,
+                tick_ms,
+                relay_dyn_status(dyn, false),
+                dyn.last_error.clone(),
+                .Some(false),
+            )
         }
     } else if bcfg.mode == "local" && local_srv.len() == 0 {
-        let lan_ip = match config.lan_ip_override {
-            .Some(ip) if !ip.is_empty() => ip.clone(),
-            _ => match host_relay_pick_lan_ipv4_net() {
-                .Some(ip) => ip,
-                .None => "127.0.0.1",
-            },
-        }
-        let js = match bcfg.join_secret {
-            .Some(s) if !s.is_empty() => s,
-            _ => match try host_relay_random_token(24u64) { .Ok(t) => t, .Err(_) => "local-secret" },
-        }
         relay_bridge_disconnect_ctrl_for_reconfig(
             mut poll, mut ctrl, mut pending_installs, mut pending_invite,
             mut pending_db_invites, mut pending_db_revokes,
             mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs,
+            mut pending_start_local_fds,
         )
         relay_close_all_legs(mut poll, mut legs, mut upstream_to_leg, mut pending_installs, RELAY_CLOSE_PEER_GONE.to_u16(), "relay_reconfigured")
         nonces = relay_nonce_store_new()
         nonce_scopes.clear()
-        if (try HostRelayServer.start(HostRelayServerConfig {
-            hostname: "0.0.0.0",
-            port: config.local_relay_port,
-            fallback_ephemeral_on_in_use: true,
-            db_path: std.path.join(config.data_dir, "relay.sqlite"),
-            join_secret: .Some(js.clone()),
-        })) is .Ok(srv) {
-            let _ = srv.register_in_poller(mut poll)
-            let bp = srv.bound_port
-            if (try host_relay_parse_url("ws://127.0.0.1:$bp", true)) is .Ok(dp) {
-                dyn.relay_parsed = dp
-                dyn.relay_addr = std.sys.SocketAddr.localhost(bp)
-                dyn.active_enabled = true
-                dyn.active_managed_local = true
-                dyn.active_advertise_url = "ws://$lan_ip:$bp"
-                dyn.active_join_secret = .Some(js)
-                dyn.control_resume_secret = .None
-                dyn.reconnect_attempts = 0u32
-                dyn.next_connect_at_ms = 0i64
-                local_srv.push(move srv)
-            } else {
-                srv.stop(mut poll)
-            }
+        let js = match bcfg.join_secret {
+            .Some(s) if !s.is_empty() => s,
+            _ => match try host_relay_random_token(24u64) { .Ok(t) => t, .Err(_) => "local-secret" },
         }
+        dyn.active_enabled = false
+        dyn.active_managed_local = true
+        dyn.pending_local_start = true
+        dyn.local_srv_confirmed = false
+        dyn.active_advertise_url = ""
+        dyn.active_dial_url = ""
+        dyn.active_join_secret = .Some(js)
+        dyn.control_resume_secret = .None
+        dyn.reconnect_attempts = 0u32
+        dyn.next_connect_at_ms = 0i64
+        dyn.last_error = .None
+        let lan_ip_opt: Option<str> = match config.lan_ip_override {
+            .Some(ip) if !ip.is_empty() => .Some(ip.clone()),
+            _ => host_relay_pick_lan_ipv4(),
+        }
+        match lan_ip_opt {
+            .Some(lan_ip) => {
+                match try HostRelayServer.start(HostRelayServerConfig {
+                    hostname: "0.0.0.0",
+                    port: config.local_relay_port,
+                    fallback_ephemeral_on_in_use: true,
+                    db_path: std.path.join(config.data_dir, "relay.sqlite"),
+                    join_secret: match dyn.active_join_secret { .Some(s) => .Some(s.clone()), .None => .None },
+                }) {
+                    .Ok(srv) => {
+                        let _ = srv.register_in_poller(mut poll)
+                        let bp = srv.bound_port
+                        let dial_u = "ws://127.0.0.1:$bp"
+                        if (try host_relay_parse_url(dial_u, true)) is .Ok(dp) {
+                            dyn.relay_parsed = dp
+                            dyn.relay_addr = std.sys.SocketAddr.localhost(bp)
+                            dyn.active_enabled = true
+                            dyn.pending_local_start = false
+                            dyn.active_advertise_url = "ws://$lan_ip:$bp"
+                            dyn.active_dial_url = dial_u
+                            local_srv.push(move srv)
+                        } else {
+                            srv.stop(mut poll)
+                            dyn.last_error = .Some("failed to parse local relay url")
+                        }
+                    },
+                    .Err(err) => {
+                        dyn.last_error = .Some(err.format())
+                    },
+                }
+            },
+            .None => {
+                dyn.last_error = .Some("No LAN IP address found.")
+            },
+        }
+        if dyn.pending_local_start {
+            dyn.reconnect_attempts = 1u32
+            let jit = relay_jitter_or_half()
+            let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
+            dyn.next_connect_at_ms = tick_ms + delay.to_i64()
+        }
+        relay_persist_live_state(db, false, dyn.active_advertise_url, relay_epoch, identity.relay_host_id, [], tick_ms)
+        relay_publish_snapshot(
+            snapshot_slot,
+            false,
+            dyn.active_advertise_url,
+            identity,
+            relay_epoch,
+            generation,
+            reconnect_count,
+            0u64,
+            relay_count_active_devices(db, tick_ms),
+            0,
+            last_close_code,
+            tick_ms,
+            relay_dyn_status(dyn, false),
+            dyn.last_error.clone(),
+            .Some(true),
+        )
     }
 }

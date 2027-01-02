@@ -32,12 +32,19 @@ pub struct RelayLiveSnapshot {
     pub connected_since_ms: i64
     pub last_close_code: u16
     pub updated_at_ms: i64
+    pub status: str = "connecting"
+    pub error: Option<str> = .None
+    pub managed_local: bool = false
 }
 
 pub fn RelayLiveSnapshot.initial(relay_url: str) -> RelayLiveSnapshot {
+    let trimmed = relay_url.trim()
+    let is_local = trimmed == "local"
+    let eff_url = if is_local { "" } else { trimmed.clone() }
+    let init_status = if trimmed.is_empty() { "disabled" } else { "connecting" }
     RelayLiveSnapshot {
         connected: false,
-        relay_url: relay_url.clone(),
+        relay_url: eff_url,
         relay_host_id: "",
         host_x25519_pub_b64: "",
         host_ed25519_pub_b64: "",
@@ -49,6 +56,30 @@ pub fn RelayLiveSnapshot.initial(relay_url: str) -> RelayLiveSnapshot {
         connected_since_ms: 0,
         last_close_code: 0u16,
         updated_at_ms: 0,
+        status: init_status,
+        error: .None,
+        managed_local: is_local,
+    }
+}
+
+pub fn RelayLiveSnapshot.clone_snap(s: RelayLiveSnapshot) -> RelayLiveSnapshot {
+    RelayLiveSnapshot {
+        connected: s.connected,
+        relay_url: s.relay_url.clone(),
+        relay_host_id: s.relay_host_id.clone(),
+        host_x25519_pub_b64: s.host_x25519_pub_b64.clone(),
+        host_ed25519_pub_b64: s.host_ed25519_pub_b64.clone(),
+        relay_epoch: s.relay_epoch,
+        generation: s.generation,
+        reconnect_count: s.reconnect_count,
+        active_legs: s.active_legs,
+        active_devices: s.active_devices,
+        connected_since_ms: s.connected_since_ms,
+        last_close_code: s.last_close_code,
+        updated_at_ms: s.updated_at_ms,
+        status: s.status.clone(),
+        error: match s.error { .Some(e) => .Some(e.clone()), .None => .None },
+        managed_local: s.managed_local,
     }
 }
 
@@ -79,7 +110,21 @@ priv fn relay_publish_snapshot(
     connected_since_ms: i64,
     last_close_code: u16,
     now_ms: i64,
+    status: str = "",
+    error: Option<str> = .None,
+    managed_local: Option<bool> = .None,
 ) {
+    let eff_status = if !status.is_empty() {
+        status.clone()
+    } else if connected {
+        "connected"
+    } else if error.is_some() {
+        "error"
+    } else if relay_url.is_empty() {
+        "disabled"
+    } else {
+        "connecting"
+    }
     if snapshot_slot is .Some(slot) {
         slot.with_mutex({ mut s =>
             s.connected = connected
@@ -95,6 +140,11 @@ priv fn relay_publish_snapshot(
             s.connected_since_ms = connected_since_ms
             s.last_close_code = last_close_code
             s.updated_at_ms = now_ms
+            s.status = eff_status.clone()
+            s.error = match error { .Some(e) => .Some(e.clone()), .None => .None }
+            if managed_local is .Some(ml) {
+                s.managed_local = ml
+            }
         })
     }
 }
@@ -357,18 +407,10 @@ pub fn host_relay_finalize_e2ee_pair_device(
 }
 
 priv fn relay_encode_wire_call_error(request_id: str, code: str, message: str) -> str {
-    let w = std.json.Writer.with_capacity(192)
-    w.begin_object()
-    w.field_str("type", "reply")
-    w.field_str("requestId", request_id)
-    w.field_bool("ok", false)
-    w.key("problem")
-    w.begin_object()
-    w.field_str("code", code)
-    w.field_str("message", message)
-    w.end_object()
-    w.end_object()
-    w.finish()
+    if request_id.is_empty() {
+        return host_wire_encode_error("$code: $message")
+    }
+    host_wire_encode_reply_err_with_params(request_id, message, .Some(code.clone()), .None)
 }
 
 /// Enforces `CallerContext` scopes (`read` / `client` / admin restrictions), `local_only`
@@ -387,19 +429,19 @@ pub fn host_relay_check_wire_frame_scope(
         .Err(_) => .None,
     }
     let .Some(dev) = dev_opt else {
-        return .Some("{\"type\":\"error\",\"code\":\"device_revoked\",\"message\":\"device is not active\"}")
+        return .Some(host_wire_encode_error("device_revoked: device is not active"))
     }
     if !dev.is_active(now_ms) {
-        return .Some("{\"type\":\"error\",\"code\":\"device_revoked\",\"message\":\"device is revoked or expired\"}")
+        return .Some(host_wire_encode_error("device_revoked: device is revoked or expired"))
     }
     let b = host_str_bytes(wire_text)
     let cur = std.json.Cursor.new(b.view_of())
     let doc = match try cur.next_doc() {
         .Ok(.Some(d)) => d,
-        _ => return .Some("{\"type\":\"error\",\"code\":\"invalid_frame\",\"message\":\"malformed Wire JSON frame\"}"),
+        _ => return .Some(host_wire_encode_error("invalid_frame: malformed Wire JSON frame")),
     }
     if !(acp_json_kind_or_null(doc) is .Object) {
-        return .Some("{\"type\":\"error\",\"code\":\"invalid_frame\",\"message\":\"Wire frame must be a JSON object\"}")
+        return .Some(host_wire_encode_error("invalid_frame: Wire frame must be a JSON object"))
     }
     let op_name = acp_json_opt_str(doc, "op") ?? ""
     let caller = CallerContext.paired(0u64, dev.id, transport, .Some(dev.scopes), .None, now_ms)
@@ -426,26 +468,25 @@ pub fn host_relay_check_wire_frame_scope(
     if op_name == "subscribe" {
         let target = acp_json_opt_str(doc, "target") ?? ""
         if !caller_permits_target_read(caller, target) {
-            let w = std.json.Writer.with_capacity(160)
-            w.begin_object()
-            w.field_str("type", "error")
-            w.field_str("code", "insufficient_scope")
-            w.field_str("message", "device token scope does not permit subscribing to $target")
-            w.end_object()
-            return .Some(w.finish())
+            return .Some(host_wire_encode_error("insufficient_scope: device token scope does not permit subscribing to $target"))
+        }
+        return .None
+    }
+    if op_name == "native" {
+        let kind = acp_json_opt_str(doc, "kind") ?? ""
+        let action = acp_json_opt_str(doc, "action") ?? ""
+        if (kind != "menu" && kind != "tray" && kind != "update") || action.is_empty() {
+            return .Some(host_wire_encode_error("invalid_frame: native op requires valid kind and action"))
+        }
+        if !caller_permits_op(caller, "native", action) {
+            return .Some(host_wire_encode_error("insufficient_scope: device token scope does not permit native.$action"))
         }
         return .None
     }
     if op_name == "hello" || op_name == "unsubscribe" || op_name == "ping" || op_name == "pong" {
         return .None
     }
-    let ew = std.json.Writer.with_capacity(160)
-    ew.begin_object()
-    ew.field_str("type", "error")
-    ew.field_str("code", "unknown_op")
-    ew.field_str("message", "unsupported Wire op '$op_name'")
-    ew.end_object()
-    .Some(ew.finish())
+    .Some(host_wire_encode_error("unknown_op: unsupported Wire op '$op_name'"))
 }
 
 // ============================================================================
@@ -705,6 +746,7 @@ priv struct RelayControlSock {
     last_ping_ms: i64
     connected_since_ms: i64
     close_code: u16
+    close_reason: str = ""
 }
 
 priv struct PendingPairInstall {
@@ -1015,17 +1057,64 @@ priv fn relay_drop_control_and_schedule_reconnect(
     mut next_connect_at_ms: i64,
     tick_ms: i64,
     reconnect_base_ms: u64,
+    max_outbox_bytes: u64,
 ) needs { TlsFfi, std.sys.Poll, std.sys.Net, std.sys.Random } {
     last_close_code = cs.close_code
     std.sys.Poll.deregister(mut poll, cs.fd) ?? ()
     relay_close_sock(cs.fd, cs.tls_handle)
-    // Fail any pending installs waiting on the closed control socket.
+    // Fail any pending installs waiting on the closed control socket:
+    // - For in-flight credential rotations on established authenticated legs, reply `{ ok: false }`
+    //   and KEEP the live data leg open instead of killing active sessions!
+    // - For unauthenticated initial pairing legs, close the leg cleanly.
     let pkeys = pending_installs.keys()
     for pk_i in 0..pkeys.len() {
         if pending_installs.remove(pkeys[pk_i]) is .Some(pi) {
             if legs.remove(pi.leg_fd) is .Some(leg) {
                 if leg.conn_id == pi.conn_id {
-                    relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                    if pi.is_rotation && leg.authenticated {
+                        let rw = std.json.Writer.with_capacity(192)
+                        rw.begin_object()
+                        rw.field_str("type", "e2ee-rotate-credential-result")
+                        rw.field_str("reqId", pi.req_id)
+                        rw.field_bool("ok", false)
+                        rw.field_bool("committed", false)
+                        rw.field_str("error", "relay control disconnected")
+                        rw.end_object()
+                        let sent = relay_send_e2ee_text(mut leg, HOST_RELAY_E2EE_TYPE_AUTH_JSON, rw.finish(), max_outbox_bytes)
+                        let flushed = sent && (if host_relay_sock_should_flush(
+                            leg.data_stage,
+                            leg.data_outbox.len(),
+                            false,
+                            false,
+                            leg.data_tls_write_want_read,
+                        ) {
+                            relay_flush_sock(
+                                leg.data_fd,
+                                leg.data_tls_handle,
+                                mut leg.data_outbox,
+                                mut leg.data_tls_write_want_read,
+                            )
+                        } else {
+                            true
+                        })
+                        let watched = flushed && relay_watch_sock(
+                            mut poll,
+                            leg.data_fd,
+                            leg.data_stage,
+                            leg.data_outbox.len(),
+                            leg.data_tls_hs_want_read,
+                            leg.data_tls_hs_want_write,
+                            leg.data_tls_read_want_write,
+                            leg.data_tls_write_want_read,
+                        )
+                        if watched {
+                            legs.insert(leg.data_fd, move leg)
+                        } else {
+                            relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                        }
+                    } else {
+                        relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                    }
                 } else {
                     legs.insert(leg.data_fd, move leg)
                 }
@@ -1116,7 +1205,44 @@ priv fn relay_write_pair_offer_file(
     }
 }
 
+pub const HOST_CALLER_HEADER_DEVICE_ID: str = "X-Yuki-Caller-Device-Id"
+pub const HOST_CALLER_HEADER_TRANSPORT: str = "X-Yuki-Caller-Transport"
+pub const HOST_CALLER_HEADER_SCOPES: str = "X-Yuki-Caller-Scopes"
+
+/// Appends master-token-authenticated caller identity & non-admin scope headers for loopback
+/// bridge-to-host WS dials. Same-`--data-dir` hosts resolve authoritative scopes from SQLite;
+/// separate-`--data-dir` hosts fall back to `X-Yuki-Caller-Scopes` and refuse `"*"` / `"admin"`,
+/// so wildcard/admin device scopes are downscoped to `"client"` on the header while narrower
+/// scopes (e.g. `["read"]`) are preserved verbatim (`#155` A#3).
+pub fn host_relay_append_caller_headers(
+    db: SqliteDb,
+    mut extra: Vec<(str, str)>,
+    device_id: Option<str>,
+    transport: str,
+) needs { SqliteFfi } {
+    let .Some(dev_id) = device_id else { return }
+    if dev_id.is_empty() { return }
+    extra.push((HOST_CALLER_HEADER_DEVICE_ID, dev_id.clone()))
+    extra.push((HOST_CALLER_HEADER_TRANSPORT, transport.clone()))
+    if (try device_store_get(db, dev_id)) is .Ok(.Some(dev)) {
+        if !dev.scopes.is_empty() {
+            let hdr_scopes: Vec<str> = []
+            for i in 0..dev.scopes.len() {
+                let sc = dev.scopes[i]
+                let eff = if sc == "*" || sc == "admin" { "client" } else { sc }
+                if !host_vec_contains_str(hdr_scopes, eff) {
+                    hdr_scopes.push(eff.clone())
+                }
+            }
+            if !hdr_scopes.is_empty() {
+                extra.push((HOST_CALLER_HEADER_SCOPES, host_json_encode_str_array(hdr_scopes)))
+            }
+        }
+    }
+}
+
 priv fn relay_start_upstream_for_leg(
+    db: SqliteDb,
     mut poll: std.sys.Poller,
     mut leg: RelayDataLeg,
     mut upstream_to_leg: Map<i32, i32>,
@@ -1124,13 +1250,14 @@ priv fn relay_start_upstream_for_leg(
     host_ws_path: str,
     host_header: str,
     host_auth_token: Option<str>,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let extra: Vec<(str, str)> = []
     if host_auth_token is .Some(tok) {
         if !tok.is_empty() {
             extra.push(("Authorization", "Bearer $tok"))
         }
     }
+    host_relay_append_caller_headers(db, mut extra, leg.device_id, "relay")
     let dialed = match try relay_dial_ws_nonblocking(host_addr, host_ws_path, host_header, extra) {
         .Ok(res) => res,
         .Err(_) => return false,
@@ -1165,6 +1292,10 @@ priv fn relay_send_e2ee_text(
     max_outbox: u64,
 ) -> bool needs { TlsFfi, std.sys.Random } {
     let tb = host_str_bytes(text)
+    let needed = host_relay_e2ee_outbox_need(tb.len())
+    if needed > max_outbox || leg.data_outbox.len() > max_outbox - needed {
+        return false
+    }
     let sealed = match try leg.e2ee.encrypt(payload_type, tb.view_of()) {
         .Ok(b) => b,
         .Err(_) => return false,
@@ -1268,7 +1399,12 @@ priv fn relay_handle_upstream_event(
                                         },
                                         .Pong => continue,
                                         .Close { code, reason } => {
-                                            relay_fail_leg(mut leg, code, reason)
+                                            let (out_code, out_reason) = if code == HOST_WS_CLOSE_GOING_AWAY && reason == "device_revoked" {
+                                                (RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                            } else {
+                                                (code, reason)
+                                            }
+                                            relay_fail_leg(mut leg, out_code, out_reason)
                                             break
                                         },
                                         .Error { .. } => {
@@ -1295,6 +1431,16 @@ priv fn relay_handle_upstream_event(
                 },
                 .WouldBlock => break,
                 .Eof | .Err { .. } => {
+                    // If the host evicted the upstream loopback WS due to device revocation before
+                    // we read a WS close frame, still propagate 4401 `device_revoked` instead of 4408!
+                    if leg.data_stage == .Open {
+                        if leg.device_id is .Some(dev_id) {
+                            if !device_store_is_active(db, dev_id, tick_ms) {
+                                relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                break
+                            }
+                        }
+                    }
                     keep = false
                     break
                 },
@@ -1381,12 +1527,17 @@ priv fn relay_handle_control_liveness(
     mut pending_invite: Option<PendingInviteFile>,
     mut pending_db_invites: Map<str, PendingDbInvite>,
     mut pending_db_revokes: Map<str, str>,
+    mut ctl_conns: Map<i32, RelayCtlConn>,
+    mut pending_ctl_invites: Map<str, PendingCtlInvite>,
+    mut pending_ctl_installs: Map<str, i32>,
+    mut pending_start_local_fds: Vec<i32>,
     mut last_close_code: u16,
-    mut reconnect_attempts: u32,
-    mut next_connect_at_ms: i64,
-    relay_origin: str,
+    mut dyn: RelayBridgeDynState,
+    snapshot_slot: view Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>>,
     identity: HostRelayIdentity,
     relay_epoch: i64,
+    generation: i64,
+    reconnect_count: u64,
     config: HostRelayBridgeConfig,
     ping_interval_ms: u64,
     silent_timeout_ms: u64,
@@ -1450,9 +1601,10 @@ priv fn relay_handle_control_liveness(
             }
             if cs_opt is .Some(cs_val) {
                 let cs = move cs_val
+                let reason = if action == .DropSilentTimeout { "relay_silent" } else { "handshake_timeout" }
                 cs.close_code = RELAY_CLOSE_PEER_GONE.to_u16()
+                cs.close_reason = reason.clone()
                 if cs.stage == .Open {
-                    let reason = if action == .DropSilentTimeout { "relay_silent" } else { "handshake_timeout" }
                     host_ws_client_encode_close(mut cs.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), reason)
                     let _ = relay_flush_sock(
                         cs.fd,
@@ -1471,19 +1623,51 @@ priv fn relay_handle_control_liveness(
                     mut pending_db_invites,
                     mut pending_db_revokes,
                     mut last_close_code,
-                    mut reconnect_attempts,
-                    mut next_connect_at_ms,
+                    mut dyn.reconnect_attempts,
+                    mut dyn.next_connect_at_ms,
                     tick_ms,
                     config.reconnect_base_ms,
+                    config.max_outbox_bytes,
+                )
+                dyn.last_error = .Some(reason.clone())
+                relay_bridge_fail_ctl_waiters(
+                    mut poll,
+                    mut ctl_conns,
+                    mut pending_ctl_invites,
+                    mut pending_ctl_installs,
+                    reason,
+                )
+                relay_bridge_fail_start_local_waiters(
+                    mut poll,
+                    mut ctl_conns,
+                    mut pending_start_local_fds,
+                    reason,
                 )
                 relay_persist_live_state(
                     db,
                     false,
-                    relay_origin,
+                    dyn.active_advertise_url,
                     relay_epoch,
                     identity.relay_host_id,
-                    [],
+                    relay_collect_connected_devices(legs),
                     tick_ms,
+                )
+                relay_publish_snapshot(
+                    snapshot_slot,
+                    false,
+                    dyn.active_advertise_url,
+                    identity,
+                    relay_epoch,
+                    generation,
+                    reconnect_count,
+                    legs.len(),
+                    relay_count_active_devices(db, tick_ms),
+                    0,
+                    last_close_code,
+                    tick_ms,
+                    relay_dyn_status(dyn, false),
+                    dyn.last_error,
+                    .Some(dyn.active_managed_local),
                 )
             }
         },

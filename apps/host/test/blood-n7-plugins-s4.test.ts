@@ -33,6 +33,7 @@ import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   BloodPluginHost,
+  buildWorkerSpawnEnv,
   PLUGIN_CAPABILITY_DENIED_CODE,
   PLUGIN_MODULE_INVALID_CODE,
   type BloodPluginHostCallResult,
@@ -871,4 +872,339 @@ export const omitManifestPlugin = {
     },
     30_000,
   );
+
+  it("(d) worker env sanitization/proxy, per-session SessionToolProvider, prompt notes, >1 MiB NDJSON, serialized activate/disable (PM 080), and runReadOnly fallback", async () => {
+    // 1. buildWorkerSpawnEnv strips YUKI_SUPERVISOR* and injects NODE_USE_ENV_PROXY=1 when proxy is set.
+    const envWithProxy = buildWorkerSpawnEnv({
+      PATH: "/usr/bin",
+      YUKI_SUPERVISOR: "http://127.0.0.1:9999",
+      YUKI_SUPERVISOR_TOKEN: "top-secret-token",
+      YUKI_SUPERVISOR_EXTRA: "also-secret",
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+    });
+    expect(envWithProxy.YUKI_SUPERVISOR).toBeUndefined();
+    expect(envWithProxy.YUKI_SUPERVISOR_TOKEN).toBeUndefined();
+    expect(envWithProxy.YUKI_SUPERVISOR_EXTRA).toBeUndefined();
+    expect(envWithProxy.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
+    expect(envWithProxy.NODE_USE_ENV_PROXY).toBe("1");
+
+    const envExplicitZero = buildWorkerSpawnEnv({
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      NODE_USE_ENV_PROXY: "0",
+    });
+    expect(envExplicitZero.NODE_USE_ENV_PROXY).toBe("0");
+
+    const envNoProxy = buildWorkerSpawnEnv({ PATH: "/usr/bin" });
+    expect(envNoProxy.NODE_USE_ENV_PROXY).toBeUndefined();
+
+    const dir = makeTempDir("yuki-s4-regressions-");
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // 2. Plugin testing per-session SessionToolProvider (#36 #12a), registerPromptNote (#36 #12b),
+    //    >1 MiB wireOp payload (#36 #4), reviewSession().runReadOnly error fallback (#36 #3a),
+    //    and fire-and-forget peer events (#62 P2-1).
+    const richModPath = join(dir, "rich-plugin.mjs");
+    writeFileSync(
+      richModPath,
+      `export const plugin = {
+  manifest: {
+    id: "ext.rich",
+    name: "Rich Regression Probe",
+    version: "1.0.0",
+    description: "Tests tool providers, prompt notes, >1MiB framing, review fallback, and peer events",
+    capabilities: ["wire:ops", "mcp:tools", "prompt:note", "review:session"],
+    allowedWireTargets: ["richProbe"],
+    toggleable: true,
+  },
+  activate(ctx) {
+    ctx.registerSessionTools((sessionCtx) => [
+      {
+        name: "rich_ctx_echo",
+        description: "Echoes per-session context",
+        inputSchema: { type: "object", properties: { tag: { type: "string" } } },
+        handler(args) {
+          const cid = typeof sessionCtx.conversationId === "function"
+            ? sessionCtx.conversationId()
+            : sessionCtx.conversationId;
+          return {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                agentId: sessionCtx.agentId,
+                conversationId: cid,
+                projectId: sessionCtx.projectId ?? null,
+                taskId: sessionCtx.taskId ?? null,
+                tag: args.tag ?? null,
+              }),
+            }],
+          };
+        },
+      },
+    ], { instructions: "Use rich_ctx_echo for context checks." });
+    ctx.registerPromptNote((scope, query) => {
+      return \`note:\${String(scope.agentId ?? "")}:\${String(scope.conversationId ?? "")}:\${query}\`;
+    });
+    ctx.registerWireOp("richProbe", "bigPayload", (_args, peer) => {
+      peer.emit("notify", { ok: true });
+      return { blob: "x".repeat(1_300_000) };
+    }, { unordered: true });
+    ctx.registerWireOp("richProbe", "reviewFallback", async () => {
+      return await ctx.reviewSession().runReadOnly({
+        prompt: "Review this patch",
+        name: "fallback-probe",
+        timeoutMs: 2000,
+      });
+    });
+  },
+};
+`,
+    );
+
+    // 3. Slow-activating plugin to test serialized activate/disable (PM 080 / #36 #12d).
+    const slowModPath = join(dir, "slow-activate.mjs");
+    writeFileSync(
+      slowModPath,
+      `export const plugin = {
+  manifest: {
+    id: "ext.slowact",
+    name: "Slow Activate",
+    version: "1.0.0",
+    description: "Delays activate() to test lifecycle serialization",
+    capabilities: ["wire:ops"],
+    allowedWireTargets: ["slowProbe"],
+    toggleable: true,
+  },
+  async activate(ctx) {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    ctx.registerWireOp("slowProbe", "ping", () => ({ ok: true }));
+  },
+};
+`,
+    );
+
+    const peerEvents: { target: string; name: string; data: unknown }[] = [];
+    const onHostCall = (
+      method: string,
+      params: Record<string, unknown>,
+    ): BloodPluginHostCallResult => {
+      if (method === "host.reviewSession.runReadOnly") {
+        return {
+          ok: false,
+          code: -32_000,
+          message: "simulated reviewer backend failure",
+          errorCode: "review_backend_failed",
+        };
+      }
+      if (method === "host.peer.sendEvent") {
+        peerEvents.push({
+          target: strField(params, "target"),
+          name: strField(params, "name"),
+          data: params.data,
+        });
+        return { ok: true, result: { ok: true } };
+      }
+      return {
+        ok: false,
+        code: PLUGIN_CAPABILITY_DENIED_CODE,
+        message: `denied: ${method}`,
+        errorCode: "capability_denied",
+      };
+    };
+    const host = new BloodPluginHost({ cwd: dir, onHostCall });
+    cleanups.push(async () => {
+      await host.stop();
+    });
+
+    host.register({
+      pluginId: "ext.rich",
+      name: "Rich Regression Probe",
+      version: "1.0.0",
+      behavior: "module",
+      modulePath: richModPath,
+      dataDir: dir,
+      manifest: {
+        capabilities: [
+          "wire:ops",
+          "mcp:tools",
+          "prompt:note",
+          "review:session",
+        ],
+        allowedWireTargets: ["richProbe"],
+        toggleable: true,
+      },
+    });
+    const tokRich = await host.activate("ext.rich");
+    const richMeta = host.activationInfo("ext.rich");
+    expect(richMeta?.wireOps).toContainEqual(
+      expect.objectContaining({
+        name: "richProbe.bigPayload",
+        unordered: true,
+      }),
+    );
+
+    // >1.2 MiB NDJSON frame + fire-and-forget peer notification.
+    const bigRes = await host.invokeWireOp(
+      tokRich,
+      "richProbe",
+      "bigPayload",
+      {},
+      42,
+    );
+    expect(bigRes.status).toBe("ok");
+    if (bigRes.status === "ok" && isRecord(bigRes.result)) {
+      expect(strField(bigRes.result, "blob").length).toBe(1_300_000);
+    } else {
+      throw new Error("expected ok bigPayload result");
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 40);
+    });
+    expect(peerEvents).toContainEqual({
+      target: "richProbe",
+      name: "notify",
+      data: { ok: true },
+    });
+
+    // reviewSession().runReadOnly error fallback returns { available: false, reviewerLabel: "Static analyzer" }.
+    const revRes = await host.invokeWireOp(
+      tokRich,
+      "richProbe",
+      "reviewFallback",
+      {},
+    );
+    expect(revRes.status).toBe("ok");
+    if (revRes.status === "ok") {
+      expect(revRes.result).toMatchObject({
+        available: false,
+        reviewerLabel: "Static analyzer",
+        reviewerModel: null,
+      });
+      expect(
+        isRecord(revRes.result) ? strField(revRes.result, "reason") : "",
+      ).toContain("simulated reviewer backend failure");
+    }
+
+    // Raw worker test for per-session SessionToolProvider, plugin.getPromptNotes, and serialized activate/disable.
+    const worker = spawnRawWorker(dir);
+    cleanups.push(async () => {
+      await worker.close();
+    });
+
+    await worker.call("plugin.register", {
+      pluginId: "ext.rich",
+      name: "Rich Regression Probe",
+      version: "1.0.0",
+      behavior: "module",
+      modulePath: richModPath,
+      dataDir: dir,
+      manifest: {
+        capabilities: [
+          "wire:ops",
+          "mcp:tools",
+          "prompt:note",
+          "review:session",
+        ],
+        allowedWireTargets: ["richProbe"],
+        toggleable: true,
+      },
+    });
+    const actRichRaw = await worker.call("plugin.activate", {
+      pluginId: "ext.rich",
+      generation: 1,
+    });
+    expect(actRichRaw.result).toMatchObject({
+      ok: true,
+      generation: 1,
+      toolInstructions: ["Use rich_ctx_echo for context checks."],
+    });
+
+    // Per-session context passed cleanly on two distinct sessions (NOT static "introspect"!).
+    const toolCallA = await worker.call("plugin.callTool", {
+      pluginId: "ext.rich",
+      generation: 1,
+      toolName: "rich_ctx_echo",
+      args: { tag: "first" },
+      context: {
+        agentId: "ag-alpha",
+        conversationId: "conv-101",
+        projectId: "proj-1",
+        taskId: "task-9",
+      },
+    });
+    const contentA = recField(recField(toolCallA, "result"), "result");
+    expect(JSON.stringify(contentA)).toContain("ag-alpha");
+    expect(JSON.stringify(contentA)).toContain("conv-101");
+    expect(JSON.stringify(contentA)).toContain("proj-1");
+    expect(JSON.stringify(contentA)).toContain("task-9");
+    expect(JSON.stringify(contentA)).not.toContain("introspect");
+
+    const toolCallB = await worker.call("plugin.callTool", {
+      pluginId: "ext.rich",
+      generation: 1,
+      toolName: "rich_ctx_echo",
+      args: { tag: "second" },
+      context: {
+        agentId: "ag-beta",
+        conversationId: "conv-202",
+      },
+    });
+    const contentB = recField(recField(toolCallB, "result"), "result");
+    expect(JSON.stringify(contentB)).toContain("ag-beta");
+    expect(JSON.stringify(contentB)).toContain("conv-202");
+
+    // plugin.getPromptNotes returns session-contextualized notes!
+    const notesRes = await worker.call("plugin.getPromptNotes", {
+      pluginId: "ext.rich",
+      generation: 1,
+      scope: {
+        agentId: "ag-alpha",
+        conversationId: "conv-101",
+      },
+      query: "status",
+    });
+    expect(recField(recField(notesRes, "result"), "result")).toMatchObject({
+      notes: ["note:ag-alpha:conv-101:status"],
+    });
+
+    // Serialized activate + disable (PM 080): disable issued while activate is awaiting MUST win!
+    await worker.call("plugin.register", {
+      pluginId: "ext.slowact",
+      name: "Slow Activate",
+      version: "1.0.0",
+      behavior: "module",
+      modulePath: slowModPath,
+      dataDir: dir,
+      manifest: {
+        capabilities: ["wire:ops"],
+        allowedWireTargets: ["slowProbe"],
+        toggleable: true,
+      },
+    });
+    const actPromise = worker.call("plugin.activate", {
+      pluginId: "ext.slowact",
+      generation: 1,
+    });
+    const disPromise = worker.call("plugin.disable", {
+      pluginId: "ext.slowact",
+    });
+    const [actSlowRes, disSlowRes] = await Promise.all([
+      actPromise,
+      disPromise,
+    ]);
+    expect(actSlowRes.result).toMatchObject({ ok: true, generation: 1 });
+    expect(disSlowRes.result).toMatchObject({ ok: true });
+    // Plugin MUST NOT remain active after disable returns!
+    const afterRaceInvoke = await worker.call("plugin.invokeWireOp", {
+      pluginId: "ext.slowact",
+      generation: 1,
+      target: "slowProbe",
+      action: "ping",
+      args: {},
+    });
+    expect(afterRaceInvoke.error).toMatchObject({
+      code: -32_001,
+    });
+  }, 30_000);
 });

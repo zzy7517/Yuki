@@ -1239,7 +1239,7 @@ priv fn ab_probe_node_version(node_bin: str) -> Result<(u64, str), AdapterError>
 priv fn ab_find_first_exec(candidates: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     for i in 0..candidates.len() {
         let p = candidates[i]
-        if !p.is_empty() && places_is_exec_file(p) {
+        if !p.is_empty() && host_is_exec_file(p) {
             return .Some(p.clone())
         }
     }

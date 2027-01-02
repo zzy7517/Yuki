@@ -107,12 +107,12 @@ priv fn art_dom_handle_read_text(
         .Ok(b) => move b,
         .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let binary = art_dom_is_binary_payload(a.kind, v.content_type, bytes.view_of())
-    let truncated = !binary && (bytes.len() > ART_DOM_MAX_TEXT_BYTES || v.size > ART_DOM_MAX_TEXT_BYTES.to_i64())
+    let raw_truncated = bytes.len() > ART_DOM_MAX_TEXT_BYTES || v.size > ART_DOM_MAX_TEXT_BYTES.to_i64()
+    let (binary, cut) = art_dom_classify_text_prefix(a.kind, v.content_type, bytes, raw_truncated, ART_DOM_MAX_TEXT_BYTES)
+    let truncated = !binary && raw_truncated
     let text = if binary {
         ""
-    } else if truncated {
-        let cut = art_dom_trim_incomplete_utf8(bytes.view_range(0, ART_DOM_MAX_TEXT_BYTES))
+    } else if cut < bytes.len() {
         let sub = std.bytes.Bytes.with_capacity(cut)
         sub.push_bytes(bytes.view_range(0, cut))
         sub.into_str_lossy()
@@ -217,20 +217,7 @@ priv fn art_dom_handle_read_source(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    let ct: Option<str> = if path == v.filename {
-        .Some(v.content_type.clone())
-    } else {
-        let comps = art_dom_parse_companions(v.files_json)
-        let found: Option<str> = .None
-        for i in 0..comps.len() {
-            if comps[i].path == path {
-                found = .Some(comps[i].content_type.clone())
-                break
-            }
-        }
-        found
-    }
-    let .Some(content_type) = ct else {
+    let .Some(content_type) = art_dom_resolve_manifest_file(v, path) else {
         return .Err { message: "there is no such artifact file: $path", problem_code: .Some("not_found") }
     }
 
@@ -241,12 +228,13 @@ priv fn art_dom_handle_read_source(
     }
     let sha = host_sha256_hex(bytes.view_of())
     let sz = bytes.len().to_i64()
-    let binary = art_dom_is_binary_payload(a.kind, content_type, bytes.view_of())
-    let truncated = !binary && bytes.len() > ART_DOM_MAX_TEXT_BYTES
+    let file_kind = if path == v.filename { a.kind } else { "file" }
+    let raw_truncated = bytes.len() > ART_DOM_MAX_TEXT_BYTES
+    let (binary, cut) = art_dom_classify_text_prefix(file_kind, content_type, bytes, raw_truncated, ART_DOM_MAX_TEXT_BYTES)
+    let truncated = !binary && raw_truncated
     let text = if binary {
         ""
-    } else if truncated {
-        let cut = art_dom_trim_incomplete_utf8(bytes.view_range(0, ART_DOM_MAX_TEXT_BYTES))
+    } else if cut < bytes.len() {
         let sub = std.bytes.Bytes.with_capacity(cut)
         sub.push_bytes(bytes.view_range(0, cut))
         sub.into_str_lossy()
@@ -709,10 +697,11 @@ priv fn art_dom_handle_update_meta(
 
 priv fn art_dom_handle_delete(
     db: SqliteDb,
-    data_dir: str,
+    mut sharing: ArtSharingManager,
+    mut watches: ArtDbWatchRegistry,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
     if artifact_id.is_empty() {
         return .Err { message: "artifacts.delete requires artifactId", problem_code: .Some("bad_args") }
@@ -740,10 +729,9 @@ priv fn art_dom_handle_delete(
         if res is .Err(err) {
             return .Err { message: err.format(), problem_code: .Some("db_error") }
         }
-        // Revoke any active isolated preview / LAN capability grants for the deleted artifact.
-        art_dom_revoke_grant(data_dir, art_dom_browser_state_path(data_dir), artifact_id)
-        art_dom_revoke_grant(data_dir, art_dom_lan_state_path(data_dir), artifact_id)
-        art_dom_revoke_browser_json_grant(data_dir, artifact_id)
+        // Revoke active in-memory local & LAN grants + `.browser.json` and cancel live DB watch waiters.
+        art_sharing_revoke(mut sharing, artifact_id)
+        art_watch_cancel_artifact(mut watches, artifact_id)
     }
     let result_json = if existed { "{\"deleted\":true}" } else { "{\"deleted\":false}" }
     let evs: Vec<HostWireOutboundEvent> = if existed {
@@ -848,7 +836,7 @@ priv fn art_dom_handle_restore_version(
         ArtDomWriteSpec {
             artifact_id: .Some(artifact_id),
             expected_version: .Some(a.current_version),
-            title: .Some(a.title.clone()),
+            title: .None,
             kind: .Some(a.kind.clone()),
             filename: .Some(src_ver.filename.clone()),
             content_type: .Some(src_ver.content_type.clone()),
@@ -1019,14 +1007,14 @@ priv fn art_dom_handle_export_to_workspace(
                 return .Err { message: "refusing symlink or directory destination", problem_code: .Some("bad_path") }
             },
             .Ok(_) => {
-                return .Err { message: "destination file already exists: $rel_path", problem_code: .Some("already_exists") }
+                return .Err { message: "destination file already exists: $rel_path", problem_code: .Some("file_exists") }
             },
             .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
             .Err(err) => return .Err { message: err.kind.message(), problem_code: .Some("io_error") },
         }
         if (try host_publish_new(dest_full, bytes.view_of())) is .Err(err) {
             let msg = err.format()
-            let code = if art_dom_str_contains_ci(msg, "exist") { "already_exists" } else { "io_error" }
+            let code = if art_dom_str_contains_ci(msg, "exist") { "file_exists" } else { "io_error" }
             return .Err { message: msg, problem_code: .Some(code) }
         }
     } else {
@@ -1082,9 +1070,26 @@ priv fn art_dom_remote_write_workspace(
     client.close()
     match rpc_res {
         .Ok(json) => .Ok { result_json: json, events: [] },
-        .Err(e) => .Err {
-            message: e.message,
-            problem_code: .Some(if e.code == -32_601i64 { "unsupported" } else { "file_io" }),
+        .Err(e) => {
+            let remote_code: Option<str> = match e.data_json {
+                .Some(dj) => {
+                    let dbuf = host_str_bytes(dj)
+                    let dc = std.json.Cursor.new(dbuf.view_of())
+                    match host_json_parse_object(mut dc) {
+                        .Ok(ddoc) => match acp_json_opt_str(ddoc, "code") {
+                            .Some(c) if !c.is_empty() => .Some(c),
+                            _ => .None,
+                        },
+                        .Err(_) => .None,
+                    }
+                },
+                .None => .None,
+            }
+            let fallback = if e.code == -32_601i64 { "unsupported" } else { "file_io" }
+            .Err {
+                message: e.message,
+                problem_code: .Some(remote_code ?? fallback),
+            }
         },
     }
 }
@@ -1285,7 +1290,7 @@ priv fn art_dom_handle_comments(
         }
         let body = (acp_json_opt_str(add_cur, "body") ?? "").trim().clone()
         let has_nul = for i in 0..body.len() { if body.byte(i) == 0u8 { break true } } else { false }
-        if body.is_empty() || art_prev_utf16_len(body) > ART_DOM_COMMENT_MAX_BODY || has_nul {
+        if body.is_empty() || host_utf16_len(body) > ART_DOM_COMMENT_MAX_BODY || has_nul {
             return .Err { message: "Expected a visual anchor and 1-4096 characters of feedback", problem_code: .Some("bad_args") }
         }
         let cid = match try host_random_id("", 16u64) {

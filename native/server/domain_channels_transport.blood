@@ -59,6 +59,15 @@ pub fn ChannelEndpoints.for_loopback(base_http_url: str) -> ChannelEndpoints {
     }
 }
 
+/// Resolves channel endpoints from `YUKI_CHANNELS_SYNC_BASE_URL` (loopback override)
+/// or production HTTPS defaults (`timers_channel_endpoints` parity).
+pub fn domain_channels_endpoints_from_env() -> ChannelEndpoints needs { std.sys.Env } {
+    match std.sys.Env.var("YUKI_CHANNELS_SYNC_BASE_URL") {
+        .Some(base) if !base.trim().is_empty() => ChannelEndpoints.for_loopback(base.trim()),
+        _ => ChannelEndpoints.production(),
+    }
+}
+
 /// One rendered outbound piece plus its original markdown source (for Telegram 400 fallback).
 pub struct ChannelOutboundPiece {
     pub source: str
@@ -251,82 +260,91 @@ pub struct ChHttpRawResponse {
     pub body: std.bytes.Bytes
 }
 
-priv fn ch_decode_chunked_bytes(raw: [u8], max_bytes: u64) -> Result<std.bytes.Bytes, str> {
-    let out = std.bytes.Bytes.with_capacity(raw.len)
-    let pos: u64 = 0u64
-    let n = raw.len
-    loop {
-        if pos >= n { return .Err("truncated chunked body") }
-        let cr_opt: Option<u64> = .None
-        let i = pos
-        while i + 1u64 < n {
-            if raw[i] == '\r' && raw[i + 1u64] == '\n' { cr_opt = .Some(i); break }
-            i += 1u64
-        }
-        let .Some(cr) = cr_opt else { return .Err("missing chunk size CRLF") }
-        let sz_bytes = std.bytes.Bytes.with_capacity(cr - pos)
-        for k in pos..cr {
-            if raw[k] == ';' { break }
-            sz_bytes.push_byte(raw[k])
-        }
-        let sz_str = sz_bytes.into_str_lossy().trim()
-        if sz_str.is_empty() { return .Err("empty chunk size") }
-        let sz: u64 = 0u64
-        for j in 0..sz_str.len() {
-            let b = sz_str.byte(j)
-            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
-                else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
-                else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
-                else { return .Err("invalid chunk hex") }
-            if sz > max_bytes { return .Err("chunk size overflow") }
-            sz = (sz << 4) | d
-        }
-        let data_start = cr + 2u64
-        if sz == 0u64 { return .Ok(move out) }
-        if out.len() + sz > max_bytes { return .Err("response body exceeds limit") }
-        if data_start + sz + 2u64 > n { return .Err("truncated chunk payload") }
-        for k in 0..sz { out.push_byte(raw[data_start + k]) }
-        pos = data_start + sz + 2u64
-    }
-}
-
-priv fn ch_is_http_1xx_line(rx: std.bytes.Bytes) -> bool {
+priv fn ch_http_status_code_at(rx: std.bytes.Bytes, off: u64) -> Option<u16> {
     let n = rx.len()
-    if n < 10u64 { return false }
-    if rx.byte(0u64) != 'H' || rx.byte(1u64) != 'T' || rx.byte(2u64) != 'T' || rx.byte(3u64) != 'P' || rx.byte(4u64) != '/' {
-        return false
+    if off + 10u64 > n { return .None }
+    if rx.byte(off) != 'H'
+        || rx.byte(off + 1u64) != 'T'
+        || rx.byte(off + 2u64) != 'T'
+        || rx.byte(off + 3u64) != 'P'
+        || rx.byte(off + 4u64) != '/'
+    {
+        return .None
     }
-    let i: u64 = 5u64
+    let i = off + 5u64
     let ver_start = i
     while i < n && ((rx.byte(i) >= '0' && rx.byte(i) <= '9') || rx.byte(i) == '.') {
         i += 1u64
     }
-    if i == ver_start || i >= n || rx.byte(i) != ' ' { return false }
+    if i == ver_start || i >= n || rx.byte(i) != ' ' { return .None }
     while i < n && rx.byte(i) == ' ' { i += 1u64 }
-    if i + 3u64 > n { return false }
+    if i + 3u64 > n { return .None }
     let d0 = rx.byte(i)
     let d1 = rx.byte(i + 1u64)
     let d2 = rx.byte(i + 2u64)
-    if d0 != '1' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' { return false }
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' { return .None }
     if i + 3u64 < n {
         let after = rx.byte(i + 3u64)
-        if after != ' ' && after != '\r' && after != '\n' { return false }
+        if after != ' ' && after != '\r' && after != '\n' { return .None }
     }
-    true
+    let code = ((d0 - '0').to_u16() * 100u16) + ((d1 - '0').to_u16() * 10u16) + (d2 - '0').to_u16()
+    .Some(code)
+}
+
+priv fn ch_header_block_has_body_framing(rx: std.bytes.Bytes, hdr_end: u64) -> bool {
+    let hb = std.bytes.Bytes.with_capacity(hdr_end)
+    hb.push_bytes(rx.view_range(0u64, hdr_end))
+    let head = hb.into_str_lossy()
+    let nl = host_str_find_byte(head, '\n', 0u64) ?? head.len()
+    let pos = nl + 1u64
+    while pos < head.len() {
+        let eol = host_str_find_byte(head, '\n', pos) ?? head.len()
+        let hline = host_str_slice(head, pos, eol).trim()
+        if host_starts_with_ci(hline, "transfer-encoding:") {
+            return true
+        }
+        if host_starts_with_ci(hline, "content-length:") {
+            let val = host_str_slice(hline, 15u64, hline.len()).trim()
+            let cl_opt: Option<u64> = try std.num.parse_u64(val)
+            if cl_opt is .Some(cl) && cl > 0u64 {
+                return true
+            }
+        }
+        pos = eol + 1u64
+    }
+    false
 }
 
 /// Strips any leading HTTP `1xx` informational response header blocks (`100 Continue`,
-/// `102 Processing`, `103 Early Hints`, etc.) before parsing the final response.
+/// `102 Processing`, `103 Early Hints`, etc.) AND any HTTPS proxy `200 Connection established`
+/// CONNECT tunnel preamble preceding the real HTTP response headers.
 pub fn ch_strip_http_1xx_preambles(mut rx: std.bytes.Bytes) {
-    while ch_is_http_1xx_line(rx) {
-        match relay_find_hdr_end(rx) {
-            .Some(hdr_end) => rx.consume(hdr_end + 4u64),
-            .None => break,
+    loop {
+        let .Some(hdr_end) = relay_find_hdr_end(rx) else { break }
+        let .Some(code) = ch_http_status_code_at(rx, 0u64) else { break }
+        if code >= 100u16 && code < 200u16 {
+            rx.consume(hdr_end + 4u64)
+            continue
         }
+        if code == 200u16
+            && !ch_header_block_has_body_framing(rx, hdr_end)
+            && ch_http_status_code_at(rx, hdr_end + 4u64).is_some()
+        {
+            rx.consume(hdr_end + 4u64)
+            continue
+        }
+        break
     }
 }
 
-pub fn ch_http_parse_response(mut rx: std.bytes.Bytes, max_bytes: u64) -> Result<ChHttpRawResponse, str> {
+/// Parses raw HTTP/1.1 response bytes. Pass `dechunk = true` for raw TCP responses and
+/// `dechunk = false` for `curl -i` output (curl prints `Transfer-Encoding: chunked` headers
+/// while outputting an already-dechunked body).
+pub fn ch_http_parse_response_opts(
+    mut rx: std.bytes.Bytes,
+    max_bytes: u64,
+    dechunk: bool,
+) -> Result<ChHttpRawResponse, str> {
     ch_strip_http_1xx_preambles(mut rx)
     let .Some(sep) = relay_find_hdr_end(rx) else {
         return .Err("malformed HTTP response")
@@ -367,16 +385,31 @@ pub fn ch_http_parse_response(mut rx: std.bytes.Bytes, max_bytes: u64) -> Result
     let body_start = sep + 4u64
     let raw_len = if rx.len() > body_start { rx.len() - body_start } else { 0u64 }
     let body = if is_chunked {
-        match move ch_decode_chunked_bytes(rx.view_range(body_start, rx.len()), max_bytes) {
-            .Ok(b) => move b,
-            .Err(e) => return .Err(e),
+        if dechunk {
+            match move host_wire_decode_chunked_bytes(rx.view_range(body_start, rx.len()), max_bytes) {
+                .Ok(b) => move b,
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            if raw_len > max_bytes { return .Err("response body exceeds limit") }
+            let out = std.bytes.Bytes.with_capacity(raw_len)
+            if raw_len > 0u64 {
+                out.push_bytes(rx.view_range(body_start, rx.len()))
+            }
+            move out
         }
     } else {
         let take = match content_len {
-            .Some(cl) => if cl < raw_len { cl } else { raw_len },
-            .None => raw_len,
+            .Some(cl) => {
+                if cl > max_bytes { return .Err("response body exceeds limit") }
+                if raw_len < cl { return .Err("truncated HTTP response body") }
+                cl
+            },
+            .None => {
+                if raw_len > max_bytes { return .Err("response body exceeds limit") }
+                raw_len
+            },
         }
-        if take > max_bytes { return .Err("response body exceeds limit") }
         let out = std.bytes.Bytes.with_capacity(take)
         if take > 0u64 {
             out.push_bytes(rx.view_range(body_start, body_start + take))
@@ -384,6 +417,10 @@ pub fn ch_http_parse_response(mut rx: std.bytes.Bytes, max_bytes: u64) -> Result
         move out
     }
     .Ok(ChHttpRawResponse { status, body: move body })
+}
+
+pub fn ch_http_parse_response(mut rx: std.bytes.Bytes, max_bytes: u64) -> Result<ChHttpRawResponse, str> {
+    ch_http_parse_response_opts(mut rx, max_bytes, true)
 }
 
 priv fn ch_curl_escape(val: str) -> str {
@@ -455,81 +492,430 @@ pub fn ch_curl_argv(timeout_ms: i64, max_resp_bytes: u64) -> Vec<str> {
     ]
 }
 
-/// Verified TLS/DNS HTTPS request via `curl -q --tlsv1.2 --config -` (secrets stay on stdin / `0600` staged file, NEVER in argv).
-priv fn ch_http_via_curl(
+/// Builds the stdin `--config -` payload for `curl`, emitting `Content-Length: 0` on
+/// bodyless `POST` requests so strict HTTP/1.1 servers/proxies never reply `411`.
+pub fn ch_curl_build_config(
+    url: str,
+    method: str,
+    headers: Vec<(str, str)>,
+    staged_path: Option<str>,
+    body_len: u64,
+) -> std.bytes.Bytes {
+    let cfg = std.bytes.Bytes.with_capacity(512u64)
+    cfg.push_str("url = \"${ch_curl_escape(url)}\"\n")
+    cfg.push_str("request = \"${ch_curl_escape(method)}\"\n")
+    cfg.push_str("user-agent = \"yuki\"\n")
+    let has_cl = false
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if !k.is_empty() && !relay_has_crlf_or_nul(k) && !relay_has_crlf_or_nul(v) {
+            if host_ascii_lower(k.trim()) == "content-length" {
+                has_cl = true
+            }
+            cfg.push_str("header = \"${ch_curl_escape("$k: $v")}\"\n")
+        }
+    }
+    if body_len == 0u64 && host_ascii_lower(method) == "post" && !has_cl {
+        cfg.push_str("header = \"Content-Length: 0\"\n")
+    }
+    if staged_path is .Some(spath) && !spath.is_empty() {
+        cfg.push_str("data-binary = \"@${ch_curl_escape(spath)}\"\n")
+    }
+    move cfg
+}
+
+priv fn ch_build_raw_http_request(
+    parsed: ChParsedUrl,
+    method: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> std.bytes.Bytes {
+    let req = std.bytes.Bytes.with_capacity(body.len + 256u64)
+    req.push_str("$method ${parsed.path_and_query} HTTP/1.1\r\n")
+    req.push_str("Host: ${parsed.host_header}\r\n")
+    req.push_str("User-Agent: yuki\r\n")
+    req.push_str("Connection: close\r\n")
+    let has_cl = false
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if !k.is_empty() && !relay_has_crlf_or_nul(k) && !relay_has_crlf_or_nul(v) {
+            if host_ascii_lower(k.trim()) == "content-length" {
+                has_cl = true
+            }
+            req.push_str("$k: $v\r\n")
+        }
+    }
+    if (body.len > 0u64 || host_ascii_lower(method) == "post") && !has_cl {
+        req.push_str("Content-Length: ${body.len}\r\n")
+    }
+    req.push_str("\r\n")
+    if body.len > 0u64 {
+        req.push_bytes(body)
+    }
+    move req
+}
+
+/// Non-blocking HTTP/1.1 request state machine supporting both non-blocking TCP sockets
+/// (loopback/IP) and non-blocking piped `curl` children (HTTPS/DNS), with deadline enforcement
+/// and guaranteed cleanup of private staged request body directories.
+pub enum ChAsyncHttpBackend {
+    Done
+    Tcp {
+        fd: i32
+        connecting: bool
+        tx: std.bytes.Bytes
+        tx_off: u64
+    }
+    Curl {
+        child: std.sys.IoChild
+        staged_dir: str
+        staged_file: str
+        eof_reached: bool
+    }
+}
+
+pub enum ChAsyncHttpPoll {
+    Pending
+    Done { resp: ChHttpRawResponse }
+    Err { message: str }
+}
+
+pub struct ChAsyncHttp {
+    pub backend: ChAsyncHttpBackend
+    pub rx: std.bytes.Bytes
+    pub max_resp_bytes: u64
+    pub deadline_ns: u64
+}
+
+priv fn ch_tcp_connect_write_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => {
+            code == std.os.EINTR
+                || code == std.os.ENOTCONN
+                || code == std.os.EINPROGRESS
+                || code == std.os.EALREADY
+        },
+        _ => false,
+    }
+}
+
+/// Attempts one non-blocking write while completing an `InProgress` TCP connect.
+/// Returns `(still_connecting, bytes_written, failed)`.
+priv fn ch_tcp_step_connect_write(
+    fd: i32,
+    tx: std.bytes.Bytes,
+    tx_off: u64,
+) -> (bool, u64, bool) needs { std.sys.Net } {
+    if fd < 0 { return (false, 0u64, true) }
+    let f = std.os.from_raw(fd)
+    let res: (bool, u64, bool) = try {
+        let n = std.sys.Net.send_from(f, tx, tx_off)?
+        std.sys.Net.connect_finish(f) ?? ()
+        (false, n, false)
+    } catch {
+        err => {
+            if ch_tcp_connect_write_retryable(err) {
+                (true, 0u64, false)
+            } else {
+                (false, 0u64, true)
+            }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Starts a non-blocking `curl -q --tlsv1.2 --config -` HTTP/HTTPS request
+/// (secrets stay strictly on stdin / `0600` staged file, never in argv).
+pub fn ChAsyncHttp.start_curl(
     url: str,
     method: str,
     headers: Vec<(str, str)>,
     body: [u8],
     max_resp_bytes: u64,
     timeout_ms: i64,
-) -> Result<ChHttpRawResponse, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<ChAsyncHttp, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let eff_ms = if timeout_ms > 0i64 { timeout_ms } else { 15_000i64 }
-    let staged: Option<(str, str)> = if body.len > 0u64 {
+    let staged_dir = ""
+    let staged_file = ""
+    if body.len > 0u64 {
         match ch_stage_private_body(body) {
-            .Ok(pair) => .Some(pair),
+            .Ok((d, f)) => { staged_dir = d; staged_file = f },
             .Err(msg) => return .Err(msg),
         }
-    } else {
-        .None
     }
-    defer {
-        if staged is .Some((sdir, spath)) {
-            ch_cleanup_private_body(sdir, spath)
-        }
-    }
-
-    let cfg = std.bytes.Bytes.with_capacity(512u64)
-    cfg.push_str("url = \"${ch_curl_escape(url)}\"\n")
-    cfg.push_str("request = \"${ch_curl_escape(method)}\"\n")
-    cfg.push_str("user-agent = \"yuki\"\n")
-    for i in 0..headers.len() {
-        let (k, v) = headers[i]
-        if !k.is_empty() && !relay_has_crlf_or_nul(k) && !relay_has_crlf_or_nul(v) {
-            cfg.push_str("header = \"${ch_curl_escape("$k: $v")}\"\n")
-        }
-    }
-    if staged is .Some((_, spath)) {
-        cfg.push_str("data-binary = \"@${ch_curl_escape(spath)}\"\n")
-    }
-
+    let staged_opt: Option<str> = if staged_file.is_empty() { .None } else { .Some(staged_file.clone()) }
+    let cfg = ch_curl_build_config(url, method, headers, staged_opt, body.len)
     let cmd = std.sys.command("curl")
     let argv = ch_curl_argv(eff_ms, max_resp_bytes)
     for i in 0..argv.len() {
         std.sys.arg(mut cmd, argv[i])
     }
-
     let child = match try std.sys.spawn_io(cmd, piped_own_group_options()) {
         .Ok(c) => move c,
-        .Err(_) => return .Err("curl spawn failed"),
+        .Err(_) => {
+            if !staged_dir.is_empty() { ch_cleanup_private_body(staged_dir, staged_file) }
+            return .Err("curl spawn failed")
+        },
     }
-    defer child.abort()
     if (try child.write_all(cfg.view_of())) is .Err(_) {
+        child.abort()
+        if !staged_dir.is_empty() { ch_cleanup_private_body(staged_dir, staged_file) }
         return .Err("curl config write failed")
     }
     child.close_stdin()
-
-    let rx = std.bytes.Bytes.with_capacity(4096u64)
-    let scratch = std.bytes.Bytes.with_capacity(16_384u64)
-    let max_total = max_resp_bytes + 32_768u64
     let deadline_ns = std.sys.Clock.now() + (eff_ms + 2000i64).to_u64() * 1_000_000u64
-    loop {
-        if std.sys.Clock.now() > deadline_ns {
-            return .Err("HTTPS request timed out")
-        }
-        scratch.clear()
-        let got: i64 = try {
-            child.read_stdout_within(mut scratch, 25_000_000u64)?.to_i64()
-        } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-            std.sys.IoError { .. } => 0i64,
-        }
-        if got < 0i64 { continue }
-        if got == 0i64 { break }
-        rx.push_bytes(scratch.view_of())
-        if rx.len() > max_total { return .Err("response too large") }
+    .Ok(ChAsyncHttp {
+        backend: .Curl { child: move child, staged_dir, staged_file, eof_reached: false },
+        rx: std.bytes.Bytes.with_capacity(4096u64),
+        max_resp_bytes,
+        deadline_ns,
+    })
+}
+
+pub fn ChAsyncHttp.start(
+    url: str,
+    method: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    max_resp_bytes: u64,
+    timeout_ms: i64,
+) -> Result<ChAsyncHttp, str> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let parsed = match ch_parse_url(url) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
     }
-    ch_http_parse_response(mut rx, max_resp_bytes)
+    let eff_ms = if timeout_ms > 0i64 { timeout_ms } else { 15_000i64 }
+    if !parsed.use_tls {
+        if ch_try_parse_direct_addr(parsed.host, parsed.port) is .Some(addr) {
+            let started = match try std.sys.Net.connect_start(addr) {
+                .Ok(s) => move s,
+                .Err(_) => return .Err("connect failed"),
+            }
+            let (raw_fd, connecting) = match move started {
+                .Connected { fd } => {
+                    std.sys.Net.set_nonblocking(fd, true) ?? ()
+                    (std.os.into_raw(move fd), false)
+                },
+                .InProgress { fd } => {
+                    std.sys.Net.set_nonblocking(fd, true) ?? ()
+                    (std.os.into_raw(move fd), true)
+                },
+            }
+            let tx = ch_build_raw_http_request(parsed, method, headers, body)
+            let tx_off: u64 = 0u64
+            let conn_now = connecting
+            if !conn_now {
+                while tx_off < tx.len() {
+                    match host_fd_write(raw_fd, tx, tx_off) {
+                        .Done { n } if n > 0u64 => tx_off += n,
+                        .Done { .. } | .WouldBlock => break,
+                        .Eof | .Err { .. } => {
+                            host_fd_close(raw_fd)
+                            return .Err("write failed")
+                        },
+                    }
+                }
+            }
+            let deadline_ns = std.sys.Clock.now() + eff_ms.to_u64() * 1_000_000u64
+            return .Ok(ChAsyncHttp {
+                backend: .Tcp { fd: raw_fd, connecting: conn_now, tx: move tx, tx_off },
+                rx: std.bytes.Bytes.with_capacity(4096u64),
+                max_resp_bytes,
+                deadline_ns,
+            })
+        }
+    }
+    ChAsyncHttp.start_curl(url, method, headers, body, max_resp_bytes, eff_ms)
+}
+
+priv fn ch_async_put_backend(
+    mut slot: ChAsyncHttpBackend,
+    move next: ChAsyncHttpBackend,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let old = std.mem.replace(mut slot, move next)
+    match move old {
+        .Done => (),
+        .Tcp { fd, .. } => if fd >= 0 { host_fd_close(fd) },
+        .Curl { child, staged_dir, staged_file, .. } => {
+            let c = move child
+            c.abort()
+            if !staged_dir.is_empty() {
+                ch_cleanup_private_body(staged_dir, staged_file)
+            }
+        },
+    }
+}
+
+pub fn ChAsyncHttp.abort(mut req: ChAsyncHttp) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    ch_async_put_backend(mut req.backend, .Done)
+}
+
+pub fn ChAsyncHttp.abort_and_drop(move req: ChAsyncHttp) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    req.abort()
+    let ChAsyncHttp { backend, .. } = move req
+    match move backend {
+        .Done => (),
+        .Tcp { fd, .. } => if fd >= 0 { host_fd_close(fd) },
+        .Curl { child, staged_dir, staged_file, .. } => {
+            let c = move child
+            c.abort()
+            if !staged_dir.is_empty() {
+                ch_cleanup_private_body(staged_dir, staged_file)
+            }
+        },
+    }
+}
+
+pub fn ChAsyncHttp.poll(
+    mut req: ChAsyncHttp,
+) -> ChAsyncHttpPoll needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if std.sys.Clock.now() > req.deadline_ns {
+        req.abort()
+        return .Err { message: "HTTP request timed out" }
+    }
+    let max_total = req.max_resp_bytes + 32_768u64
+    let prev = std.mem.replace(mut req.backend, .Done)
+    match move prev {
+        .Done => .Err { message: "HTTP request already finished" },
+        .Tcp { fd, connecting, tx, tx_off } => {
+            let is_conn = connecting
+            let off = tx_off
+            if is_conn {
+                let (still, wrote, failed) = ch_tcp_step_connect_write(fd, tx, off)
+                if failed {
+                    host_fd_close(fd)
+                    return .Err { message: "connect failed" }
+                }
+                is_conn = still
+                off += wrote
+                if is_conn {
+                    ch_async_put_backend(mut req.backend, .Tcp { fd, connecting: true, tx: move tx, tx_off: off })
+                    return .Pending
+                }
+            }
+            if off < tx.len() {
+                for _ in 0..16 {
+                    if off >= tx.len() { break }
+                    match host_fd_write(fd, tx, off) {
+                        .Done { n } if n > 0u64 => off += n,
+                        .Done { .. } | .WouldBlock => break,
+                        .Eof | .Err { .. } => {
+                            host_fd_close(fd)
+                            return .Err { message: "write failed" }
+                        },
+                    }
+                }
+                if off < tx.len() {
+                    ch_async_put_backend(mut req.backend, .Tcp { fd, connecting: false, tx: move tx, tx_off: off })
+                    return .Pending
+                }
+            }
+            for _ in 0..16 {
+                match host_fd_read(fd, mut req.rx) {
+                    .Done { n } if n > 0u64 => {
+                        if req.rx.len() > max_total {
+                            host_fd_close(fd)
+                            return .Err { message: "response too large" }
+                        }
+                    },
+                    .Done { .. } | .WouldBlock => {
+                        ch_async_put_backend(mut req.backend, .Tcp { fd, connecting: false, tx: move tx, tx_off: off })
+                        return .Pending
+                    },
+                    .Eof => {
+                        host_fd_close(fd)
+                        return match move ch_http_parse_response(mut req.rx, req.max_resp_bytes) {
+                            .Ok(resp) => .Done { resp: move resp },
+                            .Err(message) => .Err { message },
+                        }
+                    },
+                    .Err { .. } => {
+                        host_fd_close(fd)
+                        return .Err { message: "read failed" }
+                    },
+                }
+            }
+            ch_async_put_backend(mut req.backend, .Tcp { fd, connecting: false, tx: move tx, tx_off: off })
+            .Pending
+        },
+        .Curl { child, staged_dir, staged_file, eof_reached } => {
+            let c_mut = move child
+            let hit_eof = eof_reached
+            if !hit_eof {
+                let scratch = std.bytes.Bytes.with_capacity(16_384u64)
+                for _ in 0..16 {
+                    scratch.clear()
+                    let got: i64 = try {
+                        c_mut.read_stdout_within(mut scratch, 0u64)?.to_i64()
+                    } catch {
+                        std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                        std.sys.IoError { kind: .WouldBlock, .. } => -1i64,
+                        std.sys.IoError { .. } => 0i64,
+                    }
+                    if got < 0i64 { break }
+                    if got == 0i64 {
+                        hit_eof = true
+                        break
+                    }
+                    req.rx.push_bytes(scratch.view_of())
+                    if req.rx.len() > max_total {
+                        c_mut.abort()
+                        if !staged_dir.is_empty() { ch_cleanup_private_body(staged_dir, staged_file) }
+                        return .Err { message: "response too large" }
+                    }
+                }
+            }
+            if hit_eof {
+                match try c_mut.try_wait() {
+                    .Ok(.Some(exit)) => {
+                        c_mut.abort()
+                        if !staged_dir.is_empty() { ch_cleanup_private_body(staged_dir, staged_file) }
+                        if exit != (.Code { code: 0u8 }) {
+                            return .Err { message: "curl exited non-zero" }
+                        }
+                        return match move ch_http_parse_response_opts(mut req.rx, req.max_resp_bytes, false) {
+                            .Ok(resp) => .Done { resp: move resp },
+                            .Err(message) => .Err { message },
+                        }
+                    },
+                    .Ok(.None) => {
+                        ch_async_put_backend(mut req.backend, .Curl { child: move c_mut, staged_dir, staged_file, eof_reached: true })
+                        return .Pending
+                    },
+                    .Err(_) => {
+                        c_mut.abort()
+                        if !staged_dir.is_empty() { ch_cleanup_private_body(staged_dir, staged_file) }
+                        return .Err { message: "curl wait failed" }
+                    },
+                }
+            }
+            ch_async_put_backend(mut req.backend, .Curl { child: move c_mut, staged_dir, staged_file, eof_reached: false })
+            .Pending
+        },
+    }
+}
+
+/// Drives a `ChAsyncHttp` request to completion for synchronous callers (inbound pull,
+/// direct turn hooks), sharing one canonical TCP + curl transport implementation.
+pub fn ch_async_http_run_sync(
+    move req: ChAsyncHttp,
+) -> Result<ChHttpRawResponse, str> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let r = move req
+    loop {
+        match move r.poll() {
+            .Pending => std.sys.Clock.sleep(std.time.millis(2i64)),
+            .Done { resp } => {
+                ChAsyncHttp.abort_and_drop(move r)
+                return .Ok(move resp)
+            },
+            .Err { message } => {
+                ChAsyncHttp.abort_and_drop(move r)
+                return .Err(message)
+            },
+        }
+    }
 }
 
 pub fn ch_http_exchange(
@@ -540,71 +926,11 @@ pub fn ch_http_exchange(
     max_resp_bytes: u64,
     timeout_ms: i64,
 ) -> Result<ChHttpRawResponse, str> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let parsed = match ch_parse_url(url) {
-        .Ok(p) => p,
+    let req = match move ChAsyncHttp.start(url, method, headers, body, max_resp_bytes, timeout_ms) {
+        .Ok(r) => move r,
         .Err(e) => return .Err(e),
     }
-    if parsed.use_tls {
-        return ch_http_via_curl(url, method, headers, body, max_resp_bytes, timeout_ms)
-    }
-    let addr = match ch_try_parse_direct_addr(parsed.host, parsed.port) {
-        .Some(a) => a,
-        .None => return ch_http_via_curl(url, method, headers, body, max_resp_bytes, timeout_ms),
-    }
-    let eff_ms = if timeout_ms > 0i64 { timeout_ms } else { 15_000i64 }
-    let sec = (eff_ms + 999i64) / 1000i64
-    let timeout = std.os.Timespec { sec: if sec > 0i64 { sec } else { 1i64 }, nsec: 0i64 }
-    let sock = match try std.sys.Net.connect(addr, .Some(timeout)) {
-        .Ok(f) => move f,
-        .Err(_) => return .Err("connect failed"),
-    }
-    std.sys.Net.set_nonblocking(sock, true) ?? ()
-    let raw_fd = std.os.into_raw(move sock)
-    defer host_fd_close(raw_fd)
-
-    let req = std.bytes.Bytes.with_capacity(body.len + 256u64)
-    req.push_str("$method ${parsed.path_and_query} HTTP/1.1\r\n")
-    req.push_str("Host: ${parsed.host_header}\r\n")
-    req.push_str("User-Agent: yuki\r\n")
-    req.push_str("Connection: close\r\n")
-    for i in 0..headers.len() {
-        let (k, v) = headers[i]
-        if !k.is_empty() && !relay_has_crlf_or_nul(k) && !relay_has_crlf_or_nul(v) {
-            req.push_str("$k: $v\r\n")
-        }
-    }
-    if body.len > 0u64 || method == "POST" {
-        req.push_str("Content-Length: ${body.len}\r\n")
-    }
-    req.push_str("\r\n")
-    if body.len > 0u64 {
-        req.push_bytes(body)
-    }
-
-    let max_total = max_resp_bytes + 32_768u64
-    let deadline_ns = std.sys.Clock.now() + eff_ms.to_u64() * 1_000_000u64
-    let sent: u64 = 0u64
-    while sent < req.len() {
-        if std.sys.Clock.now() > deadline_ns { return .Err("write timeout") }
-        match host_fd_write(raw_fd, req, sent) {
-            .Done { n } => sent += n,
-            .WouldBlock => std.sys.Clock.sleep(std.time.millis(2i64)),
-            .Eof | .Err { .. } => return .Err("write failed"),
-        }
-    }
-    let rx = std.bytes.Bytes.with_capacity(4096u64)
-    loop {
-        if std.sys.Clock.now() > deadline_ns { return .Err("read timeout") }
-        match host_fd_read(raw_fd, mut rx) {
-            .Done { .. } => {
-                if rx.len() > max_total { return .Err("response too large") }
-            },
-            .WouldBlock => std.sys.Clock.sleep(std.time.millis(2i64)),
-            .Eof => break,
-            .Err { .. } => return .Err("read failed"),
-        }
-    }
-    ch_http_parse_response(mut rx, max_resp_bytes)
+    ch_async_http_run_sync(move req)
 }
 
 priv fn ch_http_told_auth(body_str: str, token: str) -> bool {
@@ -623,6 +949,24 @@ priv fn ch_http_told_auth(body_str: str, token: str) -> bool {
     false
 }
 
+/// Classifies a completed raw HTTP response into secret-safe JSON body or `ChannelConnError`.
+pub fn ch_platform_classify_json_response(
+    move resp: ChHttpRawResponse,
+    token: str,
+) -> Result<str, ChannelConnError> {
+    if resp.status == 401u16 || resp.status == 403u16 {
+        return .Err(.Auth { message: "the platform refused the token" })
+    }
+    let body_str = resp.body.into_str_lossy()
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err(.Transient { message: "the platform answered ${resp.status}" })
+    }
+    if ch_http_told_auth(body_str, token) {
+        return .Err(.Auth { message: "the platform refused the token" })
+    }
+    .Ok(body_str)
+}
+
 /// Secret-safe platform JSON HTTP request (`http.ts::platformFetch`).
 /// Never quotes the URL in errors (Telegram embeds the token in the path).
 pub fn ch_platform_fetch_json(
@@ -637,17 +981,7 @@ pub fn ch_platform_fetch_json(
         .Ok(r) => move r,
         .Err(_) => return .Err(.Transient { message: "the platform could not be reached" }),
     }
-    if resp.status == 401u16 || resp.status == 403u16 {
-        return .Err(.Auth { message: "the platform refused the token" })
-    }
-    let body_str = resp.body.into_str_lossy()
-    if resp.status < 200u16 || resp.status >= 300u16 {
-        return .Err(.Transient { message: "the platform answered ${resp.status}" })
-    }
-    if ch_http_told_auth(body_str, token) {
-        return .Err(.Auth { message: "the platform refused the token" })
-    }
-    .Ok(body_str)
+    ch_platform_classify_json_response(move resp, token)
 }
 
 /// Downloads up to `max_bytes` bytes from `url` (`http.ts::platformBytes`).
@@ -726,9 +1060,51 @@ pub enum ChannelWsEvent {
     Error { detail: str }
 }
 
+/// Builds the hardened `openssl s_client` argv for `wss://` tunnels:
+/// disables interactive stdin commands (`-nocommands`), brackets IPv6 literals in `-connect`,
+/// and enforces strict peer certificate hostname (`-verify_hostname`) or IP (`-verify_ip`) matching.
+pub fn ch_ws_openssl_argv(host: str, port: u16) -> Vec<str> {
+    let is_ip = match try std.sys.SocketAddr.parse_ip(host, port) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let connect_target = if host_str_contains_byte(host, ':') {
+        "[$host]:$port"
+    } else {
+        "$host:$port"
+    }
+    if is_ip {
+        [
+            "s_client",
+            "-quiet",
+            "-no_ign_eof",
+            "-nocommands",
+            "-connect",
+            connect_target,
+            "-verify_ip",
+            host.clone(),
+            "-verify_return_error",
+        ]
+    } else {
+        [
+            "s_client",
+            "-quiet",
+            "-no_ign_eof",
+            "-nocommands",
+            "-connect",
+            connect_target,
+            "-servername",
+            host.clone(),
+            "-verify_hostname",
+            host.clone(),
+            "-verify_return_error",
+        ]
+    }
+}
+
 pub enum ChannelWsTransport {
     Closed
-    Tcp { fd: i32 }
+    Tcp { fd: i32, connecting: bool }
     TlsPipe { child: std.sys.IoChild }
 }
 
@@ -743,12 +1119,14 @@ pub struct ChannelWsClient {
     pub heartbeat_interval_ms: i64
     pub next_heartbeat_ms: i64
     pub close_code: u16
+    pub close_emitted: bool
+    pub handshake_deadline_ns: u64
 }
 
 pub fn ChannelWsClient.open(
     url: str,
     timeout_ms: i64,
-) -> Result<ChannelWsClient, str> needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+) -> Result<ChannelWsClient, str> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let parsed = match ch_parse_url(url) {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
@@ -762,16 +1140,15 @@ pub fn ChannelWsClient.open(
         .Err(_) => return .Err("WebSocket upgrade request invalid"),
     }
 
+    let eff_ms = if timeout_ms > 0i64 { timeout_ms } else { 10_000i64 }
+    let handshake_deadline_ns = std.sys.Clock.now() + eff_ms.to_u64() * 1_000_000u64
+
     let transport: ChannelWsTransport = if parsed.use_tls {
         let cmd = std.sys.command("openssl")
-        std.sys.arg(mut cmd, "s_client")
-        std.sys.arg(mut cmd, "-quiet")
-        std.sys.arg(mut cmd, "-no_ign_eof")
-        std.sys.arg(mut cmd, "-connect")
-        std.sys.arg(mut cmd, "${parsed.host}:${parsed.port}")
-        std.sys.arg(mut cmd, "-servername")
-        std.sys.arg(mut cmd, parsed.host)
-        std.sys.arg(mut cmd, "-verify_return_error")
+        let argv = ch_ws_openssl_argv(parsed.host, parsed.port)
+        for i in 0..argv.len() {
+            std.sys.arg(mut cmd, argv[i])
+        }
         match try std.sys.spawn_io(cmd, piped_own_group_options()) {
             .Ok(child) => .TlsPipe { child: move child },
             .Err(_) => return .Err("WebSocket TLS tunnel spawn failed"),
@@ -780,15 +1157,20 @@ pub fn ChannelWsClient.open(
         let .Some(addr) = ch_try_parse_direct_addr(parsed.host, parsed.port) else {
             return .Err("ws:// requires loopback or IP address")
         }
-        let eff_ms = if timeout_ms > 0i64 { timeout_ms } else { 10_000i64 }
-        let sec = (eff_ms + 999i64) / 1000i64
-        let timeout = std.os.Timespec { sec: if sec > 0i64 { sec } else { 1i64 }, nsec: 0i64 }
-        let sock = match try std.sys.Net.connect(addr, .Some(timeout)) {
-            .Ok(f) => move f,
+        let started = match try std.sys.Net.connect_start(addr) {
+            .Ok(s) => move s,
             .Err(_) => return .Err("WebSocket TCP connect failed"),
         }
-        std.sys.Net.set_nonblocking(sock, true) ?? ()
-        .Tcp { fd: std.os.into_raw(move sock) }
+        match move started {
+            .Connected { fd } => {
+                std.sys.Net.set_nonblocking(fd, true) ?? ()
+                .Tcp { fd: std.os.into_raw(move fd), connecting: false }
+            },
+            .InProgress { fd } => {
+                std.sys.Net.set_nonblocking(fd, true) ?? ()
+                .Tcp { fd: std.os.into_raw(move fd), connecting: true }
+            },
+        }
     }
 
     let ws = ChannelWsClient {
@@ -802,6 +1184,8 @@ pub fn ChannelWsClient.open(
         heartbeat_interval_ms: 0i64,
         next_heartbeat_ms: 0i64,
         close_code: 0u16,
+        close_emitted: false,
+        handshake_deadline_ns,
     }
     ch_ws_flush_tx(mut ws)
     .Ok(move ws)
@@ -811,7 +1195,7 @@ priv fn ch_ws_put_transport(mut slot: ChannelWsTransport, move next: ChannelWsTr
     let old = std.mem.replace(mut slot, move next)
     match move old {
         .Closed => (),
-        .Tcp { fd } => if fd >= 0 { host_fd_close(fd) },
+        .Tcp { fd, .. } => if fd >= 0 { host_fd_close(fd) },
         .TlsPipe { child } => { let c = move child; c.abort() },
     }
 }
@@ -821,15 +1205,27 @@ priv fn ch_ws_flush_tx(mut ws: ChannelWsClient) needs { std.sys.Net, std.sys.Pro
     let t = std.mem.replace(mut ws.transport, .Closed)
     match move t {
         .Closed => (),
-        .Tcp { fd } => {
-            while ws.tx_off < ws.tx.len() {
-                match host_fd_write(fd, ws.tx, ws.tx_off) {
-                    .Done { n } if n > 0u64 => ws.tx_off += n,
-                    .Done { .. } | .WouldBlock => break,
-                    .Eof | .Err { .. } => { ws.phase = .Closed; break },
+        .Tcp { fd, connecting } => {
+            let is_conn = connecting
+            if is_conn {
+                let (still, wrote, failed) = ch_tcp_step_connect_write(fd, ws.tx, ws.tx_off)
+                if failed {
+                    ws.phase = .Closed
+                } else {
+                    is_conn = still
+                    ws.tx_off += wrote
                 }
             }
-            ch_ws_put_transport(mut ws.transport, .Tcp { fd })
+            if !is_conn && ws.phase != .Closed {
+                while ws.tx_off < ws.tx.len() {
+                    match host_fd_write(fd, ws.tx, ws.tx_off) {
+                        .Done { n } if n > 0u64 => ws.tx_off += n,
+                        .Done { .. } | .WouldBlock => break,
+                        .Eof | .Err { .. } => { ws.phase = .Closed; break },
+                    }
+                }
+            }
+            ch_ws_put_transport(mut ws.transport, .Tcp { fd, connecting: is_conn })
         },
         .TlsPipe { child } => {
             let c_mut = move child
@@ -860,7 +1256,7 @@ pub fn ChannelWsClient.send_text(
     if ok {
         ch_ws_flush_tx(mut ws)
     }
-    ok
+    ok && ws.phase != .Closed
 }
 
 pub fn ChannelWsClient.close(mut ws: ChannelWsClient) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
@@ -870,6 +1266,7 @@ pub fn ChannelWsClient.close(mut ws: ChannelWsClient) needs { std.sys.Net, std.s
     }
     ch_ws_put_transport(mut ws.transport, .Closed)
     ws.phase = .Closed
+    ws.close_emitted = true
 }
 
 pub fn ChannelWsClient.close_and_drop(move ws: ChannelWsClient) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
@@ -877,20 +1274,33 @@ pub fn ChannelWsClient.close_and_drop(move ws: ChannelWsClient) needs { std.sys.
     let ChannelWsClient { transport, .. } = move ws
     match move transport {
         .Closed => (),
-        .Tcp { fd } => if fd >= 0 { host_fd_close(fd) },
+        .Tcp { fd, .. } => if fd >= 0 { host_fd_close(fd) },
         .TlsPipe { child } => { let c = move child; c.abort() },
     }
 }
 
 pub fn ChannelWsClient.poll(
     mut ws: ChannelWsClient,
-) -> Vec<ChannelWsEvent> needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+) -> Vec<ChannelWsEvent> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let out: Vec<ChannelWsEvent> = []
-    if ws.phase == .Closed { return out }
+    if ws.phase == .Closed {
+        if !ws.close_emitted {
+            ws.close()
+            out.push(.Closed { code: 1006u16, reason: "write failed" })
+        }
+        return out
+    }
+    if ws.phase == .Handshake && ws.handshake_deadline_ns > 0u64 && std.sys.Clock.now() > ws.handshake_deadline_ns {
+        ws.close()
+        out.push(.Error { detail: "WebSocket handshake timed out" })
+        return out
+    }
     ch_ws_flush_tx(mut ws)
     if ws.phase == .Closed {
-        ws.close()
-        out.push(.Closed { code: 1006u16, reason: "write failed" })
+        if !ws.close_emitted {
+            ws.close()
+            out.push(.Closed { code: 1006u16, reason: "write failed" })
+        }
         return out
     }
 
@@ -899,16 +1309,18 @@ pub fn ChannelWsClient.poll(
     let t = std.mem.replace(mut ws.transport, .Closed)
     match move t {
         .Closed => { eof_hit = true },
-        .Tcp { fd } => {
-            for _ in 0..8 {
-                match host_fd_read(fd, mut ws.rx) {
-                    .Done { n } if n > 0u64 => (),
-                    .Done { .. } | .WouldBlock => break,
-                    .Eof => { eof_hit = true; break },
-                    .Err { .. } => { read_err = true; break },
+        .Tcp { fd, connecting } => {
+            if !connecting {
+                for _ in 0..8 {
+                    match host_fd_read(fd, mut ws.rx) {
+                        .Done { n } if n > 0u64 => (),
+                        .Done { .. } | .WouldBlock => break,
+                        .Eof => { eof_hit = true; break },
+                        .Err { .. } => { read_err = true; break },
+                    }
                 }
             }
-            ch_ws_put_transport(mut ws.transport, .Tcp { fd })
+            ch_ws_put_transport(mut ws.transport, .Tcp { fd, connecting })
         },
         .TlsPipe { child } => {
             let c_mut = move child
@@ -919,6 +1331,7 @@ pub fn ChannelWsClient.poll(
                     c_mut.read_stdout_within(mut scratch, 0u64)?.to_i64()
                 } catch {
                     std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                    std.sys.IoError { kind: .WouldBlock, .. } => -1i64,
                     std.sys.IoError { .. } => 0i64,
                 }
                 if got < 0i64 { break }
@@ -931,7 +1344,13 @@ pub fn ChannelWsClient.poll(
 
     if ws.phase == .Handshake {
         match host_ws_client_check_response(ws.rx, ws.expected_accept) {
-            .Incomplete => (),
+            .Incomplete => {
+                if ws.handshake_deadline_ns > 0u64 && std.sys.Clock.now() > ws.handshake_deadline_ns {
+                    ws.close()
+                    out.push(.Error { detail: "WebSocket handshake timed out" })
+                    return out
+                }
+            },
             .Ready { consumed } => {
                 ws.rx.consume(consumed)
                 ws.phase = .Open
@@ -962,6 +1381,13 @@ pub fn ChannelWsClient.poll(
                         .Ping { payload: p } => {
                             let _ = host_ws_client_queue_pong(mut ws.tx, p.view_of(), CH_MAX_WS_FRAME_BYTES)
                             ch_ws_flush_tx(mut ws)
+                            if ws.phase == .Closed {
+                                if !ws.close_emitted {
+                                    ws.close()
+                                    out.push(.Closed { code: 1006u16, reason: "write failed" })
+                                }
+                                return out
+                            }
                         },
                         .Close { code, reason } => {
                             ws.close_code = code
@@ -981,8 +1407,12 @@ pub fn ChannelWsClient.poll(
     }
 
     if eof_hit || read_err {
-        ws.close()
-        out.push(.Closed { code: 1006u16, reason: if eof_hit { "eof" } else { "read error" } })
+        if !ws.close_emitted {
+            ws.close()
+            out.push(.Closed { code: 1006u16, reason: if eof_hit { "eof" } else { "read error" } })
+        } else {
+            ws.close()
+        }
     }
     out
 }

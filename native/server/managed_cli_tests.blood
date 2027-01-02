@@ -504,13 +504,13 @@ if [ ! -f "$CODEX_HOME/auth.json" ]; then
 fi
 acct=$(cat "$CODEX_HOME/auth.json")
 printf '%s' "$acct" > "$XDG_CACHE_HOME/probe.tag"
-if [ "$1" = "auth" ]; then
-  echo "{\"status\":\"ready\",\"account\":\"$acct\"}"
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  echo "{\"loggedIn\":true,\"email\":\"$acct\",\"plan\":\"pro\"}"
   exit 0
 fi
 if [ "$1" = "quota" ]; then
-  echo "{\"status\":\"ok\",\"plan\":\"pro\",\"account\":\"$acct\",\"pools\":[{\"id\":\"$acct\"}]}"
-  exit 0
+  echo '{"error":"codex has no quota subcommand"}' >&2
+  exit 99
 fi
 exit 1
 "#
@@ -575,12 +575,20 @@ exit 1
         ) else { assert false; return }
         assert mcli_test_parse_field_str(tc_a, "state") == .Some("ready")
         assert mcli_test_parse_field_str(tc_a, "accountHint") == .Some("acct-alpha")
+        // Seed subscription cache pools for Alpha and Beta (queryQuota uses auth status + subscription cache, never `codex quota`).
+        db.exec(
+            "INSERT INTO subscription_machine_cache (machine_id, magpie_detected, magpie_unread, readings_json, magpie_accounts_json, updated_at)
+             VALUES ('primary', 0, 0, '[{\"source\":\"codex\",\"profileId\":\"$p1_id\",\"status\":\"ok\",\"plan\":\"pro\",\"pools\":[{\"id\":\"acct-alpha\"}],\"rateLimited\":false},{\"source\":\"codex\",\"profileId\":\"$p2_id\",\"status\":\"ok\",\"plan\":\"pro\",\"pools\":[{\"id\":\"acct-beta\"}],\"rateLimited\":false}]', '[]', 3005);",
+        )?
+
         let .Some(.Ok { result_json: qq_a, .. }) = domain_runtime_profiles_dispatch(
             db, mut rt, "runtimeProfiles", "queryQuota",
             "{\"runtime\":\"codex\"}",
             caller, 3007i64,
         ) else { assert false; return }
         assert mcli_test_parse_field_str(qq_a, "accountHint") == .Some("acct-alpha")
+        assert qq_a.contains("\"acct-alpha\"")
+        assert !qq_a.contains("\"acct-beta\"")
         assert std.sys.Fs.read_text(std.path.join(p1_cache, "probe.tag"))? == "acct-alpha"
 
         // Switch to Beta -> before Beta login, status is `needs_login` (Alpha credentials NEVER leak!).
@@ -618,6 +626,8 @@ exit 1
             caller, 3011i64,
         ) else { assert false; return }
         assert mcli_test_parse_field_str(qq_b, "accountHint") == .Some("acct-beta")
+        assert qq_b.contains("\"acct-beta\"")
+        assert !qq_b.contains("\"acct-alpha\"")
         assert std.sys.Fs.read_text(std.path.join(p2_cache, "probe.tag"))? == "acct-beta"
         assert std.sys.Fs.read_text(std.path.join(p1_cache, "probe.tag"))? == "acct-alpha"
         // Verify 0085 normalized tables hold selected profile + probe rows and `setting` has zero legacy keys.
@@ -842,5 +852,31 @@ test "Runtime setup: only advertise install for a pinned artifact" {
             "{\"runtime\":\"codex\",\"request\":{\"action\":\"plan\"}}", caller, 4004i64,
         ) else { assert false; return }
         assert preview.contains(digest) && preview.contains("1.0.0")
+    }
+}
+
+test "Swarm regressions: chunked u64 overflow guard and symlinked curl lookup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcli-swarm-reg")?
+        defer tmp.close_quiet()
+
+        // 1. Chunked hex size `ffffffffffffffff` MUST fail `download_too_large` without u64 addition overflow trap (#39 #29).
+        let pending = std.bytes.Bytes.with_capacity(32)
+        pending.push_str("ffffffffffffffff\r\n")
+        let part = std.path.join(tmp.path(), "chunk.part")
+        let dec = mcli_decode_chunked_into(mut pending, 0i64, false, part, 16u64)
+        assert dec is .Err(("download_too_large", _))
+
+        // 2. Symlinked `curl` on PATH resolves cleanly via `ac_find_in_augmented_path` (PM 249 / #39 #29).
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let real_curl = std.path.join(tmp.path(), "real-curl")
+        let link_curl = std.path.join(bin_dir, "curl")
+        mcli_test_write_script(real_curl, "#!/bin/sh\nexit 0\n")?
+        std.sys.Fs.symlink(real_curl, link_curl)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", bin_dir)
+            assert ac_find_in_augmented_path("curl", .None) == .Some(link_curl)
+        }
     }
 }

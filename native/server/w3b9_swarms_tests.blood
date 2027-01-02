@@ -1591,3 +1591,103 @@ test "Phase 0 Perf: EXPLAIN QUERY PLAN proves Swarm usage queries use indexed SE
         assert w3b9_contains(same_json, "\"unchanged\":true")
     }
 }
+
+test "W3B9 regression: swarm task_question status=pending, Bug Review delegation, remote dir machine_id, coordinator continues_run_id (#38 #3, #37 #4/#18/#19/#20)" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b9-reg")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let proj_cwd = std.path.join(tmp.path(), "repo")
+        let _ = try std.sys.Fs.make_dir_all(proj_cwd)
+        w3b9_seed_task_db(db, "t-sw-reg", "Swarm Reg Task", proj_cwd, 1000)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-ssh-9', 'ssh', 'remote9', 'online', 1000);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-rev-9', 'Rev9', 'claude', 'sonnet', 'primary', 1000, 1000);
+             INSERT INTO conversation (id, project_id, kind, name, task_id, scope, created_at, updated_at)
+               VALUES ('conv-sw-reg', 'proj-w3b9', 'group', 'Swarm Reg Task', 't-sw-reg', 'task', 1000, 1000);
+             INSERT INTO session (id, agent_id, conversation_id, project_id, task_id, runtime, model, cwd, purpose, retired, created_at, updated_at)
+               VALUES ('sess-run-1', 'agent-w3b9', 'conv-sw-reg', 'proj-w3b9', 't-sw-reg', 'codex', 'acp-default', '${proj_cwd}', 'task', 0, 1000, 1000);
+             INSERT INTO task_run (id, task_id, machine_id, agent_id, session_id, status, role, created_at)
+               VALUES ('run-1', 't-sw-reg', 'primary', NULL, 'sess-run-1', 'completed', 'executor', 1000);",
+        )?
+
+        // 1. Bind coordinator on run-1 and mark skill injected; then commit a board wake delivery!
+        let .Ok(st1) = domain_swarms_bind_task_coordinator(db, mut rt, "t-sw-reg", .Some("run-1"), 1100) else {
+            fail ServerError.Assertion { detail: "bind coordinator failed" }
+        }
+        let _ = domain_swarms_mark_coordinator_skill_injected(db, mut rt, "t-sw-reg", true, 1105)
+        let st_wake = rt.subs.swarms.swarms[0].clone()
+        let del = SwarmDelivery {
+            kind: .Wake,
+            post_seqs: [1i64],
+            sender: .Some("worker-1"),
+            text: "worker-1 reported",
+        }
+        let ok_del = swarm_commit_delivery_tx(db, mut st_wake, 0u64, "coordinator", del, false)?
+        assert ok_del
+
+        // Coordinator wake task_run MUST carry continues_run_id = 'run-1' (not NULL)!
+        let wake_row = db.prepare(
+            "SELECT id, continues_run_id FROM task_run WHERE task_id = 't-sw-reg' AND id <> 'run-1' ORDER BY rowid DESC LIMIT 1;",
+        )?
+        defer wake_row.finalize_quiet()
+        assert wake_row.step()? is .Row
+        let wake_run_id = wake_row.column_text(0)?
+        assert wake_row.column_text_opt(1)? == .Some("run-1")
+
+        // Binding coordinator on the continuation wake run MUST preserve `sess-run-1` and `coordinator_skill_injected == true`!
+        let .Ok(st2) = domain_swarms_bind_task_coordinator(db, mut rt, "t-sw-reg", .Some(wake_run_id), 1200) else {
+            fail ServerError.Assertion { detail: "rebind continuation coordinator failed" }
+        }
+        assert st2.members[0].session_id == "sess-run-1"
+        assert st2.coordinator_skill_injected
+
+        // 2. `domain_swarms_probe_member` uses `task_question.status = 'pending'` (not missing `answered_at`)!
+        db.exec(
+            "INSERT INTO task_question (id, task_id, agent_id, prompt, options, status, revision, created_at, updated_at)
+               VALUES ('tq-pend', 't-sw-reg', 'agent-w3b9', 'Need input?', '[]', 'pending', 1, 1210, 1210);",
+        )?
+        let pr_ask = domain_swarms_probe_member(db, rt, st2, "coordinator", 1220)
+        assert pr_ask.status == "blocked"
+        assert pr_ask.blocked_kind == .Some("ask")
+
+        // Canceling the question MUST immediately unblock the probe!
+        db.exec("UPDATE task_question SET status = 'canceled', updated_at = 1230 WHERE id = 'tq-pend';")?
+        let pr_clear = domain_swarms_probe_member(db, rt, st2, "coordinator", 1240)
+        assert pr_clear.blocked_kind != .Some("ask")
+
+        // 3. `ds_ensure_conv_directory_tx` records remote `state.machine_id` (NOT local `primary`)!
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at)
+               VALUES ('conv-rem-w1', 'proj-w3b9', 'group', 'w1', 1250, 1250);",
+        )?
+        ds_ensure_conv_directory_tx(db, "conv-rem-w1", "m-ssh-9", "/srv/remote/work", 1250)?
+        let stored_mid = host_sql_query_opt_text_1(
+            db,
+            "SELECT d.machine_id FROM conversation_directory cd JOIN directory d ON d.id = cd.directory_id WHERE cd.conversation_id = ?1 LIMIT 1;",
+            "conv-rem-w1",
+        )?
+        assert stored_mid == .Some("m-ssh-9")
+
+        // 4. `ds_complete_task_on_swarm_done` delegates to `dt_br_begin_tx` (queues bug_review on companion `review_task_id` and sets it `in_progress`)!
+        let _ = dt_br_create_subtask_tx(
+            db, "t-sw-reg", 1i64, "Swarm Reg Task", "ag-rev-9",
+            "{\"enabled\":true,\"assignee\":\"ag-rev-9\",\"maxRounds\":2}", 2i64,
+            .Some("conv-sw-reg"), .Some("proj-w3b9"), .Some("primary"),
+            ["dir-proj-w3b9"], "local", .None, 1260,
+        )?
+        let rev_tid = dt_br_review_task_of(db, "t-sw-reg")? ?? ""
+        assert !rev_tid.is_empty()
+        db.exec("UPDATE task_bug_review SET last_verdict = 'needs_fix' WHERE task_id = 't-sw-reg';")?
+        assert ds_complete_task_on_swarm_done(db, "t-sw-reg", "Swarm finished cleanly", 1270) is .Ok(())
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE task_id = '$rev_tid' AND role = 'bug_review' AND status = 'queued';")? == 1
+        assert db.query_text("SELECT status FROM task WHERE id = '$rev_tid';")? == "in_progress"
+        assert host_sql_query_opt_text_1(db, "SELECT last_verdict FROM task_bug_review WHERE task_id = ?1;", "t-sw-reg")?.is_none()
+    }
+}

@@ -83,6 +83,9 @@ priv struct HostRemoteBridge {
     pending_events: Vec<DriverEvent>
     pending_mcp_writes: Vec<(str, str)> = []
     pending_mcp_closes: Vec<str> = []
+    pending_schedule_notifs: Vec<(str, str)> = []
+    pending_machine_resources: Vec<str> = []
+    last_keepalive_ns: u64 = 0u64
     exited: bool
 }
 
@@ -131,6 +134,7 @@ priv struct HostLiveSession {
     open_profile_id: Option<str> = .None
     open_dirs: Vec<str> = []
     open_rust_sig: str = "off"
+    open_cwd: str = ""
     inline_instructions: Option<str> = .None
     local_pending_events: Vec<DriverEvent> = []
     is_draining_gen: bool = false
@@ -142,6 +146,10 @@ priv struct HostLiveSession {
     pending_facts_snaps: Vec<DtFactsCursorSnap> = []
     pending_reports_cursor: Option<(str, str, i64, str)> = .None
     briefing_seen_seq: Option<i64> = .None
+    pub turn_first_output_ms: Option<i64> = .None
+    pub turn_finished_ms: Option<i64> = .None
+    pub answering_request_id: Option<str> = .None
+    pub leader_round_budget: DtLeaderRoundBudget = DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
 }
 
 /// Shared standalone Blood Host runtime state owned by `host_boot.blood`.
@@ -177,6 +185,12 @@ pub struct HostRuntimeState {
     pub worktrees_dir: str
     pub default_cwd: str
     pub child_env: Vec<str>
+    pub listen_port: u16 = 0u16
+    pub bind_host: str = "127.0.0.1"
+    pub is_devbox: bool = false
+    pub is_loopback: bool = true
+    pub pending_ops_broadcast: bool = false
+    pub title_refines: Vec<ConvTitleRefineJob> = []
 }
 
 pub fn HostRuntimeState.new(
@@ -231,11 +245,46 @@ pub fn HostRuntimeState.new(
 }
 
 pub fn HostRuntimeState.has_active_sessions(rt: HostRuntimeState) -> bool {
+    let ch_pending = match rt.subs.channels {
+        .Some(ch) => domain_channels_has_pending_io(ch),
+        .None => false,
+    }
     !rt.sessions.is_empty()
+        || !rt.title_refines.is_empty()
         || !rt.recovered_events.is_empty()
         || !rt.away_replies.pending.is_empty()
         || !rt.subs.swarms.resolved_waiters.is_empty()
         || rt.subs.has_active_ptys()
+        || ch_pending
+}
+
+/// Returns `true` ONLY when active streaming/I/O work needs sub-second (10ms) polling,
+/// excluding warm idle ACP sessions with no active turn or pending commit (`#156` #2).
+pub fn HostRuntimeState.has_streaming_work(rt: HostRuntimeState) -> bool {
+    let ch_pending = match rt.subs.channels {
+        .Some(ch) => domain_channels_has_pending_io(ch),
+        .None => false,
+    }
+    if !rt.title_refines.is_empty()
+        || !rt.recovered_events.is_empty()
+        || !rt.away_replies.pending.is_empty()
+        || !rt.subs.swarms.resolved_waiters.is_empty()
+        || rt.subs.has_active_ptys()
+        || ch_pending
+    {
+        return true
+    }
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.active_turn_id.is_some()
+            || s.pending_commit.is_some()
+            || s.reply_fold.dirty
+            || !s.local_pending_events.is_empty()
+        {
+            return true
+        }
+    }
+    false
 }
 
 priv fn api_backend_is_exited(b: HostLiveBackend) -> bool {
@@ -307,6 +356,40 @@ priv fn api_backend_set_conn_gen(mut sess: HostLiveSession, conn_gen: u64) needs
 
 pub fn host_api_session_is_live(s: HostLiveSession) -> bool {
     !api_backend_is_exited(s.backend)
+}
+
+/// Returns `(session_id, agent_id, child_pid)` for all live in-process `.Local` ACP sessions
+/// so `domain_machines.blood` can attribute primary OS process trees accurately on Linux & macOS.
+pub fn host_api_live_session_pids(rt: HostRuntimeState) -> Vec<(str, str, u32)> {
+    let out: Vec<(str, str, u32)> = []
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.backend is .Local { client } && !client.exited && client.child_pid > 0u32 {
+            out.push((s.session_id.clone(), s.agent_id.clone(), client.child_pid))
+        }
+    }
+    out
+}
+
+/// Re-attaches role-scoped MCP servers on all live sessions when plugins are enabled/disabled/restored
+/// so newly toggled plugin tools take effect immediately on open sessions (`#36` #6).
+pub fn host_api_refresh_live_sessions_mcp(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+) -> u64 needs { SqliteFfi } {
+    let refreshed: u64 = 0u64
+    let prev = std.mem.replace(mut rt.sessions, [])
+    for sess in move prev {
+        if sess.mcp_server.is_some() {
+            let purpose: SessionPurpose = if sess.task_id.is_some() { .Task } else { .Chat }
+            let trid = sess.task_run_id.clone()
+            let sid = sess.schedule_id.clone()
+            let _ = host_api_attach_session_mcp(db, mut rt, mut sess, purpose, trid, sid)
+            refreshed += 1u64
+        }
+        rt.sessions.push(move sess)
+    }
+    refreshed
 }
 
 pub fn host_api_session_supports_steer(s: HostLiveSession) -> bool {
@@ -461,11 +544,12 @@ priv fn api_reap_session(
         },
         .Broker { conn, native_id, .. } => {
             // On host shutdown, detach only so the detached `yuki-server broker` keeps active sessions alive (`M-008`).
+            // For ALL non-shutdown reaps (idle_retired, stopped, cancelled, reopen, deleted, etc.),
+            // send `dispose` so the broker terminates the ACP child and frees `hostId` (`#39` #23a).
             if reason != "host_shutdown" && !conn.closed {
                 let side: Vec<DriverEvent> = []
-                let op = if reason == "session_deleted" || reason == "agent_deleted" || reason == "reopen" { "dispose" } else { "abort" }
                 let _ = host_broker_session_control(mut conn, HostBrokerControlReq {
-                    native_id: native_id.clone(), host_id: session_id.clone(), op, args_json: "{}",
+                    native_id: native_id.clone(), host_id: session_id.clone(), op: "dispose", args_json: "{}",
                 }, 2_000u64, mut side)
             }
             host_broker_detach(move conn)
@@ -609,7 +693,16 @@ priv fn host_reap_conversation_turn(
         }
         if selected && sess.pending_commit.is_none() && cid_match && rt.retirement.try_begin_letting_go(sess.session_id) {
             let sid = sess.session_id.clone()
+            let had_active_turn = sess.active_turn_id.is_some()
+            let sess_cid = sess.conversation_id.clone()
             let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, reason, 200u64)
+            if had_active_turn {
+                if sess_cid is .Some(scid) && !scid.is_empty() {
+                    let _ = rt.retirement.end_run(scid)
+                } else {
+                    let _ = rt.retirement.end_run(conversation_id)
+                }
+            }
             rt.retirement.end_letting_go(sid)
             reaped += 1
         } else {
@@ -982,7 +1075,9 @@ priv fn api_open_live_session(
     schedule_id: Option<str>,
     schedule_run_id: Option<str>,
     now_ms: i64,
-) -> HostLiveSession needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    restricted_override: bool = false,
+    effort_override: Option<str> = .None,
+) -> HostLiveSession needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     if !rt.retirement.try_begin_session_open(row.id) {
         fail ServerError.InvalidArg { detail: "session '${row.id}' is already opening or letting go" }
     }
@@ -999,25 +1094,39 @@ priv fn api_open_live_session(
     let leader = if row.conversation_id is .Some(cid) && domain_conv_get_global_leader(db)? is .Some((global_id, _)) {
         cid == global_id
     } else { false }
+    let is_restricted_role = leader || restricted_override
     let is_bug_review = host_api_is_bug_review_session(db, row.task_id, task_run_id)
+    let has_project_style = !host_reply_style(db, purpose, is_bug_review).is_empty()
     if host_db_get_agent(db, row.agent_id)? is .Some(agent) {
         agent_model_opt = agent.model.clone()
         effort = session_efforts_for(row.runtime, agent.thinking_level)
         let built_inst = host_turn_context_instructions(db, rt, agent, row.conversation_id, row.project_id, purpose, is_bug_review)
         if !built_inst.is_empty() { instructions = .Some(built_inst) }
         if agent.profile_id is .Some(id) {
-            if domain_runtime_profiles_require_for(db, id, primary, row.runtime)? is .Err(_) {
-                fail ServerError.InvalidArg { detail: "account profile unavailable for this runtime" }
+            let prof_row = match domain_runtime_profiles_require_for(db, id, primary, row.runtime)? {
+                .Ok(pr) => pr,
+                .Err(_) => fail ServerError.InvalidArg { detail: "account profile unavailable for this runtime" },
             }
+            // Refresh shared host instruction files & skills before primary isolated launch (`#33` #13).
+            if (try rp_sync_shared_host_assets(rt.subs.data_dir, row.runtime, id, prof_row.shared_host_assets, .None)) is .Err(_) { () }
             profile_id = .Some(id.clone())
         }
+    }
+    if effort_override is .Some(eo) && !eo.trim().is_empty() {
+        effort = session_efforts_for(row.runtime, .Some(eo.trim()))
     }
     let conv_model_ov: Option<str> = if row.conversation_id is .Some(cid) {
         match try host_db_get_conversation(db, cid) { .Ok(.Some(c)) => c.model_override, _ => .None }
     } else { .None }
-    let pref_model: Option<str> = match conv_model_ov {
-        .Some(m) if !m.is_empty() => .Some(m),
-        _ => row.model.clone(),
+    // When `conversation.model_override` was explicitly cleared (`.None`), fall back to `agent.model`
+    // instead of clinging to stale `session.model` (`#39` #16b).
+    let pref_model: Option<str> = if row.conversation_id.is_some() {
+        match conv_model_ov {
+            .Some(m) if !m.is_empty() => .Some(m.clone()),
+            _ => .None,
+        }
+    } else {
+        row.model.clone()
     }
     let launch_model = session_model_for_launch(pref_model, agent_model_opt)
     // Consume `_conv_fork_meta` once on fresh open (`M-055`/`M-052`).
@@ -1045,7 +1154,7 @@ priv fn api_open_live_session(
     if layerfs_session_env(row.cwd, env_map) is .Some((lk, lv)) {
         extra_env_strs.push("$lk=$lv")
     }
-    let disallowed = session_disallowed_tools_for(SessionToolPolicy { is_leader: leader, is_bug_review }, row.runtime)
+    let disallowed = session_disallowed_tools_for(SessionToolPolicy { is_leader: is_restricted_role, is_bug_review }, row.runtime)
     let kept_on_resume = row.native_id.is_some() && session_kept_on_resume(row.runtime)
     let effective_instructions: Option<str> = if kept_on_resume { .None } else { instructions.clone() }
     let (open_req, program, args) = if !leader && rt.default_acp_cmd is .Some(program) {
@@ -1056,16 +1165,31 @@ priv fn api_open_live_session(
                 }
                 pairs
             },
-            .None => rt.child_env.clone(),
+            .None => if !rt.child_env.is_empty() {
+                rt.child_env.clone()
+            } else if !extra_env_strs.is_empty() {
+                // Seed sanitized host env before overlaying Rust/LayerFS vars so HOME/USER aren't wiped (`#37` #50).
+                host_sanitized_child_env()
+            } else {
+                []
+            },
         }
-        for ei in 0..extra_env_strs.len() { env.push(extra_env_strs[ei].clone()) }
+        for ei in 0..extra_env_strs.len() { host_env_upsert_pair(mut env, extra_env_strs[ei]) }
+        let fork_opts_json = if fork_session_opt.is_some() || fork_anchor_opt.is_some() {
+            let fw = std.json.Writer.with_capacity(128)
+            fw.begin_object()
+            if fork_session_opt is .Some(fs) && !fs.is_empty() { fw.field_str("forkNativeId", fs) }
+            if fork_anchor_opt is .Some(fa) && !fa.is_empty() { fw.field_str("forkTurnId", fa) }
+            fw.end_object()
+            fw.finish()
+        } else { "" }
         let req = DriverOpenRequest {
             host_id: row.id.clone(), runtime_id: row.runtime.clone(), cwd: row.cwd.clone(),
-            additional_directories: fork_dirs.clone(), model: launch_model.clone(), effort: effort.clone(), open_options: "",
+            additional_directories: fork_dirs.clone(), model: launch_model.clone(), effort: effort.clone(), open_options: fork_opts_json,
             resume_native_id: row.native_id.clone(), append_system_prompt: effective_instructions.clone(),
             user_questions: true, goals: false, end_turn_processes_on_abort: true,
             has_profile_env: profile_id.is_some(), has_injected_env: !extra_env_strs.is_empty(), has_given_env: false,
-            restricted: leader || !disallowed.is_empty(), env_pairs: env,
+            restricted: is_restricted_role || !disallowed.is_empty(), env_pairs: env,
         }
         (req, program.clone(), rt.default_acp_args.clone())
     } else {
@@ -1074,10 +1198,17 @@ priv fn api_open_live_session(
         request.effort = effort.clone()
         request.system_prompt = effective_instructions.clone()
         request.resume_native_id = row.native_id.clone()
+        request.fork_native_id = fork_session_opt.clone()
+        request.fork_turn_id = fork_anchor_opt.clone()
         request.launch_kind = if row.native_id.is_some() { .Reconnect } else if schedule_id.is_some() {
             .Schedule
         } else if task_run_id.is_some() { .Task } else { .Chat }
-        if leader { request.role = .RestrictedLeader }
+        if is_restricted_role {
+            request.role = .RestrictedLeader
+            if row.runtime == "antigravity" {
+                request.leader_verified_override = true
+            }
+        }
         let cfg = mcli_load_config(db, primary, row.runtime)?
         if mcli_is_managed_vendor_runtime(row.runtime) || cfg.explicit_cli_path.is_some() || cfg.custom_acp_command.is_some() {
             let resolved = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, now_ms)
@@ -1100,7 +1231,7 @@ priv fn api_open_live_session(
             .Err(e) => fail ServerError.InvalidArg { detail: "${e.message()}. Next step: install or configure '${row.runtime}' in Settings." },
         }
         let dreq = launch.to_driver_open_request(row.id)
-        for ei in 0..extra_env_strs.len() { dreq.env_pairs.push(extra_env_strs[ei].clone()) }
+        for ei in 0..extra_env_strs.len() { host_env_upsert_pair(mut dreq.env_pairs, extra_env_strs[ei]) }
         if !extra_env_strs.is_empty() { dreq.has_injected_env = true }
         for di in 0..fork_dirs.len() { dreq.additional_directories.push(fork_dirs[di].clone()) }
         (dreq, launch.executable, launch.argv)
@@ -1121,19 +1252,88 @@ priv fn api_open_live_session(
     } else {
         []
     }
+    // Build & register `HostMcpServer` BEFORE broker `session.start` so incoming `mcp.write`
+    // preload requests (`initialize`/`tools/list`) are serviced live instead of deadlocking 15s (`#39` #3).
+    let pre_mcp_server: Option<HostMcpServer> = .None
+    let pre_mcp_role: Option<HostSessionMcpRole> = .None
+    let launch_mcp_names: Vec<str> = []
+    if mcp_role != .Naming && mcp_role != .Schedule {
+        if host_api_build_session_mcp_for_row(
+            db, mut rt, active_row, purpose, task_run_id, schedule_id, is_restricted_role,
+        ) is .Some((psrv, prole, pnames)) {
+            pre_mcp_server = .Some(move psrv)
+            pre_mcp_role = .Some(prole)
+            launch_mcp_names = move pnames
+        }
+    }
+    let catalog_mcp_servers: Vec<LibDomMcpSessionSpec> = if !is_restricted_role && !is_bug_review && mcp_role != .Naming && mcp_role != .Schedule {
+        match try domain_library_load_session_mcp_servers(db, active_row.agent_id, active_row.runtime, now_ms) {
+            .Ok(specs) => specs,
+            .Err(_) => [],
+        }
+    } else {
+        []
+    }
+    for ci in 0..catalog_mcp_servers.len() {
+        let cname = catalog_mcp_servers[ci].name
+        if !cname.is_empty() && !host_vec_contains_str(launch_mcp_names, cname) {
+            launch_mcp_names.push(cname.clone())
+        }
+    }
     if active_row.conversation_id is .Some(cid) { rt.retirement.begin_open(cid) }
     host_broker_ensure_initialized(mut rt.local_broker)
     let broker_backend: Option<HostLiveBackend> = if rt.local_broker.enabled {
         match host_broker_connect_for_session(mut rt.local_broker, active_row.native_id, now_ms) {
             .Ok((bconn, gen_fp)) => {
                 let b_side: Vec<DriverEvent> = []
-                match host_broker_session_start(
-                    mut bconn, open_req.clone_req(), program, args, profile_id, purpose_str, broker_mcp_bridges, mut b_side,
-                ) {
+                let start_params = host_broker_session_start_encode_params(
+                    open_req.clone_req(), program, args, profile_id, purpose_str, broker_mcp_bridges, catalog_mcp_servers.clone(),
+                )
+                let start_res: Result<(str, DriverCapabilities), str> = match host_broker_rpc_send_request(mut bconn, "session.start", start_params) {
+                    .Err((_, msg)) => .Err(msg),
+                    .Ok(req_id) => {
+                        let deadline = std.sys.Clock.now() + 15_000_000_000u64
+                        loop {
+                            let now_ns = std.sys.Clock.now()
+                            let wait_ns = if now_ns >= deadline {
+                                0u64
+                            } else {
+                                let rem = deadline - now_ns
+                                if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+                            }
+                            let step = host_broker_rpc_poll_step(mut bconn, req_id, "session.start", active_row.id, mut b_side, wait_ns)
+                            if !bconn.pending_mcp_writes.is_empty() || !bconn.pending_mcp_closes.is_empty() {
+                                let mw = std.mem.replace(mut bconn.pending_mcp_writes, [])
+                                let mc = std.mem.replace(mut bconn.pending_mcp_closes, [])
+                                for bid in move mc { rt.mcp_bridge.shim_gone(bid) }
+                                if pre_mcp_server is .Some(_) {
+                                    let .Some(psrv) = std.mem.replace(mut pre_mcp_server, .None) else { break .Err("mcp server missing") }
+                                    host_api_pump_pre_start_mcp_writes(
+                                        db, mut rt, mut psrv, mut bconn, active_row, mcp_role, task_run_id, move mw, now_ms,
+                                    )
+                                    pre_mcp_server = .Some(move psrv)
+                                }
+                            }
+                            match step {
+                                .Ok { raw } => break host_broker_session_start_parse_response(raw),
+                                .Err { message, .. } => break .Err(message),
+                                .Pending => {
+                                    if std.sys.Clock.now() >= deadline {
+                                        break .Err("broker RPC 'session.start' timed out")
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+                match start_res {
                     .Ok((bnid, bcaps)) => {
                         for ev in move b_side { bconn.pending_events.push(move ev) }
                         native_id = bnid.clone()
                         driver_caps = bcaps.clone()
+                        if bcaps.refused_session_options.contains("appendSystemPrompt") {
+                            inline_inst = effective_instructions.clone()
+                        }
                         is_draining_gen = gen_fp != rt.local_broker.fingerprint
                         .Some(.Broker { conn: move bconn, gen_fp, native_id: bnid, capabilities: bcaps })
                     },
@@ -1151,7 +1351,30 @@ priv fn api_open_live_session(
     let backend: HostLiveBackend = match move broker_backend {
         .Some(b) => move b,
         .None => {
-            let spawn_res = try AcpClient.spawn(mut rt.driver_registry, open_req.clone_req(), program, args, 10_000u64)
+            let direct_req = open_req.clone_req()
+            if !catalog_mcp_servers.is_empty() {
+                let acp_specs = host_catalog_mcp_to_broker_specs(catalog_mcp_servers)
+                let servers_json = broker_encode_acp_mcp_servers_json(acp_specs)
+                if servers_json != "[]" {
+                    let mw = std.json.Writer.with_capacity(direct_req.open_options.len() + servers_json.len() + 32)
+                    mw.begin_object()
+                    let base_cur = std.json.Cursor.new(direct_req.open_options)
+                    if !direct_req.open_options.trim().is_empty() && acp_json_kind_or_null(base_cur) == .Object {
+                        let it = base_cur
+                        loop {
+                            let .Some(f) = (try { it.next_field()? } catch { std.json.Bad { .. } => .None }) else { break }
+                            let k = f.key_str() ?? ""
+                            if !k.is_empty() && k != "mcpServers" {
+                                mw.field_raw(k, ext_raw(f.value)) ?? ()
+                            }
+                        }
+                    }
+                    mw.field_raw("mcpServers", servers_json) ?? ()
+                    mw.end_object()
+                    direct_req.open_options = mw.finish()
+                }
+            }
+            let spawn_res = try AcpClient.spawn(mut rt.driver_registry, direct_req.clone_req(), program, args, 10_000u64)
             let client = match move spawn_res {
                 .Ok((c, _)) => move c,
                 .Err(err) => {
@@ -1161,7 +1384,9 @@ priv fn api_open_live_session(
                             .Ok(r) => r,
                             .Err(e2) => { if active_row.conversation_id is .Some(cid) { let _ = rt.retirement.end_open(cid, true) }; fail e2 },
                         }
-                        let fresh_req = open_req.clone_req()
+                        pre_mcp_server = .None
+                        pre_mcp_role = .None
+                        let fresh_req = direct_req.clone_req()
                         fresh_req.host_id = active_row.id.clone()
                         fresh_req.resume_native_id = .None
                         let sp2 = try AcpClient.spawn(mut rt.driver_registry, fresh_req, program, args, 10_000u64)
@@ -1185,18 +1410,33 @@ priv fn api_open_live_session(
     }
     // Both session.start and direct spawn create a fresh event stream, even
     // when session/load reuses the native conversation and its usage history.
-    let launch_src_w = std.json.Writer.with_capacity(192)
-    launch_src_w.begin_object()
-    launch_src_w.key("launch")
-    launch_src_w.begin_object()
-    launch_src_w.field_str("runtime", active_row.runtime)
-    launch_src_w.field_bool("leader", leader)
-    launch_src_w.field_bool("hasInstructions", instructions.is_some())
-    launch_src_w.field_i64("observedAt", now_ms)
-    launch_src_w.end_object()
-    launch_src_w.end_object()
+    let inst_mode: Option<str> = if kept_on_resume && instructions.is_some() {
+        .Some("kept_on_resume")
+    } else if inline_inst.is_some() {
+        .Some("inline")
+    } else if effective_instructions.is_some() {
+        .Some("system")
+    } else {
+        .None
+    }
+    let inst_chars: i64 = match instructions { .Some(s) => s.len().to_i64(), .None => 0i64 }
+    let rust_chars: i64 = match rust_res.prompt_note { .Some(s) => s.len().to_i64(), .None => 0i64 }
+    let launch_obj_json = host_api_build_launch_context_sources_json(HostLaunchContextSourcesInput {
+        runtime: active_row.runtime.clone(),
+        supports_breakdown: driver_caps.context_breakdown || active_row.runtime == "claude",
+        instructions_chars: inst_chars,
+        instructions_mode: inst_mode,
+        has_project_style,
+        rust_chars,
+        mcp_servers: launch_mcp_names,
+        additional_directories: open_req.additional_directories.clone(),
+        disallowed_tools: disallowed,
+        restriction: if is_bug_review { .Some("bug_review") } else if is_restricted_role { .Some("leader") } else { .None },
+        observed_at: now_ms,
+    })
+    let launch_ctx_wrapper = "{\"launch\":$launch_obj_json}"
     if (try host_db_save_launch(
-        db, active_row.id, native_id, .None, .Some(launch_src_w.finish()), launch_model, .None, now_ms,
+        db, active_row.id, native_id, .None, .Some(launch_ctx_wrapper), launch_model, .None, now_ms,
     )) is .Err(err) {
         match move backend {
             .Local { client } => { let _ = client.cancel_and_reap(mut rt.driver_registry, "db_error", 100u64) },
@@ -1296,11 +1536,12 @@ priv fn api_open_live_session(
         remote_seq: 0,
         usage_seq: 0,
         pending_commit: .None,
-        open_model_override: active_row.model.clone(),
-        open_leader: leader,
+        open_model_override: conv_model_ov,
+        open_leader: is_restricted_role,
         open_profile_id: profile_id,
         open_dirs: open_req.additional_directories,
         open_rust_sig: rust_res.signature,
+        open_cwd: active_row.cwd.clone(),
         inline_instructions: inline_inst,
         is_draining_gen,
         reply_fold: HostReplyFoldState {
@@ -1308,10 +1549,14 @@ priv fn api_open_live_session(
             fork_session: fork_session_opt, fork_anchor: fork_anchor_opt, dirty: false,
             last_status: "completed", last_error: .None,
         },
+        mcp_server: move pre_mcp_server,
+        mcp_role: pre_mcp_role,
     }
-    let att_trid = live.task_run_id.clone()
-    let att_sid = live.schedule_id.clone()
-    let _ = host_api_attach_session_mcp(db, mut rt, mut live, purpose, att_trid, att_sid)
+    if live.mcp_server.is_none() {
+        let att_trid = live.task_run_id.clone()
+        let att_sid = live.schedule_id.clone()
+        let _ = host_api_attach_session_mcp(db, mut rt, mut live, purpose, att_trid, att_sid)
+    }
     move live
 }
 
@@ -1437,10 +1682,12 @@ pub fn host_api_reattach_remote_dispatches(
             },
         }
         bridge.remote_native_id = attach_nid.clone()
+        let attached_bridges: Vec<str> = []
         let ab = host_str_bytes(if att_raw.is_empty() { "{}" } else { att_raw })
         let acur = std.json.Cursor.new(ab.view_of())
         if (try acur.next_doc()) is .Ok(.Some(adoc)) {
             bridge.capabilities = api_remote_parse_caps(adoc)
+            attached_bridges = host_broker_parse_attach_bridges(adoc)
         }
         // Rebind persisted dispatch ledger epoch/conn_gen to this Host epoch so replayed turn commit succeeds.
         let new_conn_gen = rt.next_conn_gen
@@ -1493,7 +1740,7 @@ pub fn host_api_reattach_remote_dispatches(
                 withdraw: bridge.capabilities.withdraw,
                 stop_task: bridge.capabilities.stop_task,
                 resume: bridge.capabilities.resume,
-                images: .Some(false),
+                images: host_broker_image_cap_opt(bridge.capabilities.images),
                 subagent_no_terminal: bridge.capabilities.subagent_terminal_semantics == .NoTerminalEvent,
             },
             model: model_name.clone(),
@@ -1540,6 +1787,7 @@ pub fn host_api_reattach_remote_dispatches(
             open_model_override: srow.model.clone(),
             open_leader: false,
             open_profile_id: rec.config_ref.profile_id.clone(),
+            open_cwd: srow.cwd.clone(),
         }
         if !replay_evs.is_empty() {
             let filtered_evs = host_filter_replay_for_turn(move replay_evs, rec.run_ref.turn_id)
@@ -1551,6 +1799,16 @@ pub fn host_api_reattach_remote_dispatches(
         let att_trid = live.task_run_id.clone()
         let att_sid = live.schedule_id.clone()
         let _ = host_api_attach_session_mcp(db, mut rt, mut live, purpose, att_trid, att_sid)
+        if !attached_bridges.is_empty() {
+            let b_claim = std.mem.replace(mut live.backend, .Closed)
+            match move b_claim {
+                .Remote { bridge: rb } => {
+                    api_remote_send_mcp_claim(mut rb, attached_bridges)
+                    api_restore_backend(mut live, .Remote { bridge: move rb })
+                },
+                other => api_restore_backend(mut live, move other),
+            }
+        }
         rt_put_session(mut rt, move live)
     }
     let live_ids: Set<str> = Set.new()
@@ -1579,7 +1837,7 @@ pub fn host_api_reattach_remote_dispatches(
 pub fn host_api_shutdown_all(
     db: SqliteDb,
     move rt: HostRuntimeState,
-) -> Option<ServerError> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<ServerError> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let _ = host_api_withdraw_queued_holds(mut rt)
     let _ = host_api_detach_remote(mut rt)
     let HostRuntimeState { driver_registry, writer_epoch, sessions, subs, .. } = move rt
@@ -1612,7 +1870,7 @@ pub fn host_api_try_http(
     body: str,
     caller: CallerContext,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let now_ms = host_now_ms()
     if method == "GET" && path == "/api/v1/ops" {
         let out = std.bytes.Bytes.with_capacity(2048)

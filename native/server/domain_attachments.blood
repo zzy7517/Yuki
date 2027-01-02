@@ -394,11 +394,7 @@ pub fn domain_attachments_stored_name(name: str) -> str {
     } else {
         0u64
     }
-    let cut_stem = if stem.len() > max_stem {
-        host_str_slice(stem, 0, max_stem)
-    } else {
-        stem
-    }
+    let cut_stem = host_utf8_prefix(stem, max_stem)
     let kept = "$cut_stem$ext"
     let all_dots_or_dashes = for i in 0..kept.len() {
         let c = kept.byte(i)
@@ -498,15 +494,22 @@ pub fn domain_attachments_verify_contained(
     if segs.len() < 2u64 || segs[0] != "attachments" {
         return .Err(("path must stay strictly under attachments/", "bad_path"))
     }
-    match try std.sys.Fs.lstat(data_dir) {
+    // Resolve `data_dir` first so a symlinked `~/.yuki` root is allowed, while keeping strict
+    // `lstat` checks on every child segment under `attachments/`.
+    let resolved_data_dir = match try std.sys.Fs.resolve(data_dir) {
+        .Ok(p) if !p.is_empty() => p,
+        .Ok(_) => return .Err(("data directory is not a directory", "symlink_blocked")),
+        .Err(err) => return .Err(("cannot resolve data directory: ${err.kind.message()}", "io_error")),
+    }
+    match try std.sys.Fs.stat(resolved_data_dir) {
         .Ok(st) => {
             if st.kind != .Dir {
-                return .Err(("data directory is not a regular directory", "symlink_blocked"))
+                return .Err(("data directory is not a directory", "symlink_blocked"))
             }
         },
-        .Err(err) => return .Err(("cannot lstat data directory: ${err.kind.message()}", "io_error")),
+        .Err(err) => return .Err(("cannot stat data directory: ${err.kind.message()}", "io_error")),
     }
-    let cur = data_dir.clone()
+    let cur = resolved_data_dir.clone()
     let dir_count = segs.len() - 1
     for i in 0..dir_count {
         cur = std.path.join(cur, segs[i])
@@ -536,7 +539,7 @@ pub fn domain_attachments_verify_contained(
     }
     let full = std.path.join(cur, segs[dir_count])
     // Verify canonical parent stays within canonical `<dataDir>/attachments`.
-    let att_root_res = try std.sys.Fs.resolve(std.path.join(data_dir, "attachments"))
+    let att_root_res = try std.sys.Fs.resolve(std.path.join(resolved_data_dir, "attachments"))
     let parent_res = try std.sys.Fs.resolve(cur)
     match (att_root_res, parent_res) {
         (.Ok(root_s), .Ok(par_s)) => {
@@ -1065,6 +1068,7 @@ pub fn domain_attachments_save(
     }
 
     let sha = host_sha256_hex(bytes)
+    let prev_name_opt: Option<str> = .None
     let att_id = match inp.attachment_id {
         .Some(explicit_id) => {
             if !domain_attachments_valid_id(explicit_id) {
@@ -1078,6 +1082,7 @@ pub fn domain_attachments_save(
                     if !domain_att_row_belongs_to(earlier, inp.owner_kind, inp.owner_id) {
                         return .Err(("this file belongs to another place", "not_yours"))
                     }
+                    prev_name_opt = .Some(earlier.name.clone())
                 },
                 .Ok(.None) => (),
                 .Err(err) => return .Err((err.format(), "db_error")),
@@ -1136,6 +1141,12 @@ pub fn domain_attachments_save(
             return .Err((err.format(), "db_error"))
         }
     }
+    if prev_name_opt is .Some(old_name) && old_name != name && domain_att_safe_filename(old_name) {
+        let old_rel = "attachments/$owner_dir/$att_id-$old_name"
+        if domain_attachments_verify_contained(data_dir, old_rel, false) is .Ok(old_full) {
+            std.sys.Fs.remove(old_full) ?? ()
+        }
+    }
 
     .Ok(DomainAttachmentView {
         id: att_id,
@@ -1161,8 +1172,9 @@ pub fn domain_attachments_put_chunk(
     if inp.index < 0i64 || inp.index >= DOMAIN_ATTACH_MAX_CHUNKS {
         return .Err(("a chunk's index is a number from 0", "bad_chunk"))
     }
-    if domain_att_owner_dir(inp.owner_kind, inp.owner_id) is .Err(e) {
-        return .Err(e)
+    let owner_dir = match domain_att_owner_dir(inp.owner_kind, inp.owner_id) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
     }
     let chunk_bytes = match move (try host_base64_decode(inp.data_b64)) {
         .Ok(b) => move b,
@@ -1193,8 +1205,16 @@ pub fn domain_attachments_put_chunk(
         .Err(err) => return .Err((err.format(), "db_error")),
     }
 
-    // Stage chunk under `attachments/.incoming/<uploadId>/<index>`.
-    let stage_rel = "attachments/.incoming/${inp.upload_id}/${inp.index}"
+    // Track whether staging directory already existed before this call so idempotent retries of
+    // a completed last chunk are distinguished from incomplete overwrites of an existing draft.
+    let stage_dir_rel = "attachments/.incoming/$owner_dir/${inp.upload_id}"
+    let stage_dir_existed = match domain_attachments_verify_contained(data_dir, stage_dir_rel, false) {
+        .Ok(d) => (try std.sys.Fs.lstat(d)) is .Ok(st) && st.kind == .Dir,
+        .Err(_) => false,
+    }
+
+    // Scope chunk staging strictly by owner: `attachments/.incoming/<ownerDir>/<uploadId>/<index>`.
+    let stage_rel = "attachments/.incoming/$owner_dir/${inp.upload_id}/${inp.index}"
     let stage_full = match domain_attachments_verify_contained(data_dir, stage_rel, true) {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
@@ -1210,16 +1230,24 @@ pub fn domain_attachments_put_chunk(
     // Assemble chunks `0..=inp.index` into contiguous buffer.
     let assembled = std.bytes.Bytes.new()
     let total_chunks = inp.index + 1i64
+    let stage_owner_dir = std.path.join(std.path.join(std.path.join(data_dir, "attachments"), ".incoming"), owner_dir)
+    let stage_dir = std.path.join(stage_owner_dir, inp.upload_id)
     for idx in 0i64..total_chunks {
-        let part_rel = "attachments/.incoming/${inp.upload_id}/$idx"
+        let part_rel = "attachments/.incoming/$owner_dir/${inp.upload_id}/$idx"
         let part_full = match domain_attachments_verify_contained(data_dir, part_rel, false) {
             .Ok(p) => p,
             .Err(_) => {
-                // Idempotent retry of last chunk after file was already assembled and unsent.
-                if (try host_db_get_attachment(db, inp.upload_id)) is .Ok(.Some(made))
+                // Idempotent retry of final chunk ONLY when the staging directory did not exist
+                // before this call (already assembled & cleaned up) and chunk 0 is missing.
+                if !stage_dir_existed
+                    && idx == 0i64
+                    && inp.index > 0i64
+                    && (try host_db_get_attachment(db, inp.upload_id)) is .Ok(.Some(made))
                     && !made.sent
                     && domain_att_row_belongs_to(made, inp.owner_kind, inp.owner_id)
                 {
+                    std.sys.Fs.remove_tree(stage_dir) ?? ()
+                    std.sys.Fs.remove(stage_owner_dir) ?? ()
                     return .Ok(.Some(DomainAttachmentView {
                         id: made.id,
                         name: made.name,
@@ -1232,7 +1260,25 @@ pub fn domain_attachments_put_chunk(
         }
         let part_st = match try std.sys.Fs.lstat(part_full) {
             .Ok(st) => st,
-            .Err(_) => return .Err(("chunk $idx of this file did not arrive; send it again", "missing_chunks")),
+            .Err(_) => {
+                if !stage_dir_existed
+                    && idx == 0i64
+                    && inp.index > 0i64
+                    && (try host_db_get_attachment(db, inp.upload_id)) is .Ok(.Some(made))
+                    && !made.sent
+                    && domain_att_row_belongs_to(made, inp.owner_kind, inp.owner_id)
+                {
+                    std.sys.Fs.remove_tree(stage_dir) ?? ()
+                    std.sys.Fs.remove(stage_owner_dir) ?? ()
+                    return .Ok(.Some(DomainAttachmentView {
+                        id: made.id,
+                        name: made.name,
+                        content_type: made.content_type,
+                        size: made.size,
+                    }))
+                }
+                return .Err(("chunk $idx of this file did not arrive; send it again", "missing_chunks"))
+            },
         }
         if part_st.kind != .File || part_st.nlink != 1 {
             return .Err(("refusing symlink or hard-linked staged chunk", "symlink_blocked"))
@@ -1269,9 +1315,9 @@ pub fn domain_attachments_put_chunk(
         .Err(e) => return .Err(e),
     }
 
-    // Remove staging directory after final file is published & persisted.
-    let stage_dir = std.path.join(std.path.join(std.path.join(data_dir, "attachments"), ".incoming"), inp.upload_id)
+    // Remove staging directory after final file is published & persisted (and prune empty owner dir).
     std.sys.Fs.remove_tree(stage_dir) ?? ()
+    std.sys.Fs.remove(stage_owner_dir) ?? ()
 
     if persist_db && now_ms > DOMAIN_ATTACH_DRAFT_TTL_MS {
         let cut = now_ms - DOMAIN_ATTACH_DRAFT_TTL_MS
@@ -1454,7 +1500,7 @@ pub fn domain_attachments_sweep(
         }
     }
 
-    // Sweep stale `.incoming/<upload>` chunk staging directories.
+    // Sweep stale `.incoming/<ownerDir>/<uploadId>` (and legacy `.incoming/<uploadId>`) staging directories.
     let incoming_dir = std.path.join(att_root, ".incoming")
     if (try std.sys.Fs.lstat(incoming_dir)) is .Ok(ist) && ist.kind == .Dir {
         if (try std.sys.Fs.list(incoming_dir)) is .Ok(staged) {
@@ -1465,11 +1511,35 @@ pub fn domain_attachments_sweep(
                 }
                 let udir = std.path.join(incoming_dir, uname)
                 if (try std.sys.Fs.lstat(udir)) is .Ok(ust) {
-                    let mtime_ms = ust.modified.ns / 1_000_000i64
-                    if mtime_ms < cut {
-                        if ust.kind == .Dir {
+                    if ust.kind == .Dir {
+                        if (try std.sys.Fs.list(udir)) is .Ok(sub) {
+                            let has_nested_dir = false
+                            for j in 0..sub.len() {
+                                let sname = sub[j].name
+                                if sname == "." || sname == ".." { continue }
+                                let sdir = std.path.join(udir, sname)
+                                if (try std.sys.Fs.lstat(sdir)) is .Ok(sst) && sst.kind == .Dir {
+                                    has_nested_dir = true
+                                    let smtime_ms = sst.modified.ns / 1_000_000i64
+                                    if smtime_ms < cut {
+                                        std.sys.Fs.remove_tree(sdir) ?? ()
+                                    }
+                                }
+                            }
+                            if has_nested_dir {
+                                if (try std.sys.Fs.list(udir)) is .Ok(rem) && rem.is_empty() {
+                                    std.sys.Fs.remove(udir) ?? ()
+                                }
+                                continue
+                            }
+                        }
+                        let mtime_ms = ust.modified.ns / 1_000_000i64
+                        if mtime_ms < cut {
                             std.sys.Fs.remove_tree(udir) ?? ()
-                        } else {
+                        }
+                    } else {
+                        let mtime_ms = ust.modified.ns / 1_000_000i64
+                        if mtime_ms < cut {
                             std.sys.Fs.remove(udir) ?? ()
                         }
                     }

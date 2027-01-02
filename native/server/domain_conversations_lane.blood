@@ -1029,15 +1029,15 @@ pub fn conv_task_accepts_input(data_json: str) -> bool {
     true
 }
 
-/// Interrupts open executor runs, clears pending task inputs if no open run exists, and full-stops
-/// any task Swarm when stopping a task conversation (`TaskSchedule.stopPending`).
+/// Interrupts open executor runs and clears pending task inputs inside the caller's write TX,
+/// returning any active task Swarm ID that the caller MUST stop AFTER `COMMIT` (avoiding nested
+/// SQLite `BEGIN IMMEDIATE` transactions inside `domain_swarms_full_stop_swarm`).
 pub fn conv_task_stop_pending_tx(
     db: SqliteDb,
-    mut rt: HostRuntimeState,
     sched: ConvTaskScheduleInfo,
     cid: str,
     now_ms: i64,
-) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
     let intr = db.prepare(
         "UPDATE task_run SET status = 'interrupted', finished_at = ?1
          WHERE task_id = ?2 AND agent_id IS NULL AND role <> 'bug_review' AND status IN ('queued', 'starting', 'running');",
@@ -1057,9 +1057,10 @@ pub fn conv_task_stop_pending_tx(
             "SELECT id FROM swarm WHERE task_id = ?1 AND retired = 0 AND is_current_for_task = 1 LIMIT 1;",
             sched.task_id,
         )? is .Some(sw_id) && !sw_id.is_empty() {
-            let _ = domain_swarms_full_stop_swarm(db, mut rt, sw_id, "task_stopped", false, now_ms)
+            return .Some(sw_id)
         }
     }
+    .None
 }
 
 /// Sends a graceful per-turn cancel (`abort` / `withdrawHold`) to a live session WITHOUT killing
@@ -1092,7 +1093,10 @@ pub fn conv_graceful_cancel_live_turn(
                     api_restore_backend(mut rt.sessions[i], .Local { client: move client })
                     ok
                 } else {
-                    let (_cleared, _cancel_evs) = client.send_graceful_cancel()
+                    let (_cleared, cancel_evs) = client.send_graceful_cancel()
+                    for ev in move cancel_evs {
+                        rt.sessions[i].local_pending_events.push(move ev)
+                    }
                     let ok = !client.exited
                     api_restore_backend(mut rt.sessions[i], .Local { client: move client })
                     ok

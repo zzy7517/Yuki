@@ -770,6 +770,7 @@ rl.on("line", (line) => {
       restricted: process.env.YUKI_LEADER === "1",
       sandbox: process.env.YUKI_CODEX_SANDBOX ?? null,
       openaiKey: process.env.OPENAI_API_KEY ?? null,
+      anthropicKey: process.env.ANTHROPIC_API_KEY ?? null,
     });
     send({ id: msg.id, result: { turn: { id: "lt-1", status: "inProgress" } } });
     send({ method: "item/agentMessage/delta", params: { threadId: "joint-leader-codex-thread", turnId: "lt-1", delta: reply } });
@@ -795,6 +796,7 @@ rl.on("line", (line) => {
       tag: "joint-leader-claude",
       restricted: args.includes("--restricted") && args.includes("--strict-mcp-config"),
       anthropicKey: process.env.ANTHROPIC_API_KEY ?? null,
+      openaiKey: process.env.OPENAI_API_KEY ?? null,
     });
     send({
       type: "assistant",
@@ -958,11 +960,14 @@ rl.on("line", (line) => {
       const leaderPayload: unknown = JSON.parse(
         expectString(leaderReplyRow, "text"),
       );
+      // Non-isolated local Codex Global Leader preserves same-vendor OPENAI_API_KEY
+      // while stripping cross-vendor ANTHROPIC_API_KEY (#39 #1).
       expect(leaderPayload).toEqual({
         tag: "joint-leader-codex",
         restricted: true,
         sandbox: "read-only",
-        openaiKey: null,
+        openaiKey: "sk-proj-w13-joint-poison-never-leak",
+        anthropicKey: null,
       });
 
       // 6. Regular chat -> bundled Codex LodyAI adapter (receives managed CODEX_PATH,
@@ -1017,13 +1022,15 @@ rl.on("line", (line) => {
       expect(expectString(parsedPing, "prompt")).toContain(
         "hello-regular-codex",
       );
+      // Non-isolated local Codex chat preserves same-vendor OPENAI_API_KEY and strips
+      // cross-vendor ANTHROPIC_API_KEY (#39 #1).
       expect({ ...parsedPing, prompt: undefined }).toEqual({
         tag: "joint-codex",
         prompt: undefined,
         codexPath: codexManagedBin,
         claudeExe: null,
         yukiAcpCommand: null,
-        openaiKey: null,
+        openaiKey: "sk-proj-w13-joint-poison-never-leak",
         anthropicKey: null,
       });
 
@@ -1343,10 +1350,13 @@ rl.on("line", (line) => {
       const claudePayload: unknown = JSON.parse(
         expectString(claudeReplyRow, "text"),
       );
+      // Non-isolated local Claude Global Leader preserves same-vendor ANTHROPIC_API_KEY
+      // while stripping cross-vendor OPENAI_API_KEY (#39 #1).
       expect(claudePayload).toEqual({
         tag: "joint-leader-claude",
         restricted: true,
-        anthropicKey: null,
+        anthropicKey: "sk-ant-w13-joint-poison-never-leak",
+        openaiKey: null,
       });
       expect(claudeManagedBin).not.toBe("");
       // Still exact 1 write on disk across the entire session!

@@ -207,10 +207,30 @@ test "W3A-1 M-001: SQLite mcp_tool_idempotency 10m dedup, canonical key order, e
         let srv = HostMcpServer.with_role_defaults(.Yuki, .None, "tok")?
         let t0: i64 = 1_700_000_000_000i64
 
-        // Call 1: executes mutating tool `finish_task` and caches in SQLite.
+        // Fail-closed default execution (`#38` P0-1 / `#40`): calling a tool with no handler
+        // or static_response MUST return `isError: true` (never fake `{"ok":true}` echo)!
         let call_a = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"finish_task\",\"arguments\":{\"summary\":\"done\",\"meta\":{\"b\":2,\"a\":1}}}}"
+        let unreg_out = srv.route_jsonrpc(db_opt, "bridge-unreg", 0i64, call_a, t0)
+        assert unreg_out.status_code == 200u16
+        assert unreg_out.body.contains("\"isError\":true")
+        assert unreg_out.body.contains("has no registered handler")
+
+        // Register a static_response on `finish_task` so idempotency caching tests real success responses.
+        srv.register_tool(HostMcpTool {
+            name: "finish_task",
+            role: .Yuki,
+            description: .Some("Finish task"),
+            input_schema_json: "{\"type\":\"object\"}",
+            annotations_json: .None,
+            mutating: true,
+            static_response: .Some("{\"ok\":true,\"status\":\"finished\"}"),
+        })?
+        srv.tool_invocations = 0u64
+
+        // Call 1: executes mutating tool `finish_task` and caches in SQLite.
         let out1 = srv.route_jsonrpc(db_opt, "bridge-abc", 0i64, call_a, t0)
         assert out1.status_code == 200u16
+        assert !out1.body.contains("\"isError\":true")
         assert srv.tool_invocations == 1u64
         assert srv.dedup_hits == 0u64
 
@@ -719,13 +739,14 @@ test "W3A-1 M-037: ACP prompt images, goalSet/goalClear/stopTask/compact, argles
         assert cb_json.contains("\"percent\":20")
         assert cb_json.contains("\"input\":1500")
 
-        // 2e. `compact` compacts context and returns `{ kind: "compacted" }`!
+        // 2e. `compact` rejects cleanly as `unsupported` (never fabricates local-only compacted reply).
         w3a1_dispatch(
             mut state, mut drivers, mut cli3,
             "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session.control\",\"params\":{\"sessionId\":\"acp-m037-1\",\"op\":\"compact\",\"args\":{}}}",
         )
         let cmp_frames = w3a1_drain_frames(mut cli3)?
-        assert cmp_frames.len() >= 1 && cmp_frames[cmp_frames.len() - 1u64].contains("\"kind\":\"compacted\"")
+        assert cmp_frames.len() >= 1 && cmp_frames[cmp_frames.len() - 1u64].contains("\"kind\":\"rejected\"")
+        assert cmp_frames[cmp_frames.len() - 1u64].contains("\"unsupported\"")
 
         // 2f. Argless `abort` defaults `turnId` to `active_turn_id` and cancels cleanly!
         w3a1_dispatch(
@@ -817,5 +838,106 @@ test "W3A-1 M-037: session.nativeUsage extracts Codex JSONL usage with exact pai
         assert body.contains("\"output\":150")
         assert body.contains("\"key\":\"response:resp-cmp\"")
         assert body.contains("\"model\":\"gpt-5.4\"")
+    }
+}
+
+test "Fix-Host-Core regressions: MCP HTTP headers, credential routing, chunked body, broker openOptions/mcpServers/nativeUsage, generic signals" {
+    provide { std.sys.Host } {
+        // 1. `broker_encode_acp_mcp_servers_json` emits HTTP `headers` array (`#40`).
+        let hdrs: Map<str, str> = Map.new()
+        hdrs.insert("Authorization", "Bearer top-secret")
+        let spec_http = BrokerMcpServerSpec {
+            name: "ext-api",
+            is_http: true,
+            command: "",
+            args: [],
+            url: "https://mcp.example.test/rpc",
+            env: Map.new(),
+            headers: hdrs,
+        }
+        let acp_json = broker_encode_acp_mcp_servers_json([spec_http.clone()])
+        assert acp_json.contains("\"type\":\"http\"")
+        assert acp_json.contains("\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer top-secret\"}]")
+
+        // 2. `broker_select_mcp_servers` routes credential-bearing HTTP `given` servers to `.local` proxy (`#40`).
+        let sel = broker_select_mcp_servers(
+            [spec_http],
+            [],
+            BrokerMcpSelectOptions { is_leader: false, host_build: true, can_bridge_local_stdio: true },
+            Map.new(),
+        )
+        assert sel.given.is_empty()
+        assert sel.local.len() == 1u64
+        assert sel.local[0].name == "ext-api"
+
+        // 3. `host_broker_session_start_encode_params` encodes `appendSystemPrompt`, string `openOptions`, & `mcpServers` (`#39`, `#40`).
+        let req = DriverOpenRequest {
+            host_id: "sess-reg-1",
+            runtime_id: "claude",
+            cwd: "/tmp",
+            additional_directories: [],
+            model: .Some("claude-sonnet-4-6"),
+            effort: .Some("high"),
+            open_options: "{\"forkNativeId\":\"nat-0\"}",
+            resume_native_id: .None,
+            append_system_prompt: .Some("Stay concise."),
+            user_questions: true,
+            goals: false,
+            end_turn_processes_on_abort: true,
+            has_profile_env: false,
+            has_injected_env: false,
+            has_given_env: false,
+            restricted: false,
+            env_pairs: [],
+        }
+        let cat_spec = LibDomMcpSessionSpec {
+            id: "mcp-1",
+            name: "docs-srv",
+            transport: "http",
+            command: .None,
+            args: [],
+            env: [],
+            url: .Some("https://docs.example.test/mcp"),
+            headers: [("Authorization", "Bearer oauth-tok")],
+            disabled_tools: [],
+        }
+        let enc = host_broker_session_start_encode_params(
+            req, "claude-acp", ["--stdio"], .None, "chat", [("mcp-sess-reg-1", "yuki")], [cat_spec],
+        )
+        let enc_doc = std.json.Cursor.new(enc)
+        let .Some(opts) = acp_json_opt_field(enc_doc, "options") else { assert false; return }
+        assert acp_json_opt_str(opts, "appendSystemPrompt") == .Some("Stay concise.")
+        assert acp_json_opt_str(opts, "openOptions") == .Some("{\"forkNativeId\":\"nat-0\"}")
+        assert enc.contains("\"docs-srv\"") && enc.contains("Bearer oauth-tok")
+
+        // 4. `host_broker_parse_native_usage_json` parses NativeUsageRow[] arrays (`#39`).
+        let (file_opt, tot_opt) = host_broker_parse_native_usage_json(
+            "[{\"key\":\"r1\",\"model\":\"gpt-5.4\",\"tokens\":{\"input\":100,\"output\":25,\"cacheRead\":10}},{\"key\":\"r2\",\"model\":\"gpt-5.4\",\"tokens\":{\"input\":50,\"output\":15}}]",
+        )
+        assert file_opt.is_none()
+        let .Some(tot) = tot_opt else { assert false; return }
+        assert tot.input == 150i64 && tot.output == 40i64 && tot.cache_read == .Some(10i64)
+
+        // 5. Canonical RFC 9112 chunked decoder (`host_wire_try_decode_chunked` & `host_wire_parse_chunk_size_hex`, `#154` #3).
+        let chunk_buf = std.bytes.Bytes.new()
+        chunk_buf.push_str("5;ext=very-long-rfc9112-extension\r\nhello\r\n6 ;k=v\r\n world\r\n0\r\n\r\n")
+        assert host_wire_try_decode_chunked(chunk_buf.view_of(), 0u64, 1024u64) is .Complete { body: dec_b, .. } && dec_b.into_str_lossy() == "hello world"
+        assert host_wire_parse_chunk_size_hex(host_str_bytes(";ext").view_of()).is_none()
+        assert host_wire_parse_chunk_size_hex(host_str_bytes("5 bogus").view_of()).is_none()
+        assert host_wire_parse_chunk_size_hex(host_str_bytes("1234567890abcdef0").view_of()).is_none()
+        assert host_wire_parse_chunk_size_hex(host_str_bytes("5;ext=very-long-rfc9112-extension").view_of()) == .Some(5u64)
+        let bad_missing_len = std.bytes.Bytes.new()
+        bad_missing_len.push_str(";ext\r\n\r\n")
+        assert host_wire_try_decode_chunked(bad_missing_len.view_of(), 0u64, 1024u64) is .Malformed { .. }
+        let bad_trailing = std.bytes.Bytes.new()
+        bad_trailing.push_str("5 bogus\r\nhello\r\n0\r\n\r\n")
+        assert host_wire_try_decode_chunked(bad_trailing.view_of(), 0u64, 1024u64) is .Malformed { .. }
+
+        // 6. `host_parse_driver_event` forwards unknown/generic event kinds as `.Signal` (`#39`).
+        let sig_ev = host_parse_driver_event(
+            std.json.Cursor.new("{\"payload\":{\"kind\":\"session_metadata\",\"data\":{\"goal\":\"ship\"}}}"),
+            1i64, "s-1", "n-1",
+        )
+        assert sig_ev is .Some(DriverEvent { payload: .Signal { name: "session_metadata", .. }, .. })
     }
 }

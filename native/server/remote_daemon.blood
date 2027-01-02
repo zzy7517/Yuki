@@ -126,7 +126,7 @@ priv fn remote_dispatch_json_frame_w3b1b_ext(
     mut brw_ext: RemoteBrwState,
     mut client: BrokerClient,
     payload: [u8],
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let c = std.json.Cursor.new(payload)
     if acp_json_opt_str(c, "method") == .Some("runtime.library") {
         if acp_json_opt_i64(c, "id") is .Some(req_id) {
@@ -703,7 +703,7 @@ priv fn remote_process_client_frames(
     mut sched_ext: RemoteSchedState,
     mut brw_ext: RemoteBrwState,
     mut client: BrokerClient,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process } {
     if client.inbox.len() > WIRE_MAX_RETAINED_BYTES {
         return false
     }
@@ -765,6 +765,24 @@ priv fn remote_reset_idle_timers(mut state: BrokerState) {
     }
 }
 
+priv fn remote_cleanup_disconnected_client(
+    mut state: BrokerState,
+    mut remote: RemoteDaemonExt,
+    mut ws_state: RemoteWsState,
+    mut rt_ext: RemoteRtState,
+    mut sched_ext: RemoteSchedState,
+    mut brw_ext: RemoteBrwState,
+    disconnected_id: u64,
+    disconnected_gen: u64,
+) needs { std.sys.Fs, std.sys.Process } {
+    let _ = remote.client_wire_kinds.remove(disconnected_id)
+    remote_ws_on_client_disconnect(mut ws_state, disconnected_id)
+    broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
+    remote_rt_on_disconnect(mut rt_ext, disconnected_id)
+    remote_sched_on_disconnect(mut sched_ext, disconnected_id)
+    remote_brw_on_disconnect(mut state, mut brw_ext, disconnected_id)
+}
+
 priv fn remote_flush_all_clients(
     mut poll: std.sys.Poller,
     mut state: BrokerState,
@@ -795,14 +813,10 @@ priv fn remote_flush_all_clients(
                     let disconnected_gen = cli.conn_gen
                     std.sys.Poll.deregister(mut poll, fd) ?? ()
                     host_fd_close(fd)
-                    let _ = remote.client_wire_kinds.remove(disconnected_id)
-                    // W3B-1A: clean up pending places/ws subscriptions on disconnect.
-                    remote_ws_on_client_disconnect(mut ws_state, disconnected_id)
-                    broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
-                    // W3B-1B: detach runtime/schedule/browser waiters on disconnect.
-                    remote_rt_on_disconnect(mut rt_ext, disconnected_id)
-                    remote_sched_on_disconnect(mut sched_ext, disconnected_id)
-                    remote_brw_on_disconnect(mut state, mut brw_ext, disconnected_id)
+                    remote_cleanup_disconnected_client(
+                        mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext,
+                        disconnected_id, disconnected_gen,
+                    )
                     remote_reset_idle_timers(mut state)
                 }
             } else {
@@ -1221,13 +1235,10 @@ priv fn remote_run_server(
                 state.last_now_ms = host_now_ms()
                 if ev.error && !ev.readable {
                     if state.clients.remove(cfd) is .Some(dead_cli) {
-                        let _ = remote.client_wire_kinds.remove(dead_cli.id)
-                        // W3B-1A
-                        remote_ws_on_client_disconnect(mut ws_state, dead_cli.id)
-                        broker_on_client_disconnected(mut state, dead_cli.id, dead_cli.conn_gen)
-                        // W3B-1B: release schedule guards & detach browser viewers on disconnect.
-                        remote_sched_on_disconnect(mut sched_ext, dead_cli.id)
-                        remote_brw_on_disconnect(mut state, mut brw_ext, dead_cli.id)
+                        remote_cleanup_disconnected_client(
+                            mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext,
+                            dead_cli.id, dead_cli.conn_gen,
+                        )
                     }
                     std.sys.Poll.deregister(mut poll, cfd) ?? ()
                     host_fd_close(cfd)
@@ -1283,14 +1294,10 @@ priv fn remote_run_server(
                         let disconnected_gen = cli.conn_gen
                         std.sys.Poll.deregister(mut poll, cfd) ?? ()
                         host_fd_close(cfd)
-                        let _ = remote.client_wire_kinds.remove(disconnected_id)
-                        // W3B-1A
-                        remote_ws_on_client_disconnect(mut ws_state, disconnected_id)
-                        broker_on_client_disconnected(mut state, disconnected_id, disconnected_gen)
-                        // W3B-1B: detach runtime/schedule/browser waiters on disconnect.
-                        remote_rt_on_disconnect(mut rt_ext, disconnected_id)
-                        remote_sched_on_disconnect(mut sched_ext, disconnected_id)
-                        remote_brw_on_disconnect(mut state, mut brw_ext, disconnected_id)
+                        remote_cleanup_disconnected_client(
+                            mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext,
+                            disconnected_id, disconnected_gen,
+                        )
                         remote_reset_idle_timers(mut state)
                     }
                     broker_pump_all(mut state)
@@ -1340,16 +1347,20 @@ priv fn remote_run_server(
             remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
         }
         remote_rt_tick(mut rt_ext, host_now_ms())
+        if !rt_ext.oauth_listeners.is_empty() {
+            remote_rt_poll_oauth(mut rt_ext, host_now_ms())
+        }
         if !state.stopping && remote.draining && remote.stop_when_idle {
             let (live_c, unread_c, pending_c) = broker_work_counts(state)
             if broker_can_idle_stop(live_c, unread_c, state.starting_or_controlling, pending_c)
                 && state.starting_host_ids.len() == 0
                 && remote_active_pty_count(remote) == 0
-                // W3B-1A + W3B-1B: pending places/ws, active schedules, or live browser tabs defer drain exit.
+                // W3B-1A + W3B-1B: pending places/ws, active schedules, live browser tabs, or OAuth listeners defer drain exit.
                 && !remote_ws_has_pending(ws_state)
                 && !remote_sched_has_active_work(sched_ext)
                 && !remote_brw_has_live_tabs(brw_ext)
-                && !remote_rt_has_pending_models(rt_ext) {
+                && !remote_rt_has_pending_models(rt_ext)
+                && rt_ext.oauth_listeners.is_empty() {
                 state.stopping = true
                 state.stop_reason = "drain"
             }

@@ -175,3 +175,30 @@ test "mcp_toml_strip_server removes target section and subtables while preservin
     assert kept == 4 // "# keep", "[mcp_servers.b]", "command = \"y\"", ""
     assert meta[0] == 1 && meta[1] == 0
 }
+
+test "mcp_strip_jsonc preserves unterminated block comment so JSON parsing fails" {
+    let src = ml_mcp_u16(b"{\"a\":1}/* truncated")
+    let dst: Vec<u16> = []
+    let i: u64 = 0
+    while i <= src.len() { dst.push(0); i += 1 }
+    let n = mcp_strip_jsonc(src.slice(0, src.len()), mut dst.slice_mut(0, dst.len()))
+    assert n != ML_MCP_ERR
+    let expected = ml_mcp_u16(b"{\"a\":1}/* truncated")
+    assert n.to_u64() == expected.len()
+    let k: u64 = 0
+    while k < expected.len() {
+        assert dst[k] == expected[k]
+        k += 1
+    }
+}
+
+test "mcp_toml_strip_server ignores unclosed quoted header segment" {
+    let raw = ml_mcp_u16(b"[mcp_servers.\"a]\ncommand = \"x\"\n")
+    let name = ml_mcp_u16(b"a")
+    let ranges: Vec<u32> = [0,0,0,0,0,0,0,0]
+    let meta: Vec<u32> = [0, 0]
+    let kept = mcp_toml_strip_server(raw.slice(0, raw.len()), name.slice(0, name.len()), mut ranges.slice_mut(0, 8), mut meta.slice_mut(0, 2))
+    // Unclosed quoted header must not be misclassified as `[mcp_servers.a]` and stripped.
+    assert meta[0] == 0
+    assert kept == 3
+}

@@ -1071,6 +1071,23 @@ priv fn rws_raw_path_has_dot_segments(raw: str) -> bool {
     false
 }
 
+priv fn rws_merged_login_env(login: LoginShellCapture) -> Map<str, str> needs { std.sys.Env } {
+    let env = login_env_current_map()
+    login.overlay.for_each { k, v => env.insert(k.clone(), v.clone()) }
+    env
+}
+
+priv fn rws_find_cmd_in_login_env(command: str, env: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let path_env = env.lookup("PATH") ?? ""
+    let resolved = rws_resolve_cmd_in_path(command, path_env)
+    if resolved != command || command.starts_with("/") {
+        if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind == .File && (st.mode & 73u16) != 0u16 {
+            return .Some(resolved)
+        }
+    }
+    .None
+}
+
 priv fn rws_serve_places_sync(
     state: BrokerState,
     remote: RemoteDaemonExt,
@@ -1101,14 +1118,14 @@ priv fn rws_serve_places_sync(
     }
 
     if op_name == "capabilities" {
-        let has_git = places_find_in_path("git").is_some()
-        let gh_state = if places_find_in_path("gh").is_none() {
-            "missing"
-        } else {
-            let env = login_env_current_map()
-            remote.login_env.overlay.for_each { k, v => env.insert(k.clone(), v.clone()) }
-            let out = remote_rust_run_cmd("gh", ["auth", "status"], env, 10_000u64, 16_384u64)
-            if !out.missing && out.code == .Some(0) { "ready" } else { "signed_out" }
+        let env = rws_merged_login_env(remote.login_env)
+        let has_git = rws_find_cmd_in_login_env("git", env).is_some()
+        let gh_state = match rws_find_cmd_in_login_env("gh", env) {
+            .None => "missing",
+            .Some(gh_bin) => {
+                let out = remote_rust_run_cmd(gh_bin, ["auth", "status"], env, 10_000u64, 16_384u64)
+                if !out.missing && out.code == .Some(0) { "ready" } else { "signed_out" }
+            },
         }
         let w = std.json.Writer.with_capacity(192)
         w.begin_object()
@@ -1540,7 +1557,8 @@ priv fn rws_serve_places_sync(
 
     if op_name == "repos" {
         let query = (acp_json_opt_str(op_cur, "query") ?? "").trim()
-        if places_find_in_path("gh").is_none() {
+        let env = rws_merged_login_env(remote.login_env)
+        if rws_find_cmd_in_login_env("gh", env).is_none() {
             return .Ok(rws_place_ok("{\"available\":false,\"reason\":\"gh_missing\"}"))
         }
         let args: Vec<str> = if query.is_empty() {
@@ -1618,7 +1636,8 @@ priv fn rws_start_clone_async(
         remote_send_result(mut state, mut client, req_id, rws_place_fail("exists", .None))
         return
     }
-    if places_find_in_path("git").is_none() {
+    let env = rws_merged_login_env(remote.login_env)
+    let .Some(git_bin) = rws_find_cmd_in_login_env("git", env) else {
         remote_send_result(mut state, mut client, req_id, rws_place_fail("no_git", .None))
         return
     }
@@ -1641,10 +1660,8 @@ priv fn rws_start_clone_async(
     args.push(url)
     args.push(target.clone())
 
-    let env = login_env_current_map()
-    remote.login_env.overlay.for_each { k, v => env.insert(k.clone(), v.clone()) }
     env.insert("GIT_TERMINAL_PROMPT", "0")
-    let cmd = std.sys.command("git")
+    let cmd = std.sys.command(git_bin)
     for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
     std.sys.in_dir(mut cmd, parent)
     cmd.env = .Some(remote_rust_map_to_env_pairs(env))

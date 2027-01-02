@@ -647,7 +647,14 @@ priv fn lfs_handle_install_chat(
         agent_id,
     ) {
         .Ok(.Some(pid)) => pid,
-        _ => match try host_sql_query_opt_text_1(db, "SELECT id FROM project WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT 1;", "") {
+        _ => match try {
+            let ps = db.prepare("SELECT id FROM project WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT 1;")?
+            defer ps.finalize_quiet()
+            match ps.step()? {
+                .Row => ps.column_text_opt(0)?,
+                .Done => Option<str>.None,
+            }
+        } {
             .Ok(.Some(pid)) => pid,
             _ => "free-$agent_id",
         },

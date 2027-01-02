@@ -140,20 +140,30 @@ function ensureOwnerWritable(filePath) {
 }
 
 /**
- * Resolve optional prebuilt Universal (`arm64` + `x86_64`) Blood server & SQLite
- * artifacts from the environment for `Yuki.app/Contents/Resources/host/bin/`.
+ * Resolve optional prebuilt Universal (`arm64` + `x86_64`) Blood server, SQLite,
+ * and OpenSSL 3 (`libcrypto.3.dylib` + `libssl.3.dylib`) artifacts from the
+ * environment for `Yuki.app/Contents/Resources/host/bin/`.
  */
 export function resolveBloodUniversalInputs(env = process.env) {
   const rawBin = env.YUKI_BLOOD_UNIVERSAL_BIN?.trim();
   const rawSqlite = env.YUKI_BLOOD_UNIVERSAL_SQLITE?.trim();
+  const rawCrypto = env.YUKI_BLOOD_UNIVERSAL_CRYPTO?.trim();
+  const rawSsl = env.YUKI_BLOOD_UNIVERSAL_SSL?.trim();
   const bloodServer = rawBin ? resolve(rawBin) : undefined;
   const bloodSqlite = rawSqlite ? resolve(rawSqlite) : undefined;
-  if (bloodSqlite && !bloodServer) {
+  const bloodCrypto = rawCrypto ? resolve(rawCrypto) : undefined;
+  const bloodSsl = rawSsl ? resolve(rawSsl) : undefined;
+  if ((bloodSqlite || bloodCrypto || bloodSsl) && !bloodServer) {
     throw new Error(
-      "YUKI_BLOOD_UNIVERSAL_SQLITE requires YUKI_BLOOD_UNIVERSAL_BIN",
+      "YUKI_BLOOD_UNIVERSAL_{SQLITE,CRYPTO,SSL} requires YUKI_BLOOD_UNIVERSAL_BIN",
     );
   }
-  return { bloodServer, bloodSqlite };
+  if ((bloodCrypto && !bloodSsl) || (!bloodCrypto && bloodSsl)) {
+    throw new Error(
+      "YUKI_BLOOD_UNIVERSAL_CRYPTO and YUKI_BLOOD_UNIVERSAL_SSL must be set together",
+    );
+  }
+  return { bloodServer, bloodSqlite, bloodCrypto, bloodSsl };
 }
 
 /**
@@ -198,6 +208,8 @@ export function resignBundle({
   const zeroJitBloodBinaries = new Set([
     layout.bloodServer,
     layout.bloodSqlite,
+    layout.bloodCrypto,
+    layout.bloodSsl,
   ]);
   const embedded = findMachOBinaries(resources);
   if (embedded.length === 0) {
@@ -331,7 +343,8 @@ async function main() {
       "arm64",
       "x86_64",
     );
-    const { bloodServer, bloodSqlite } = resolveBloodUniversalInputs();
+    const { bloodServer, bloodSqlite, bloodCrypto, bloodSsl } =
+      resolveBloodUniversalInputs();
     const remoteBinsDir = resolveRemoteBinsInput();
     const adaptersDir = resolveAdaptersInput();
     const runArray = (cmd, args) => run(cmd, ...args);
@@ -341,6 +354,8 @@ async function main() {
       cacheDir: join(temp, "yuki-node-runtime"),
       bloodServer,
       bloodSqlite,
+      bloodCrypto,
+      bloodSsl,
       remoteBinsDir,
       adaptersDir,
       verifyUniversal: true,

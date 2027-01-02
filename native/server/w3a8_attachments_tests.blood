@@ -720,3 +720,172 @@ test "W3A-8 M-094: attachments.readChunk positional range-read across multi-chun
         assert sym_read is .Some(.Err { problem_code: .Some("symlink_blocked"), .. })
     }
 }
+
+test "Swarm regressions: owner-scoped incoming, symlinked data_dir, CJK stem, unsent rename cleanup, incomplete overwrite" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a8-swarm-reg")?
+        defer tmp.close_quiet()
+        let real_data = std.path.join(tmp.path(), "real-data")
+        let link_data = std.path.join(tmp.path(), "link-data")
+        std.sys.Fs.make_dir_all(real_data)?
+        std.sys.Fs.symlink(real_data, link_data)?
+        let db = SqliteDb.open(std.path.join(real_data, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a8_seed_db(db, 60_000i64)?
+        let rt = HostRuntimeState.new(false, .None, [], link_data, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 60_000i64)
+
+        // 1. Symlinked `data_dir` works for save + readChunk (#33 #11), and CJK long filename truncates cleanly (#33 #20).
+        let cjk_name = std.bytes.Bytes.with_capacity(200)
+        for _ in 0..45 { cjk_name.push_str("你好") }
+        cjk_name.push_str(".txt")
+        let cjk_payload = host_str_bytes("hello cjk")
+        let saved_cjk_res = domain_attachments_save(
+            db, link_data,
+            DomainAttachmentSaveInput {
+                owner_kind: "conversation",
+                owner_id: "conv-w3a8-1",
+                attachment_id: .Some("att-cjk-1"),
+                name: cjk_name.into_str_lossy(),
+                content_type: .Some("text/plain"),
+                persist_db: true,
+                now_ms: 60_001i64,
+            },
+            cjk_payload.view_of(),
+        )
+        let saved_cjk = match saved_cjk_res {
+            .Ok(v) => v,
+            .Err((msg, code)) => { assert "$code:$msg" == ""; return },
+        }
+        assert !saved_cjk.id.is_empty()
+        let read_cjk = domain_attachments_dispatch(
+            db, mut rt, "attachments", "readChunk",
+            "{\"attachmentId\":\"att-cjk-1\",\"offset\":0,\"length\":16}",
+            caller, 60_002i64,
+        )
+        assert read_cjk is .Some(.Ok { .. })
+
+        // 2. Unsent rename removes the old `<id>-<old_name>` file so zero orphans remain (#33 #22).
+        let v1_bytes = host_str_bytes("v1")
+        let .Ok(_) = domain_attachments_save(
+            db, link_data,
+            DomainAttachmentSaveInput {
+                owner_kind: "conversation",
+                owner_id: "conv-w3a8-1",
+                attachment_id: .Some("att-ren-1"),
+                name: "old.txt",
+                content_type: .Some("text/plain"),
+                persist_db: true,
+                now_ms: 60_005i64,
+            },
+            v1_bytes.view_of(),
+        ) else { assert false; return }
+        let old_path = std.path.join(real_data, "attachments/conv-w3a8-1/att-ren-1-old.txt")
+        let new_path = std.path.join(real_data, "attachments/conv-w3a8-1/att-ren-1-new.txt")
+        assert std.sys.Fs.exists(old_path) ?? false
+        let v2_bytes = host_str_bytes("v2")
+        let .Ok(_) = domain_attachments_save(
+            db, link_data,
+            DomainAttachmentSaveInput {
+                owner_kind: "conversation",
+                owner_id: "conv-w3a8-1",
+                attachment_id: .Some("att-ren-1"),
+                name: "new.txt",
+                content_type: .Some("text/plain"),
+                persist_db: true,
+                now_ms: 60_006i64,
+            },
+            v2_bytes.view_of(),
+        ) else { assert false; return }
+        assert !(std.sys.Fs.exists(old_path) ?? true)
+        assert std.sys.Fs.exists(new_path) ?? false
+
+        // 3. Cross-owner `.incoming` staging isolation: chunk staged by conv-1 CANNOT be finalized by conv-2 (#33 #10).
+        let p0_b64 = host_base64_encode(host_str_bytes("part0-").view_of())
+        let p1_b64 = host_base64_encode(host_str_bytes("part1").view_of())
+        let .Ok(_) = domain_attachments_put_chunk(
+            db, link_data,
+            DomainAttachmentChunkInput {
+                owner_kind: "conversation",
+                owner_id: "conv-w3a8-1",
+                upload_id: "up-cross-1",
+                name: "secret.txt",
+                content_type: .Some("text/plain"),
+                index: 0i64,
+                last: false,
+                data_b64: p0_b64,
+            },
+            true,
+            60_010i64,
+        ) else { assert false; return }
+        let hijack = domain_attachments_put_chunk(
+            db, link_data,
+            DomainAttachmentChunkInput {
+                owner_kind: "conversation",
+                owner_id: "conv-w3a8-2",
+                upload_id: "up-cross-1",
+                name: "secret.txt",
+                content_type: .Some("text/plain"),
+                index: 1i64,
+                last: true,
+                data_b64: p1_b64,
+            },
+            true,
+            60_011i64,
+        )
+        assert hijack is .Err((_, "missing_chunks"))
+
+        // 4. Incomplete chunk overwrite of an existing unsent ID (staging chunk 1 without chunk 0, then last chunk 2)
+        //    fails `missing_chunks` instead of returning the stale unsent file (#33 #22).
+        let first_b64 = host_base64_encode(host_str_bytes("first").view_of())
+        let mid_b64 = host_base64_encode(host_str_bytes("mid-no-0").view_of())
+        let second_b64 = host_base64_encode(host_str_bytes("second-missing-0").view_of())
+        let .Ok(_) = domain_attachments_put_chunk(
+            db, link_data,
+            DomainAttachmentChunkInput {
+                owner_kind: "conversation",
+                owner_id: "conv-w3a8-1",
+                upload_id: "up-ov-1",
+                name: "ov.txt",
+                content_type: .Some("text/plain"),
+                index: 0i64,
+                last: true,
+                data_b64: first_b64,
+            },
+            true,
+            60_020i64,
+        ) else { assert false; return }
+        let .Ok(.None) = domain_attachments_put_chunk(
+            db, link_data,
+            DomainAttachmentChunkInput {
+                owner_kind: "conversation",
+                owner_id: "conv-w3a8-1",
+                upload_id: "up-ov-1",
+                name: "ov.txt",
+                content_type: .Some("text/plain"),
+                index: 1i64,
+                last: false,
+                data_b64: mid_b64,
+            },
+            true,
+            60_021i64,
+        ) else { assert false; return }
+        let ov_bad = domain_attachments_put_chunk(
+            db, link_data,
+            DomainAttachmentChunkInput {
+                owner_kind: "conversation",
+                owner_id: "conv-w3a8-1",
+                upload_id: "up-ov-1",
+                name: "ov.txt",
+                content_type: .Some("text/plain"),
+                index: 2i64,
+                last: true,
+                data_b64: second_b64,
+            },
+            true,
+            60_022i64,
+        )
+        assert ov_bad is .Err((_, "missing_chunks"))
+    }
+}

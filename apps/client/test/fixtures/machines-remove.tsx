@@ -174,11 +174,15 @@ function Fixture() {
     sections: { list: items },
   });
 
+  const noRemoveOps = UrlScheme.url()?.includes("no-remove") === true;
+
   const publishAll = () => {
     host.state.update((prev) => ({
       ...prev,
       status: "open",
-      ops: ["machines.removePreview", "machines.remove", "machines.rename"],
+      ops: noRemoveOps
+        ? ["machines.resources"]
+        : ["machines.removePreview", "machines.remove", "machines.rename"],
       targets: {
         ...prev.targets,
         providers: {

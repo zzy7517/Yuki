@@ -291,6 +291,20 @@ test "remote_quota: remote metadata parsing, offline isolated profile error, and
     }
 }
 
+test "remote_quota regression (#49 A#13): remote_bridge_read_daemon_pid locates <root>/run/agent-1.pid from <root>/blood/agent.sock" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-bridge-pid")?
+        defer tmp.close_quiet()
+        let blood_dir = std.path.join(tmp.path(), "blood")
+        let run_dir = std.path.join(tmp.path(), "run")
+        std.sys.Fs.make_dir_all(blood_dir)?
+        std.sys.Fs.make_dir_all(run_dir)?
+        std.sys.write_text(std.path.join(run_dir, "agent-1.pid"), "424242\n")?
+        let sock_path = std.path.join(blood_dir, "agent.sock")
+        assert remote_bridge_read_daemon_pid(.None, sock_path) == .Some(424242u64)
+    }
+}
+
 test "remote_quota: targeted refresh on in-flight passive RemoteDaemonRpc returns Busy and setMagpie(true) aborts in-flight disabled probe" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-rem-quota-conc")?

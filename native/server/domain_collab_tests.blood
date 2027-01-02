@@ -105,7 +105,7 @@ test "D19 domain_conversations_ops exports exact 50 canonical ops" {
 
 
 test "D19 Global Leader singleton, switch, instructions, profile, and 10-section state projection" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-d19-gl")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
@@ -206,7 +206,7 @@ test "D19 Global Leader singleton, switch, instructions, profile, and 10-section
 
 
 test "D19 PM 144 draft promote dedup, ADR-0001 default steer vs queue, busy-turn archive guard, and all remaining P0 ops" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-d19-all")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
@@ -580,7 +580,7 @@ test "D19 PM 144 draft promote dedup, ADR-0001 default steer vs queue, busy-turn
 
 
 test "D19 verifier #688 P1/P2 regressions: UTF-8 preview/unread, held queue guards, send blocks/artifactRefs/mentions/into, shared resetContext, resumeId/discardDraft/dirIds/occupied" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-d19-reg688")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
@@ -1169,7 +1169,20 @@ test "D04 domain_relay_devbox: all 8 P0 ops, state target, unified yuki.sqlite s
         assert domain_relay_devbox_dispatch(db, mut rt, "relay", "startLocal", "{}", owner, now + 200)
             is .Some(.Err { problem_code: .Some("local_relay_failed"), .. })
 
-        // 4. `relay.createPairingCode` issues v2 `yuki://pair?v=2&code=...` URI and stores invite in `yuki.sqlite`.
+        // 4. `relay.createPairingCode` fails closed while `connecting` (`#48` #9), then once
+        //    connected issues v2 `yuki://pair?v=2&code=...` URI and stores invite in `yuki.sqlite`.
+        assert domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "createPairingCode",
+            "{\"mode\":\"auto\"}",
+            owner, now + 250,
+        ) is .Some(.Err { problem_code: .Some("relay_not_connected"), .. })
+        let _ = host_db_set_setting(
+            db,
+            "relay.config",
+            "{\"configured\":true,\"mode\":\"remote\",\"url\":\"wss://relay.example.com:8443\",\"joinSecret\":\"sec-1\",\"status\":\"connected\",\"relayEpoch\":1}",
+            now + 260,
+        )?
+        rt.relay_live = .None
         match domain_relay_devbox_dispatch(
             db, mut rt, "relay", "createPairingCode",
             "{\"mode\":\"auto\"}",
@@ -1281,16 +1294,19 @@ test "D04 domain_relay_devbox: all 8 P0 ops, state target, unified yuki.sqlite s
         assert canonical.contains("wss://relay.example.com")
         assert !canonical.contains("untrustedExtra")
 
-        // 7c. Regression (#677 #5): legacy `setting('relay.url')` is normalized to `wss://` before `createPairingCode`.
+        // 7c. Regression (#677 #5 + #48 #9): legacy `setting('relay.url')` is normalized to `wss://`
+        //     in `relay.status`, and `createPairingCode` fails closed while `connecting`.
         let _ = host_db_delete_setting(db, "relay.config")?
         let _ = host_db_set_setting(db, "relay.url", "https://Legacy.Example.com:8443/", now + 750)?
-        match domain_relay_devbox_dispatch(db, mut rt, "relay", "createPairingCode", "{}", owner, now + 751) {
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "status", "{}", owner, now + 751) {
             .Some(.Ok { result_json, .. }) => {
                 assert result_json.contains("\"url\":\"wss://legacy.example.com:8443\"")
                 assert !result_json.contains("https://")
             },
             _ => assert false,
         }
+        assert domain_relay_devbox_dispatch(db, mut rt, "relay", "createPairingCode", "{}", owner, now + 752)
+            is .Some(.Err { problem_code: .Some("relay_not_connected"), .. })
         let _ = host_db_delete_setting(db, "relay.url")?
 
         // 8. ZERO legacy device SQLite files created anywhere in `tmp`!
@@ -1459,7 +1475,8 @@ test "D13 sessions cold SQLite rehydration (all 13 sections), nativeChild (3 sec
             caller, 2011i64,
         )
         let .Some(.Ok { result_json: nj, .. }) = ncd else { fail ServerError.Assertion { detail: "nativeChildDetail failed" } }
-        assert domain_sess_test_contains(nj, "\"streamTarget\":\"sessions.sess-cold-1.nativeChild.child-a\"")
+        let exp_target = domain_sess_native_child_stream_target("sess-cold-1", "child-a")
+        assert domain_sess_test_contains(nj, "\"streamTarget\":\"$exp_target\"")
         assert !domain_sess_test_contains(nj, "\"scanning\"")
         assert domain_sess_test_contains(nj, "\"found files\"")
 
@@ -1497,22 +1514,15 @@ test "D13 sessions cold SQLite rehydration (all 13 sections), nativeChild (3 sec
         )
         assert img_oob is .Some(.Err { problem_code: .Some("not_found"), .. })
 
-        // 7. `sessions.setGoal` & `sessions.clearGoal` (reflected in `sessions.<id>.nativeGoal`)
+        // 7. `sessions.setGoal` & `sessions.clearGoal` on a cold session fail closed without live runtime (`set:false`/`cleared:false`)
         let sg = domain_sessions_dispatch(
             db, mut rt, "sessions", "setGoal",
             "{\"session\":\"sess-cold-1\",\"objective\":\"Ship Wave 11B\",\"tokenBudget\":50000}",
             caller, 2016i64,
         )
-        assert sg is .Some(.Ok { result_json: "{\"set\":true}", .. })
-        let snap_goal = domain_sessions_project_state(db, rt, "sessions.sess-cold-1", false, 2017i64)
-        let .Some(sg_snap) = snap_goal else { fail ServerError.Assertion { detail: "missing snap after setGoal" } }
-        assert domain_sess_test_contains(sg_snap.sections[10].json, "\"objective\":\"Ship Wave 11B\"")
-        assert domain_sess_test_contains(sg_snap.sections[10].json, "\"tokenBudget\":50000")
-
+        assert sg is .Some(.Ok { result_json: "{\"set\":false}", .. })
         let cg = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-cold-1\"}", caller, 2018i64)
-        assert cg is .Some(.Ok { result_json: "{\"cleared\":true}", .. })
-        let cg2 = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-cold-1\"}", caller, 2019i64)
-        assert cg2 is .Some(.Ok { result_json: "{\"cleared\":false}", .. })
+        assert cg is .Some(.Ok { result_json: "{\"cleared\":false}", .. })
 
         // 8. `sessions.stopTask` (M-050): cold session returns stopped=false without mutating board `task_run`.
         let st_cold = domain_sessions_dispatch(

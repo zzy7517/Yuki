@@ -188,17 +188,6 @@ priv fn mcli_hex_to_bytes(hex: str) -> std.bytes.Bytes {
     out
 }
 
-priv fn mcli_parse_hex_u64(s: str) -> Option<u64> {
-    let t = s.trim()
-    if t.is_empty() || t.len() > 16 { return .None }
-    let val: u64 = 0
-    for i in 0..t.len() {
-        let .Some(d) = mcli_hex_nibble(t.byte(i)) else { return .None }
-        val = (val << 4) | d.to_u64()
-    }
-    .Some(val)
-}
-
 priv fn mcli_parse_dec_u64(s: str) -> Option<u64> {
     let t = s.trim()
     if t.is_empty() || t.len() > 20 { return .None }
@@ -1335,14 +1324,7 @@ priv fn mcli_decode_chunked_into(
         if done { break }
         if remaining == 0i64 {
             let .Some(crlf) = mcli_find_crlf(pending) else { break }
-            let raw_len_bytes = std.bytes.Bytes.with_capacity(crlf)
-            raw_len_bytes.push_bytes(pending.view_range(0, crlf))
-            let raw_line = raw_len_bytes.into_str_lossy()
-            let semi: u64 = raw_line.len()
-            for i in 0..raw_line.len() {
-                if raw_line.byte(i) == ';' { semi = i; break }
-            }
-            let .Some(chunk_len) = mcli_parse_hex_u64(host_str_slice(raw_line, 0, semi)) else {
+            let .Some(chunk_len) = host_wire_parse_chunk_size_hex(pending.view_range(0, crlf)) else {
                 return .Err(("interrupted_download", "malformed HTTP chunk size"))
             }
             pending.consume(crlf + 2)
@@ -1350,7 +1332,7 @@ priv fn mcli_decode_chunked_into(
                 done = true
                 break
             }
-            if total_written + chunk_len > MCLI_MAX_DOWNLOAD_BYTES {
+            if chunk_len > MCLI_MAX_DOWNLOAD_BYTES || total_written > MCLI_MAX_DOWNLOAD_BYTES - chunk_len {
                 return .Err(("download_too_large", "chunked artifact exceeds maximum download size"))
             }
             remaining = chunk_len.to_i64()
@@ -1651,7 +1633,7 @@ priv fn mcli_download_https_sync(
     if parsed.scheme != "https" {
         return .Err(("insecure_source_url", "HTTPS downloader requires https:// URL"))
     }
-    let .Some(curl_bin) = places_find_in_path("curl") else {
+    let .Some(curl_bin) = ac_find_in_augmented_path("curl", .None) else {
         return .Err(("offline_missing", "HTTPS download tool unavailable on execution machine for $url"))
     }
     let cmd = std.sys.command(curl_bin)
@@ -1664,6 +1646,8 @@ priv fn mcli_download_https_sync(
     std.sys.arg(mut cmd, "--location")
     std.sys.arg(mut cmd, "--max-redirs")
     std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "$MCLI_MAX_DOWNLOAD_BYTES")
     std.sys.arg(mut cmd, "--connect-timeout")
     std.sys.arg(mut cmd, "10")
     std.sys.arg(mut cmd, "--max-time")
@@ -1672,7 +1656,7 @@ priv fn mcli_download_https_sync(
     std.sys.arg(mut cmd, stage_part)
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, url)
-    cmd.env = .Some(domain_upgrade_sanitized_child_env())
+    cmd.env = .Some(host_sanitized_child_env())
     std.sys.timeout(mut cmd, 65_000_000_000u64)
     let out = match try std.sys.Process.run_status(cmd) {
         .Ok(o) => o,
@@ -1682,11 +1666,19 @@ priv fn mcli_download_https_sync(
         .Code { code: c } => c,
         _ => 1u8,
     }
+    if code == 63u8 {
+        std.sys.Fs.remove(stage_part) ?? ()
+        return .Err(("download_too_large", "HTTPS download exceeds maximum artifact size"))
+    }
     if code != 0u8 {
         let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "HTTPS download exited with $code" }
         return .Err(("offline_missing", detail))
     }
     match try std.sys.Fs.lstat(stage_part) {
+        .Ok(st) if st.kind == .File && st.len > MCLI_MAX_DOWNLOAD_BYTES => {
+            std.sys.Fs.remove(stage_part) ?? ()
+            .Err(("download_too_large", "HTTPS download exceeds maximum artifact size"))
+        },
         .Ok(st) if st.kind == .File && st.len > 0u64 => .Ok(st.len),
         _ => .Err(("interrupted_download", "HTTPS download produced no bytes")),
     }

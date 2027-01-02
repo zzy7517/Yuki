@@ -21,7 +21,7 @@ priv fn w3b1b_dispatch_collect(
     mut brw_ext: RemoteBrwState,
     mut cli: BrokerClient,
     req_json: str,
-) -> Vec<str> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
+) -> Vec<str> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
     let b = host_str_bytes(req_json)
     let ws_ext = remote_ws_state_new()
     remote_dispatch_json_frame_w3b1b_ext(
@@ -1674,7 +1674,7 @@ test "Track 3: runtime.configure 0600+symlink guard, testOnly ACP probe, batch i
         // 2. Create mock ACP binary speaking `initialize`, `session/new` (`configOptions`), and `session/prompt`.
         let mock_acp = std.path.join(tmp.path(), "mock-remote-acp")
         let sched_marker = std.path.join(tmp.path(), "sched-ran.txt")
-        w3b1b_write_exec_script(mock_acp, "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    msg = json.loads(line)\n    mid, meth = msg.get('id'), msg.get('method')\n    if meth == 'initialize':\n        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'RemoteAgent'}}}), flush=True)\n    elif meth == 'session/new':\n        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s-acp-1','configOptions':[{'category':'model','currentValue':'ra-pro','options':[{'value':'ra-pro','name':'RA Pro'},{'value':'ra-fast','name':'RA Fast'}]},{'category':'thought_level','options':[{'value':'low','name':'Low'},{'value':'high','name':'High'}]}]}}), flush=True)\n    elif meth == 'session/prompt':\n        open('$sched_marker','w').write('args:' + ' '.join(sys.argv[1:]))\n        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s-acp-1','update':{'content':{'text':'custom-acp-sched-ok'}}}}), flush=True)\n        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}), flush=True)\n        break\n")?
+        w3b1b_write_exec_script(mock_acp, "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    msg = json.loads(line)\n    mid, meth = msg.get('id'), msg.get('method')\n    if meth == 'initialize':\n        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'RemoteAgent'}}}), flush=True)\n    elif meth == 'session/new':\n        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s-acp-1','configOptions':[{'category':'model','currentValue':'ra-pro','options':[{'value':'ra-pro','name':'RA Pro'},{'value':'ra-fast','name':'RA Fast'}]},{'category':'thought_level','options':[{'value':'low','name':'Low'},{'value':'high','name':'High'}]}]}}), flush=True)\n    elif meth == 'session/prompt':\n        open('$sched_marker','w').write('args:' + ' '.join(sys.argv[1:]))\n        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s-acp-1','update':{'sessionUpdate':'agent_message_chunk','content':{'text':'custom-acp-sched-ok'}}}}), flush=True)\n        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}), flush=True)\n        break\n")?
 
         // 3. `runtime.configure` with `testOnly: true` runs live ACP probe WITHOUT writing `runtime-configs.json`.
         let acp_j = std.json.encode<str>(mock_acp)
@@ -1774,5 +1774,248 @@ test "Track 3: runtime.configure 0600+symlink guard, testOnly ACP probe, batch i
         let joined = std.text.join(sframes, "\n")
         assert joined.contains("custom-acp-sched-ok") && joined.contains("\"status\":\"succeeded\"")
         assert std.sys.Fs.read_text(sched_marker)?.contains("--acp --mode=ci")
+    }
+}
+
+test "W3B-1B regressions (#25 #1, #49 A#12, A#14): canonical runtime.library MCP/Skills Wire contract, schedule chunk filter & error disconnect" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1b-reg")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let fake_home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(fake_home)?
+
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-w3b1b-reg")
+        cfg.home = fake_home.clone()
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 4201u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        defer { remote_rt_shutdown(move rt_ext) }
+        let sched_ext = remote_sched_state_new(root)
+        let brw_ext = remote_brw_state_new(root, 600_000u64, 600_000u64)
+        let cli = BrokerClient.new(1u64, 88i32, now_ms)
+
+        // 1. #25 #1: `runtime.library` MCP snapshot emits canonical `sections.list` + `sections.unread`,
+        //    routes canonical `add`/`update`/`remove`, and errors on unknown actions!
+        let mcp_snap = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"mach-ssh-9\"}}",
+        )?
+        assert mcp_snap[0].contains("\"list\":[]")
+        assert mcp_snap[0].contains("\"unread\":[]")
+
+        let mcp_add = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"mach-ssh-9\",\"action\":\"add\",\"input\":{\"name\":\"remote-docs\",\"transport\":\"http\",\"url\":\"https://docs.example.invalid/mcp\"}}}",
+        )?
+        assert mcp_add[0].contains("\"name\":\"remote-docs\"")
+        assert mcp_add[0].contains("\"list\":[")
+        assert mcp_add[0].contains("\"unread\":[]")
+
+        let mcp_bad = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"mach-ssh-9\",\"action\":\"definitelyUnknownAction\"}}",
+        )?
+        assert mcp_bad[0].contains("\"error\"") && mcp_bad[0].contains("-32008")
+
+        // 2. #25 #1: `runtime.library` Skills snapshot emits full `roots` (`runtimes` + `sharedDirectory`),
+        //    `projects`, and routes canonical `create` -> `SkillView` + `read` + `save` + `files` + `remove`!
+        let sk_snap = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"runtime.library\",\"params\":{\"target\":\"skills\",\"machineId\":\"mach-ssh-9\"}}",
+        )?
+        assert sk_snap[0].contains("\"roots\":{")
+        assert sk_snap[0].contains("\"runtimes\":[")
+        assert sk_snap[0].contains("\"sharedDirectory\":")
+        assert sk_snap[0].contains("\"projects\":{")
+        assert sk_snap[0].contains("\"list\":[]")
+
+        let sk_create = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"runtime.library\",\"params\":{\"target\":\"skills\",\"machineId\":\"mach-ssh-9\",\"action\":\"create\",\"input\":{\"name\":\"deploy-helper\",\"description\":\"Helps deploy\"}}}",
+        )?
+        assert sk_create[0].contains("\"name\":\"deploy-helper\"")
+        assert sk_create[0].contains("\"placements\":")
+        assert sk_create[0].contains("\"frontmatter\":")
+        assert sk_create[0].contains("\"edited\":")
+
+        let sk_bad = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"runtime.library\",\"params\":{\"target\":\"skills\",\"machineId\":\"mach-ssh-9\",\"action\":\"bogusSkillVerb\"}}",
+        )?
+        assert sk_bad[0].contains("\"error\"") && sk_bad[0].contains("-32008")
+
+        // 2b. #122 #2: Persistent `oauth_listeners` on `RemoteRtState` stays alive across `runtime.library` `mcp.login` return,
+        //     read-only snapshot does NOT rewrite `library.home`, and legacy `upsert` does NOT emit split-brain `sections.list`!
+        let oauth_js = r#"
+import http from 'node:http';
+const server = http.createServer((req, res) => {
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  if (req.url === '/mcp') {
+    res.writeHead(401, { 'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` });
+    res.end(); return;
+  }
+  if (req.url === '/.well-known/oauth-protected-resource') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ authorization_servers: [origin] })); return;
+  }
+  if (req.url === '/.well-known/oauth-authorization-server') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ authorization_endpoint: `${origin}/auth`, token_endpoint: `${origin}/token` })); return;
+  }
+  if (req.url === '/token') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ access_token: 'rem-oauth-tok-42', token_type: 'Bearer', expires_in: 3600 })); return;
+  }
+  res.writeHead(404); res.end();
+});
+server.listen(0, '127.0.0.1', () => process.stdout.write(`READY ${server.address().port}\n`));
+"#
+        let oauth_script = std.path.join(tmp.path(), "rem-oauth-mock.mjs")
+        std.sys.write_text(oauth_script, oauth_js)?
+        let oauth_cmd = std.sys.command(places_find_in_path("node") ?? "node")
+        std.sys.arg(mut oauth_cmd, oauth_script)
+        let oauth_srv = std.sys.spawn_io(
+            oauth_cmd,
+            std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false },
+        )?
+        defer { oauth_srv.abort() }
+        let ready_buf = std.bytes.Bytes.with_capacity(64)
+        let rdl = std.sys.Clock.now() + 5_000_000_000u64
+        while std.sys.Clock.now() < rdl {
+            let has_nl = for bi in 0..ready_buf.len() { if ready_buf.byte(bi) == '\n' { break true } } else { false }
+            if has_nl { break }
+            let _ = try { oauth_srv.read_stdout_within(mut ready_buf, 50_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        }
+        let rline = ready_buf.into_str_lossy().trim()
+        assert host_starts_with(rline, "READY ")
+        let mport_s = host_str_slice(rline, 6u64, rline.len()).trim()
+        let oa_add = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"mach-ssh-9\",\"action\":\"add\",\"input\":{\"name\":\"rem-oauth\",\"transport\":\"http\",\"url\":\"http://127.0.0.1:$mport_s/mcp\"}}}",
+        )?
+        let oa_b = host_str_bytes(oa_add[0])
+        let oa_c = std.json.Cursor.new(oa_b.view_of())
+        let .Ok(oa_doc) = host_json_parse_object(mut oa_c) else { assert false; return }
+        let .Some(oa_res) = acp_json_opt_field(oa_doc, "result") else { assert false; return }
+        let .Some(oa_inner) = acp_json_opt_field(oa_res, "result") else { assert false; return }
+        let .Some(oa_srv_obj) = acp_json_opt_field(oa_inner, "server") else { assert false; return }
+        let .Some(oa_id) = acp_json_opt_str(oa_srv_obj, "id") else { assert false; return }
+
+        let oa_login = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"mach-ssh-9\",\"action\":\"login\",\"input\":{\"id\":${std.json.encode<str>(oa_id)}}}}",
+        )?
+        assert oa_login[0].contains("\"authorizationUrl\":")
+        // Listener MUST stay alive on `rt_ext.oauth_listeners` after `remote_rt_handle_library` returns!
+        assert rt_ext.oauth_listeners.len() == 1u64
+        let cb_port = rt_ext.oauth_listeners[0].port
+        let cb_state = rt_ext.oauth_listeners[0].expected_state.clone()
+        // Live TCP callback hits listening socket (would ECONNREFUSED if closed by `host_api_shutdown_all`!)
+        let cb_fd = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(cb_port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?)
+        defer host_fd_close(cb_fd)
+        let cb_req = host_str_bytes("GET /callback?code=rem-cb-99&state=$cb_state HTTP/1.1\r\nHost: 127.0.0.1:$cb_port\r\n\r\n")
+        let _ = lib_http_write_all(cb_fd, cb_req, std.sys.Clock.now() + 1_000_000_000u64)
+        remote_rt_poll_oauth(mut rt_ext, host_now_ms())
+        assert rt_ext.oauth_listeners.is_empty()
+
+        // Read-only `is_empty` snapshot does NOT rewrite `library.home` (`updated_at` unchanged).
+        let dom_path = std.path.join(std.path.join(root, "library"), "domain.sqlite")
+        let check_db = SqliteDb.open(dom_path, 5000)?
+        defer check_db.close_quiet()
+        let before_ts = host_sql_query_opt_i64_1(check_db, "SELECT updated_at FROM setting WHERE key = ?1;", "library.home")? ?? 0i64
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"mach-ssh-9\"}}",
+        )?
+        let after_ts = host_sql_query_opt_i64_1(check_db, "SELECT updated_at FROM setting WHERE key = ?1;", "library.home")? ?? -1i64
+        assert before_ts == after_ts
+
+        // Legacy `catalog.sqlite` mutation emits consistent legacy `catalog.sqlite` sections (no split-brain `domain.sqlite` `list`/`unread`)!
+        let leg_up = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"runtime.library\",\"params\":{\"target\":\"mcp\",\"machineId\":\"mach-ssh-9\",\"action\":\"upsert\",\"input\":{\"serverId\":\"leg-1\",\"name\":\"legacy-only\",\"transport\":\"http\",\"url\":\"http://127.0.0.1:9999/mcp\"}}}",
+        )?
+        assert leg_up[0].contains("\"servers\":[") && leg_up[0].contains("\"legacy-only\"") && !leg_up[0].contains("\"list\":[") && !leg_up[0].contains("\"unread\":")
+
+        // 3. #49 A#12: `remote_sched_step_acp_line` ignores `agent_thought_chunk` & `user_message_chunk`, keeping only `agent_message_chunk`.
+        let fake_spec = RemoteSchedSpec {
+            id: "s-1", name: "t", prompt: "hi", runtime_id: "claude", cwd: root.clone(),
+            model: .None, thinking_level: .None, profile: .None, cron: "0 9 * * *",
+            timezone: "UTC", isolation: "local", archive_on_finish: false, max_runs: .None, status: "active", run_count: 0i64,
+            next_run_at: .None, updated_at: now_ms, owner: .None,
+        }
+        let fake_run = RemoteSchedRun {
+            id: "r-1", schedule_id: "s-1", profile_id: .None, def_owner: .None,
+            def_prompt: "hi", def_name: "t", def_cwd: root.clone(), def_cron: "0 9 * * *",
+            def_timezone: "UTC", def_max_runs: .None, def_archive_on_finish: false,
+            trigger: "manual", scheduled_for: now_ms, started_at: now_ms, finished_at: .None,
+            status: "running", runtime_id: "claude", cwd: root.clone(), native_session_id: .None,
+            output: .None, error: .None, target_gone: false, next_run_at: .None,
+            schedule_status: "active", run_count: 0i64,
+        }
+        let dummy_job = RemoteSchedInFlightJob {
+            schedule_id: "s-1", claim_token: "ct-1", run_id: "r-1", spec: fake_spec, running_run: fake_run,
+            trigger: "manual", effective_cwd: root.clone(),
+            manual_req_id: .None, manual_client_fd: .None, manual_client_id: .None,
+            master_fd: -1i32, child_pid: 0i32, child_starttime: .None, stderr_path: "",
+            stdout_buf: std.bytes.Bytes.new(), acp_mode: true,
+            acp_stage: .PromptSent { native_session_id: "ns-1" },
+            acp_line_buf: std.bytes.Bytes.new(), acp_text_out: std.bytes.Bytes.new(),
+            started_at_ms: now_ms, deadline_ms: now_ms + 60_000i64, worktree: .None, aborted_reason: .None,
+        }
+        let _ = remote_sched_step_acp_line(
+            mut dummy_job,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"INTERNAL THOUGHT\"}}}}",
+        )
+        let _ = remote_sched_step_acp_line(
+            mut dummy_job,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ECHOED USER\"}}}}",
+        )
+        let _ = remote_sched_step_acp_line(
+            mut dummy_job,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"REAL ANSWER\"}}}}",
+        )
+        let out_txt = dummy_job.acp_text_out.into_str_lossy()
+        assert out_txt == "REAL ANSWER"
+
+        // 4. #49 A#14: `remote_cleanup_disconnected_client` cleans up `rt_ext.model_probes` waiters for disconnected client!
+        let probe_child = std.sys.spawn_io(
+            std.sys.command("/bin/sh"),
+            std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false },
+        )?
+        rt_ext.model_probes.push(RemoteRtPendingModelProbe {
+            runtime: "claude",
+            path: "/bin/sh",
+            profile: .None,
+            cache_key: "claude",
+            handle: .Acp {
+                probe: RemoteRtAcpProbe {
+                    runtime: "claude",
+                    path: "/bin/sh",
+                    profile: .None,
+                    cache_key: "claude",
+                    probe_dir: root.clone(),
+                    child: move probe_child,
+                    output: std.bytes.Bytes.new(),
+                    stderr_buf: std.bytes.Bytes.new(),
+                    deadline: std.sys.Clock.now() + 10_000_000_000u64,
+                    stage: 0u8,
+                },
+            },
+            label: "Claude",
+            waiters: [(88i32, 77u64, 99i64)],
+        })
+        assert remote_rt_client_has_pending(rt_ext, 77u64)
+        let ws_clean = remote_ws_state_new()
+        remote_cleanup_disconnected_client(mut state, mut remote, mut ws_clean, mut rt_ext, mut sched_ext, mut brw_ext, 77u64, 1u64)
+        remote_ws_shutdown_all(move ws_clean)
+        assert !remote_rt_client_has_pending(rt_ext, 77u64)
     }
 }

@@ -16,6 +16,8 @@ priv struct DwsChangeItem {
 
 priv struct DwsStatusParsed {
     branch: Option<str>
+    /// 0 = detached/unknown (run `rev-parse HEAD`), 1 = unborn (`No commits yet`), 2 = named branch with HEAD.
+    head_state: u8
     entries: Vec<DwsChangeItem>
 }
 
@@ -25,6 +27,7 @@ priv fn dws_is_conflict(x: u8, y: u8) -> bool {
 
 priv fn dws_parse_porcelain_z(raw: [u8]) -> DwsStatusParsed {
     let branch: Option<str> = .None
+    let head_state: u8 = 0u8
     let entries: Vec<DwsChangeItem> = []
     let i: u64 = 0
     let n = raw.len()
@@ -41,12 +44,15 @@ priv fn dws_parse_porcelain_z(raw: [u8]) -> DwsStatusParsed {
             }
             let header = b.into_str_lossy().trim()
             // Strip `No commits yet on ` or `Initial commit on `
-            let rest = if host_starts_with(header, "No commits yet on ") {
-                host_str_slice(header, 18, header.len())
-            } else if host_starts_with(header, "Initial commit on ") {
+            let is_unborn = host_starts_with(header, "No commits yet on ")
+                || host_starts_with(header, "Initial commit on ")
+            let rest = if is_unborn {
                 host_str_slice(header, 18, header.len())
             } else {
                 header
+            }
+            if is_unborn {
+                head_state = 1u8
             }
             if !host_starts_with(rest, "HEAD ") && rest != "HEAD" {
                 let stop = match dws_find_substr(rest, "...", 0) {
@@ -59,6 +65,9 @@ priv fn dws_parse_porcelain_z(raw: [u8]) -> DwsStatusParsed {
                 let br = host_str_slice(rest, 0, stop).trim()
                 if !br.is_empty() {
                     branch = .Some(br)
+                    if !is_unborn {
+                        head_state = 2u8
+                    }
                 }
             }
             i = end + 1
@@ -106,7 +115,7 @@ priv fn dws_parse_porcelain_z(raw: [u8]) -> DwsStatusParsed {
                 "modified"
             }
             let staged = x != ' ' && x != '?'
-            let unstaged = y != ' ' && y != '?'
+            let unstaged = staged && y != ' ' && y != '?'
             entries.push(DwsChangeItem {
                 path,
                 from,
@@ -119,7 +128,7 @@ priv fn dws_parse_porcelain_z(raw: [u8]) -> DwsStatusParsed {
         }
         i = end + 1
     }
-    DwsStatusParsed { branch, entries }
+    DwsStatusParsed { branch, head_state, entries }
 }
 
 priv fn dws_parse_numstat_z(raw: [u8]) -> Map<str, (i64, i64)> {
@@ -167,14 +176,36 @@ priv fn dws_parse_numstat_z(raw: [u8]) -> Map<str, (i64, i64)> {
     counts
 }
 
-priv fn dws_count_file_lines_local(root: str, rel_path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
+priv fn dws_count_file_lines_local_checked(root: str, rel_path: str) -> Option<(i64, i64, bool)> needs { std.sys.Fs } {
     match dws_resolve_confined(root, rel_path) {
         .File { full_path, len: flen, .. } => {
             if flen == 0 {
-                return .Some((0, 0))
+                return .Some((0, 0, false))
             }
             if flen > DWS_COUNT_BYTES_MAX {
-                return .Some((DWS_COUNT_LINES_MAX.to_i64(), 0))
+                // Always probe the first 8 KiB for NUL bytes so large binaries report (-1, -1) instead of +2000 text!
+                let sample = match try {
+                    let fd = std.sys.Fs.open(full_path, .ReadNonBlockNoFollow)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    let to_read: u64 = if flen > 8192u64 { 8192u64 } else { flen }
+                    let buf = std.bytes.Bytes.with_capacity(to_read)
+                    while buf.len() < to_read {
+                        let rem = to_read - buf.len()
+                        let n = std.sys.Fs.read_at(fd, buf.len(), rem, mut buf)?
+                        if n == 0u64 { break }
+                    }
+                    buf
+                } {
+                    .Ok(b) => b,
+                    .Err(_) => return .None,
+                }
+                let sbytes = sample.view_of()
+                for i in 0..sbytes.len() {
+                    if sbytes[i] == 0u8 {
+                        return .Some((-1, -1, false))
+                    }
+                }
+                return .Some((DWS_COUNT_LINES_MAX.to_i64(), 0, true))
             }
             let raw = match try std.sys.Fs.read(full_path) {
                 .Ok(b) => b,
@@ -184,7 +215,7 @@ priv fn dws_count_file_lines_local(root: str, rel_path: str) -> Option<(i64, i64
             let sample_len = if bytes.len() > 8192 { 8192 } else { bytes.len() }
             for i in 0..sample_len {
                 if bytes[i] == 0u8 {
-                    return .Some((-1, -1))
+                    return .Some((-1, -1, false))
                 }
             }
             let lines: i64 = 0
@@ -192,14 +223,14 @@ priv fn dws_count_file_lines_local(root: str, rel_path: str) -> Option<(i64, i64
                 if bytes[i] == '\n' {
                     lines += 1
                     if lines >= DWS_COUNT_LINES_MAX.to_i64() {
-                        return .Some((DWS_COUNT_LINES_MAX.to_i64(), 0))
+                        return .Some((DWS_COUNT_LINES_MAX.to_i64(), 0, true))
                     }
                 }
             }
             if bytes.len() > 0 && bytes[bytes.len() - 1] != '\n' {
                 lines += 1
             }
-            .Some((lines, 0))
+            .Some((lines, 0, false))
         },
         _ => .None,
     }
@@ -318,6 +349,27 @@ priv fn dws_saved_comparison(db: SqliteDb, compare_key: str) -> Option<str> need
     }
 }
 
+priv fn dws_extract_head_ref_oid(for_each_ref_out: str, branch: str) -> Option<str> {
+    let want = "refs/heads/$branch\t"
+    let n = for_each_ref_out.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = host_str_find_byte(for_each_ref_out, '\n', pos) ?? n
+        let lend = if nl > pos && for_each_ref_out.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+        if host_str_eq_at(for_each_ref_out, pos, want) {
+            let oid_start = pos + want.len()
+            let t2 = host_str_find_byte(for_each_ref_out, '\t', oid_start) ?? lend
+            let oid_end = if t2 < lend { t2 } else { lend }
+            let oid = host_str_slice(for_each_ref_out, oid_start, oid_end).trim()
+            if !oid.is_empty() {
+                return .Some(oid)
+            }
+        }
+        pos = nl + 1u64
+    }
+    .None
+}
+
 priv fn dws_resolve_comparison_range(
     where: DomainWorkspaceWhere,
     saved: Option<str>,
@@ -325,25 +377,54 @@ priv fn dws_resolve_comparison_range(
 ) -> (Vec<str>, Option<str>, Option<str>, str, str, Option<str>, Option<DwsComparisonRange>) needs {
     std.sys.Env, std.sys.Process, std.sys.Clock
 } {
+    let (b, t, o, f, s, c, r, _) = dws_resolve_comparison_range_with_head(where, saved, refresh_remote, .None, .None, false)
+    (b, t, o, f, s, c, r)
+}
+
+priv fn dws_resolve_comparison_range_with_head(
+    where: DomainWorkspaceWhere,
+    saved: Option<str>,
+    refresh_remote: bool,
+    head_branch_opt: Option<str>,
+    known_head_sha: Option<str>,
+    known_unborn: bool,
+) -> (Vec<str>, Option<str>, Option<str>, str, str, Option<str>, Option<DwsComparisonRange>, Option<str>) needs {
+    std.sys.Env, std.sys.Process, std.sys.Clock
+} {
     let freshness = "cached"
-    let refs_res = match try ws_git_run(
-        where.path,
-        [
-            "--literal-pathspecs",
-            "--no-replace-objects",
-            "for-each-ref",
-            "--format=%(refname)%09%(objectname)%09%(symref)",
-            "refs/remotes/",
-        ],
-        DWS_GIT_TIMEOUT_MS,
-    ) {
+    let head_sha: Option<str> = match known_head_sha { .Some(h) => .Some(h.clone()), .None => .None }
+    let ref_args: Vec<str> = [
+        "--literal-pathspecs",
+        "--no-replace-objects",
+        "for-each-ref",
+        "--format=%(refname)%09%(objectname)%09%(symref)",
+        "refs/remotes/",
+    ]
+    let head_branch_probe: Option<str> = if head_sha.is_none() && !known_unborn {
+        match head_branch_opt {
+            .Some(br) if ws_is_valid_branch_ref(br) => {
+                ref_args.push("refs/heads/$br")
+                .Some(br.clone())
+            },
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let refs_res = match try ws_git_run(where.path, ref_args, DWS_GIT_TIMEOUT_MS) {
         .Ok(r) => r,
-        .Err(_) => return ([], saved.clone(), .None, freshness, "error", .None, .None),
+        .Err(_) => return ([], saved.clone(), .None, freshness, "error", .None, .None, head_sha),
     }
     if !refs_res.ok {
-        return ([], saved.clone(), .None, freshness, "error", .None, .None)
+        return ([], saved.clone(), .None, freshness, "error", .None, .None, head_sha)
     }
-    let parsed = ws_parse_remote_refs(refs_res.stdout.into_str_lossy())
+    let refs_stdout = refs_res.stdout.into_str_lossy()
+    if head_sha.is_none() {
+        if head_branch_probe is .Some(br) {
+            head_sha = dws_extract_head_ref_oid(refs_stdout, br)
+        }
+    }
+    let parsed = ws_parse_remote_refs(refs_stdout)
     let opts = WsCompareOptions {
         saved_comparison: saved.clone(),
         base: match where.base { .Some(b) => b.clone(), .None => "" },
@@ -421,27 +502,37 @@ priv fn dws_resolve_comparison_range(
         branches.push(parsed.refs[i].name.clone())
     }
     let .Some(target_name) = target_opt else {
-        return (branches, .None, .None, freshness, "missing", .None, .None)
+        return (branches, .None, .None, freshness, "missing", .None, .None, head_sha)
     }
     let .Some(oid) = parsed.ref_oids.lookup(target_name) else {
-        return (branches, .Some(target_name), .None, freshness, "missing", .None, .None)
+        return (branches, .Some(target_name), .None, freshness, "missing", .None, .None, head_sha)
     }
-    let head_res = match try ws_git_run(where.path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], DWS_GIT_TIMEOUT_MS) {
-        .Ok(r) => r,
-        .Err(_) => return (branches, .Some(target_name), .Some(oid), freshness, "error", .None, .None),
+    let head = match head_sha {
+        .Some(h) => h.clone(),
+        .None => {
+            if known_unborn {
+                return (branches, .Some(target_name), .Some(oid), freshness, "unborn", .None, .None, .None)
+            }
+            let head_res = match try ws_git_run(where.path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], DWS_GIT_TIMEOUT_MS) {
+                .Ok(r) => r,
+                .Err(_) => return (branches, .Some(target_name), .Some(oid), freshness, "error", .None, .None, .None),
+            }
+            if !head_res.ok {
+                let st = if head_res.exit_code == 1 { "unborn" } else { "error" }
+                return (branches, .Some(target_name), .Some(oid), freshness, st, .None, .None, .None)
+            }
+            let h = head_res.stdout.into_str_lossy().trim()
+            if !h.is_empty() { head_sha = .Some(h.clone()) }
+            h
+        },
     }
-    if !head_res.ok {
-        let st = if head_res.exit_code == 1 { "unborn" } else { "error" }
-        return (branches, .Some(target_name), .Some(oid), freshness, st, .None, .None)
-    }
-    let head = head_res.stdout.into_str_lossy().trim()
     let mb_res = match try ws_git_run(where.path, ["--no-replace-objects", "merge-base", "--all", oid.clone(), head.clone()], DWS_GIT_TIMEOUT_MS) {
         .Ok(r) => r,
-        .Err(_) => return (branches, .Some(target_name), .Some(oid), freshness, "error", .None, .None),
+        .Err(_) => return (branches, .Some(target_name), .Some(oid), freshness, "error", .None, .None, head_sha),
     }
     if !mb_res.ok {
         let st = if mb_res.exit_code == 1 { "unrelated" } else { "error" }
-        return (branches, .Some(target_name), .Some(oid), freshness, st, .None, .None)
+        return (branches, .Some(target_name), .Some(oid), freshness, st, .None, .None, head_sha)
     }
     let raw_lines = mb_res.stdout.into_str_lossy().trim().lines()
     let bases: Vec<str> = []
@@ -450,10 +541,10 @@ priv fn dws_resolve_comparison_range(
         if !l.is_empty() { bases.push(l) }
     }
     if bases.len() > 1 {
-        return (branches, .Some(target_name), .Some(oid), freshness, "error", .Some("crossed"), .None)
+        return (branches, .Some(target_name), .Some(oid), freshness, "error", .Some("crossed"), .None, head_sha)
     }
     if bases.is_empty() {
-        return (branches, .Some(target_name), .Some(oid), freshness, "error", .None, .None)
+        return (branches, .Some(target_name), .Some(oid), freshness, "error", .None, .None, head_sha)
     }
     let base = bases[0].clone()
     let snapshot = "$target_name:$oid:$base:$head"
@@ -465,6 +556,7 @@ priv fn dws_resolve_comparison_range(
         "ok",
         .None,
         .Some(DwsComparisonRange { target: target_name, oid, base, head, snapshot }),
+        head_sha,
     )
 }
 
@@ -551,6 +643,51 @@ priv fn dws_parse_hunk_header(line: str) -> Option<(i64, i64, i64, i64, str)> {
     .Some((os, ol, ns, nl, heading))
 }
 
+priv fn dws_strip_diff_header_path(raw: str) -> str {
+    let end = raw.len()
+    if end > 0 && raw.byte(end - 1) == '\t' {
+        end -= 1
+    }
+    let s = host_str_slice(raw, 0, end)
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        let out = std.bytes.Bytes.with_capacity(s.len() - 2)
+        let i: u64 = 1
+        let stop = s.len() - 1
+        while i < stop {
+            let b = s.byte(i)
+            i += 1
+            if b == '\\' && i < stop {
+                let esc = s.byte(i)
+                if esc == 'a' { out.push_byte(7u8); i += 1 }
+                else if esc == 'b' { out.push_byte(8u8); i += 1 }
+                else if esc == 'f' { out.push_byte(12u8); i += 1 }
+                else if esc == 'n' { out.push_byte(10u8); i += 1 }
+                else if esc == 'r' { out.push_byte(13u8); i += 1 }
+                else if esc == 't' { out.push_byte(9u8); i += 1 }
+                else if esc == 'v' { out.push_byte(11u8); i += 1 }
+                else if esc == '"' || esc == '\\' { out.push_byte(esc); i += 1 }
+                else if i + 2 < stop
+                    && s.byte(i) >= '0' && s.byte(i) <= '7'
+                    && s.byte(i + 1) >= '0' && s.byte(i + 1) <= '7'
+                    && s.byte(i + 2) >= '0' && s.byte(i + 2) <= '7'
+                {
+                    let oct = ((s.byte(i) - '0').to_u64() * 64u64
+                        + (s.byte(i + 1) - '0').to_u64() * 8u64
+                        + (s.byte(i + 2) - '0').to_u64()).to_u8()
+                    out.push_byte(oct)
+                    i += 3
+                } else {
+                    out.push_byte(b)
+                }
+            } else {
+                out.push_byte(b)
+            }
+        }
+        return out.into_str_lossy()
+    }
+    s
+}
+
 priv fn dws_parse_unified_diff(path: str, raw_out: str) -> Option<DwsDiffView> {
     if raw_out.trim().is_empty() {
         return .None
@@ -581,24 +718,59 @@ priv fn dws_parse_unified_diff(path: str, raw_out: str) -> Option<DwsDiffView> {
         }
         if !in_hunk {
             if host_starts_with(line, "new file mode ") {
-                change = "added"
+                if change != "renamed" {
+                    change = "added"
+                }
                 continue
             }
             if host_starts_with(line, "deleted file mode ") {
-                change = "deleted"
+                if change != "renamed" {
+                    change = "deleted"
+                }
                 continue
             }
             if host_starts_with(line, "rename from ") {
                 change = "renamed"
-                from = .Some(host_str_slice(line, 12, line.len()))
+                from = .Some(dws_strip_diff_header_path(host_str_slice(line, 12, line.len())))
                 continue
             }
             if host_starts_with(line, "Binary files ") || line == "GIT binary patch" {
                 seen = true
                 binary = true
+                if host_starts_with(line, "Binary files a/") && host_ends_with(line, " and /dev/null differ") {
+                    let old_bin = dws_strip_diff_header_path(host_str_slice(line, 15, line.len() - 21))
+                    if !old_bin.is_empty() && old_bin != path {
+                        change = "renamed"
+                        from = .Some(old_bin)
+                    }
+                }
                 continue
             }
-            if host_starts_with(line, "--- ") || host_starts_with(line, "+++ ") || host_starts_with(line, "index ") || host_starts_with(line, "similarity index ") || host_starts_with(line, "rename to ") || host_starts_with(line, "old mode ") || host_starts_with(line, "new mode ") {
+            if host_starts_with(line, "--- ") {
+                seen = true
+                let raw_p = dws_strip_diff_header_path(host_str_slice(line, 4, line.len()))
+                if raw_p == "/dev/null" {
+                    if change == "modified" {
+                        change = "added"
+                    }
+                } else if host_starts_with(raw_p, "a/") {
+                    let old_p = host_str_slice(raw_p, 2, raw_p.len())
+                    if !old_p.is_empty() && old_p != path {
+                        change = "renamed"
+                        from = .Some(old_p)
+                    }
+                }
+                continue
+            }
+            if host_starts_with(line, "+++ ") {
+                seen = true
+                let raw_p = dws_strip_diff_header_path(host_str_slice(line, 4, line.len()))
+                if change != "renamed" && raw_p == "/dev/null" {
+                    change = "deleted"
+                }
+                continue
+            }
+            if host_starts_with(line, "index ") || host_starts_with(line, "similarity index ") || host_starts_with(line, "rename to ") || host_starts_with(line, "old mode ") || host_starts_with(line, "new mode ") {
                 seen = true
                 continue
             }
@@ -636,8 +808,7 @@ priv fn dws_parse_unified_diff(path: str, raw_out: str) -> Option<DwsDiffView> {
                     let body = host_str_slice(line, 1, line.len())
                     let clipped = if body.len() > DWS_LINE_CHARS_MAX {
                         truncated = true
-                        let cut = dws_utf8_floor_str(body, 0, DWS_LINE_CHARS_MAX)
-                        host_str_slice(body, 0, cut)
+                        host_utf8_prefix(body, DWS_LINE_CHARS_MAX)
                     } else {
                         body
                     }
@@ -992,18 +1163,75 @@ priv fn dws_bytes_is_valid_utf8(bytes: [u8]) -> bool {
     true
 }
 
-priv fn dws_snapshot_file(
+priv struct DwsFileRaw {
+    path: str
+    kind: str               // "text" | "binary" | "missing"
+    text: str
+    line_starts: Vec<u64>
+    line_ends: Vec<u64>
+    truncated: bool
+    image: Option<DwsImagePreview>
+    edit_version: Option<str>
+    final_newline: bool
+    crlf: bool
+    has_bom: bool
+    mode: u32
+}
+
+priv fn dws_push_json_escaped_range(mut out: std.bytes.Bytes, s: str, start: u64, end: u64) {
+    out.push_byte('"')
+    let n = s.len()
+    let lim = if end > n { n } else { end }
+    let i = start
+    while i < lim {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b >= 0x20u8 {
+            out.push_byte(b)
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else if b == 0x08u8 {
+            out.push_byte('\\')
+            out.push_byte('b')
+        } else if b == 0x0Cu8 {
+            out.push_byte('\\')
+            out.push_byte('f')
+        } else {
+            out.push_str("\\u00")
+            out.push_byte(host_hex_nibble(b >> 4u8))
+            out.push_byte(host_hex_nibble(b & 0x0Fu8))
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn dws_read_file_raw(
     where: DomainWorkspaceWhere,
     rel_path: str,
     want_edit: bool,
     want_image: bool,
-) -> Result<DwsFileSnapshot, (str, str)> needs { std.sys.Fs } {
+) -> Result<DwsFileRaw, (str, str)> needs { std.sys.Fs } {
     let (full_path, st_len, st_dev, st_inode, st_nlink, st_mode) = match dws_resolve_confined(where.path, rel_path) {
         .File { full_path, len, dev, inode, nlink, mode } => (full_path, len, dev, inode, nlink, mode),
-        .Missing { .. } => return .Ok(DwsFileSnapshot {
+        .Missing { .. } => return .Ok(DwsFileRaw {
             path: rel_path.clone(),
             kind: "missing",
-            lines: [],
+            text: "",
+            line_starts: [],
+            line_ends: [],
             truncated: false,
             image: .None,
             edit_version: .None,
@@ -1021,7 +1249,12 @@ priv fn dws_snapshot_file(
     }
     let slice = raw_bytes.view_of()
     let truncated = slice.len() > DWS_FILE_BYTES_MAX
-    let capped_len = if truncated { dws_utf8_floor_bytes(slice, DWS_FILE_BYTES_MAX) } else { slice.len() }
+    let capped_len = if truncated {
+        let prefix_vec = raw_bytes.slice(0u64, DWS_FILE_BYTES_MAX)
+        host_utf8_complete_prefix_len(prefix_vec.view_of())
+    } else {
+        slice.len()
+    }
 
     if dws_bytes_has_nul(slice) {
         let preview_opt: Option<DwsImagePreview> = if want_image && slice.len() <= DWS_IMAGE_BYTES_MAX {
@@ -1040,10 +1273,12 @@ priv fn dws_snapshot_file(
         } else {
             .None
         }
-        return .Ok(DwsFileSnapshot {
+        return .Ok(DwsFileRaw {
             path: rel_path.clone(),
             kind: "binary",
-            lines: [],
+            text: "",
+            line_starts: [],
+            line_ends: [],
             truncated: if preview_opt.is_some() { false } else { truncated },
             image: preview_opt,
             edit_version: .None,
@@ -1057,55 +1292,74 @@ priv fn dws_snapshot_file(
     let has_bom = capped_len >= 3 && slice[0] == 0xEFu8 && slice[1] == 0xBBu8 && slice[2] == 0xBFu8
     let start_off: u64 = if has_bom { 3 } else { 0 }
     let body_bytes = std.bytes.Bytes.with_capacity(capped_len - start_off)
-    for i in start_off..capped_len {
-        body_bytes.push_byte(slice[i])
+    if start_off == 0u64 && capped_len == slice.len() {
+        body_bytes.push_bytes(slice)
+    } else {
+        let sub = raw_bytes.slice(start_off, capped_len)
+        body_bytes.push_bytes(sub.view_of())
     }
     let valid_utf8 = !truncated && dws_bytes_is_valid_utf8(slice)
     let text = body_bytes.into_str_lossy()
 
-    // Check CRLF consistency for round-trip writability.
+    // Single pass: check CRLF consistency for round-trip writability AND index line byte ranges
+    // without allocating a `str` per line (`#156` #7).
     let has_crlf = false
     let has_bare_cr = false
     let has_bare_lf = false
-    for i in 0..text.len() {
-        let ch = text.byte(i)
-        if ch == '\r' {
-            if i + 1 < text.len() && text.byte(i + 1) == '\n' {
-                has_crlf = true
-            } else {
-                has_bare_cr = true
+    let tlen = text.len()
+    let final_newline = tlen > 0u64 && text.byte(tlen - 1u64) == '\n'
+    let line_starts: Vec<u64> = []
+    let line_ends: Vec<u64> = []
+    if tlen > 0u64 {
+        let line_start: u64 = 0u64
+        let cap_hit = false
+        let i: u64 = 0u64
+        while i < tlen {
+            let ch = text.byte(i)
+            if ch == '\r' {
+                if i + 1u64 < tlen && text.byte(i + 1u64) == '\n' {
+                    has_crlf = true
+                } else {
+                    has_bare_cr = true
+                }
+            } else if ch == '\n' {
+                if i == 0u64 || text.byte(i - 1u64) != '\r' {
+                    has_bare_lf = true
+                }
+                if !cap_hit {
+                    if line_starts.len() >= DWS_FILE_LINES_MAX {
+                        truncated = true
+                        cap_hit = true
+                    } else {
+                        let line_end = if i > line_start && text.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+                        let eff_end = if line_end - line_start > DWS_LINE_CHARS_MAX {
+                            truncated = true
+                            text.floor_char_boundary(line_start + DWS_LINE_CHARS_MAX)
+                        } else {
+                            line_end
+                        }
+                        line_starts.push(line_start)
+                        line_ends.push(eff_end)
+                    }
+                }
+                line_start = i + 1u64
             }
-        } else if ch == '\n' {
-            if i == 0 || text.byte(i - 1) != '\r' {
-                has_bare_lf = true
-            }
+            i += 1u64
         }
-    }
-
-    let final_newline = !text.is_empty() && text.byte(text.len() - 1) == '\n'
-    let lines: Vec<str> = []
-    if !text.is_empty() {
-        let pos: u64 = 0
-        let tlen = text.len()
-        while pos < tlen {
-            let nl = pos
-            while nl < tlen && text.byte(nl) != '\n' {
-                nl += 1
-            }
-            let line_end = if nl > pos && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
-            if lines.len() >= DWS_FILE_LINES_MAX {
+        if !cap_hit && line_start < tlen {
+            if line_starts.len() >= DWS_FILE_LINES_MAX {
                 truncated = true
-                break
-            }
-            let line_len = line_end - pos
-            if line_len > DWS_LINE_CHARS_MAX {
-                truncated = true
-                let cut = dws_utf8_floor_str(text, pos, pos + DWS_LINE_CHARS_MAX)
-                lines.push(host_str_slice(text, pos, cut))
             } else {
-                lines.push(host_str_slice(text, pos, line_end))
+                let line_end = if tlen > line_start && text.byte(tlen - 1u64) == '\r' { tlen - 1u64 } else { tlen }
+                let eff_end = if line_end - line_start > DWS_LINE_CHARS_MAX {
+                    truncated = true
+                    text.floor_char_boundary(line_start + DWS_LINE_CHARS_MAX)
+                } else {
+                    line_end
+                }
+                line_starts.push(line_start)
+                line_ends.push(eff_end)
             }
-            pos = nl + 1
         }
     }
 
@@ -1142,10 +1396,12 @@ priv fn dws_snapshot_file(
         .None
     }
 
-    .Ok(DwsFileSnapshot {
+    .Ok(DwsFileRaw {
         path: rel_path.clone(),
         kind: "text",
-        lines,
+        text,
+        line_starts,
+        line_ends,
         truncated,
         image: .None,
         edit_version,
@@ -1153,6 +1409,78 @@ priv fn dws_snapshot_file(
         crlf: has_crlf,
         has_bom,
         mode: (st_mode & 511u16).to_u32(),
+    })
+}
+
+priv fn dws_encode_file_raw_view(raw: DwsFileRaw) -> str {
+    let cap = 256u64 + raw.text.len() + raw.line_starts.len() * 3u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("{\"path\":")
+    out.push_str(std.json.encode<str>(raw.path))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode<str>(raw.kind))
+    out.push_str(",\"lines\":[")
+    for i in 0..raw.line_starts.len() {
+        if i > 0u64 { out.push_byte(',') }
+        dws_push_json_escaped_range(mut out, raw.text, raw.line_starts[i], raw.line_ends[i])
+    }
+    out.push_byte(']')
+    if raw.image is .Some(img) {
+        out.push_str(",\"image\":{\"mime\":")
+        out.push_str(std.json.encode<str>(img.mime))
+        out.push_str(",\"width\":")
+        out.push_u64(img.width.to_u64())
+        out.push_str(",\"height\":")
+        out.push_u64(img.height.to_u64())
+        out.push_str(",\"data\":")
+        out.push_str(std.json.encode<str>(img.data_b64))
+        out.push_byte('}')
+    }
+    if raw.edit_version is .Some(ver) {
+        out.push_str(",\"edit\":{\"version\":")
+        out.push_str(std.json.encode<str>(ver))
+        out.push_str(",\"finalNewline\":")
+        out.push_str(if raw.final_newline { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str(",\"truncated\":")
+    out.push_str(if raw.truncated { "true" } else { "false" })
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn dws_snapshot_file_json(
+    where: DomainWorkspaceWhere,
+    rel_path: str,
+    want_edit: bool,
+    want_image: bool,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let raw = dws_read_file_raw(where, rel_path, want_edit, want_image)?
+    .Ok(dws_encode_file_raw_view(raw))
+}
+
+priv fn dws_snapshot_file(
+    where: DomainWorkspaceWhere,
+    rel_path: str,
+    want_edit: bool,
+    want_image: bool,
+) -> Result<DwsFileSnapshot, (str, str)> needs { std.sys.Fs } {
+    let raw = dws_read_file_raw(where, rel_path, want_edit, want_image)?
+    let lines: Vec<str> = Vec.with_capacity(raw.line_starts.len())
+    for i in 0..raw.line_starts.len() {
+        lines.push(host_str_slice(raw.text, raw.line_starts[i], raw.line_ends[i]))
+    }
+    .Ok(DwsFileSnapshot {
+        path: raw.path,
+        kind: raw.kind,
+        lines,
+        truncated: raw.truncated,
+        image: raw.image,
+        edit_version: raw.edit_version,
+        final_newline: raw.final_newline,
+        crlf: raw.crlf,
+        has_bom: raw.has_bom,
+        mode: raw.mode,
     })
 }
 
@@ -1369,32 +1697,6 @@ priv fn dws_is_declaration(before: str, after: str) -> bool {
         }
     }
     false
-}
-
-priv fn dws_utf16_len(s: str, byte_end: u64) -> u64 {
-    let lim = if byte_end > s.len() { s.len() } else { byte_end }
-    let units: u64 = 0
-    let i: u64 = 0
-    while i < lim {
-        let b = s.byte(i)
-        if b < 0x80u8 {
-            units += 1
-            i += 1
-        } else if (b & 0xE0u8) == 0xC0u8 {
-            units += 1
-            i += 2
-        } else if (b & 0xF0u8) == 0xE0u8 {
-            units += 1
-            i += 3
-        } else if (b & 0xF8u8) == 0xF0u8 {
-            units += 2
-            i += 4
-        } else {
-            units += 1
-            i += 1
-        }
-    }
-    units
 }
 
 priv fn dws_match_line(line: str, query: str, mode: str) -> Option<u64> {

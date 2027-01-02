@@ -28,6 +28,8 @@ import { join, resolve as resolvePath } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
+  defaultPluginWorkerArgs,
+  extractForwardedPluginPreloadArgs,
   launchStandaloneBloodHost,
   resolveHostBackend,
   resolvePackagedHostEnv,
@@ -248,6 +250,42 @@ describe("N7 Standalone Blood Host Launcher — resolveHostBackend", () => {
 });
 
 describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
+  it("builds default plugin worker args with --use-env-proxy and non-tsx --import preloads (#62 P0-1)", () => {
+    const withProxy = defaultPluginWorkerArgs(
+      { HTTPS_PROXY: "http://127.0.0.1:7890" },
+      [
+        "--import",
+        "tsx",
+        "--import",
+        "/custom/preload.mjs",
+        "--import=tsx/esm",
+        "--import=/other/hook.mjs",
+      ],
+    );
+    expect(withProxy[0]).toBe("--use-env-proxy");
+    expect(withProxy).toContain("/custom/preload.mjs");
+    expect(withProxy).toContain("/other/hook.mjs");
+    expect(withProxy.join(" ")).not.toContain("tsx");
+    expect(withProxy.at(-1)).toBe("--worker");
+
+    const disabledProxy = defaultPluginWorkerArgs(
+      { HTTPS_PROXY: "http://127.0.0.1:7890", NODE_USE_ENV_PROXY: "0" },
+      [],
+    );
+    expect(disabledProxy).not.toContain("--use-env-proxy");
+
+    const noProxy = defaultPluginWorkerArgs({}, []);
+    expect(noProxy).not.toContain("--use-env-proxy");
+    expect(
+      extractForwardedPluginPreloadArgs([
+        "--import",
+        "tsx",
+        "--import",
+        "/ok.mjs",
+      ]),
+    ).toEqual(["--import", "/ok.mjs"]);
+  });
+
   it("validates options before resolving a binary or touching caller files", async () => {
     const dir = makeTempDir("yuki-n7-owned-");
     const dataDir = join(dir, "new");
@@ -329,6 +367,7 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         detectedWebDir = (found.find((one) => one.name === "Yuki") ?? found[0])
           ?.dir;
       }
+      const [pluginCmdFlag, pluginCmdVal, ...restPluginArgs] = pluginWorkerArgs;
       expect(launched.stdout.toString().trim().split("\n")).toEqual([
         "host",
         "--data-dir",
@@ -336,8 +375,44 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         "--port",
         "0",
         ...(detectedWebDir === undefined ? [] : ["--web-dir", detectedWebDir]),
-        ...pluginWorkerArgs,
+        "--checkout",
+        repoRoot,
+        pluginCmdFlag,
+        pluginCmdVal,
+        "--plugin-arg",
+        "--import",
+        "--plugin-arg",
+        guard,
+        ...restPluginArgs,
       ]);
+      const packaged = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "--import",
+          guard,
+          "src/main.ts",
+          "--data-dir",
+          dir,
+          "--port",
+          "0",
+        ],
+        {
+          cwd: join(repoRoot, "apps/host"),
+          timeout: 5000,
+          env: {
+            HOME: dir,
+            YUKI_HOST_BACKEND: "blood",
+            YUKI_BLOOD_SERVER_BIN: bin,
+            YUKI_PACKAGED: "1",
+          },
+        },
+      );
+      expect(packaged.status, packaged.stderr.toString()).toBe(42);
+      expect(packaged.stdout.toString().trim().split("\n")).not.toContain(
+        "--checkout",
+      );
       const withDevbox = run("--devbox");
       expect(withDevbox.status, withDevbox.stderr.toString()).toBe(42);
       expect(withDevbox.stdout.toString().trim().split("\n")).toContain(
@@ -349,6 +424,27 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
       expect(checkoutArgs).toContain("--checkout");
       expect(checkoutArgs).toContain(dir);
       expect(checkoutArgs).toContain("--dev");
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "surfaces full stderr on fast child crashes by settling on close",
+    async () => {
+      const dir = makeTempDir("yuki-n7-fast-stderr-");
+      const bin = join(dir, "fast-fail-server");
+      const tailMarker = "FAST_CRASH_TAIL_SENTINEL_9981";
+      writeFileSync(
+        bin,
+        `#!/bin/sh\nawk 'BEGIN { for (i = 0; i < 400; i++) printf("line-%04d-padding-padding-padding-padding\\n", i); printf("${tailMarker}\\n"); }' >&2\nexit 17\n`,
+        { mode: 0o700 },
+      );
+      await expect(
+        launchStandaloneBloodHost({
+          dataDir: join(dir, "data"),
+          port: 0,
+          bloodServerBin: bin,
+        }),
+      ).rejects.toThrow(new RegExp(tailMarker, "u"));
     },
   );
 

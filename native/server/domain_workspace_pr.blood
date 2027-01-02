@@ -23,6 +23,8 @@ namespace yuki_server
 // ============================================================================
 
 priv const DWS_PR_CLI_TIMEOUT_MS: u64 = 5_000
+priv const DWS_PR_DIFF_TIMEOUT_MS: u64 = 10_000
+priv const DWS_PR_DIFF_MAX_BYTES: u64 = 2_097_152
 priv const DWS_PR_CACHE_TTL_MS: i64 = 60_000
 priv const DWS_PR_CACHE_EMPTY_TTL_MS: i64 = 15_000
 priv const DWS_PR_CACHE_MAX: i64 = 64
@@ -252,6 +254,163 @@ priv fn dws_read_git_remote_url(path: str, remote_name: str) -> Option<str> need
     }
 }
 
+priv struct DwsLocalRemoteRef {
+    root: str
+    remote_name: str
+    remote_url: str
+    branch: str
+}
+
+priv fn dws_read_local_file_remote_branch_sha(
+    target: DwsLocalRemoteRef,
+) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    // Only invoke `git ls-remote` offline for local filesystem / `file://` remotes (never hit network).
+    if !host_starts_with(target.remote_url, "/") && !host_starts_with(target.remote_url, "file://") {
+        return .None
+    }
+    if !dws_is_safe_git_ref_arg(target.remote_name) || !ws_is_valid_branch_ref(target.branch) {
+        return .None
+    }
+    let expected_ref = "refs/heads/${target.branch}"
+    match try ws_git_run(target.root, ["ls-remote", "--heads", "--", target.remote_name.clone(), expected_ref.clone()], 3_000u64) {
+        .Ok(r) if r.ok => {
+            let lines = r.stdout.into_str_lossy().lines()
+            for i in 0..lines.len() {
+                let line = lines[i].trim()
+                if line.is_empty() { continue }
+                if host_str_find_byte(line, '\t', 0) is .Some(tab) {
+                    let sha = host_str_slice(line, 0, tab)
+                    let ref_name = host_str_slice(line, tab + 1, line.len())
+                    if ref_name == expected_ref && dws_is_oid_hex(sha) {
+                        return .Some(sha)
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn dws_extract_porcelain_v2_path(rec: str) -> Option<(str, bool)> {
+    // Untracked: `? <path>`
+    if host_starts_with(rec, "? ") && rec.len() > 2u64 {
+        return .Some((host_str_slice(rec, 2, rec.len()), false))
+    }
+    // Ordinary changed entry: `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` (8 spaces before path)
+    if host_starts_with(rec, "1 ") {
+        let spaces: u64 = 0
+        let pos: u64 = 0
+        let m_work_start: u64 = 0
+        let m_work_end: u64 = 0
+        while pos < rec.len() {
+            if rec.byte(pos) == ' ' {
+                spaces += 1
+                if spaces == 5 { m_work_start = pos + 1 }
+                else if spaces == 6 { m_work_end = pos }
+                else if spaces == 8 {
+                    let rel = host_str_slice(rec, pos + 1, rec.len())
+                    let deleted_in_wt = m_work_end > m_work_start
+                        && host_str_slice(rec, m_work_start, m_work_end) == "000000"
+                    return .Some((rel, deleted_in_wt))
+                }
+            }
+            pos += 1
+        }
+    }
+    .None
+}
+
+/// Reads current HEAD SHA and full worktree digest (porcelain v2 + dirty file contents)
+/// while verifying `HEAD` is still on `expected_branch` (PM 020 / `hosted-review-delivery.ts`).
+priv fn dws_read_delivery_worktree(
+    path: str,
+    expected_branch: str,
+) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let r = match try ws_git_run(
+        path,
+        [
+            "--no-optional-locks", "-c", "core.fsmonitor=false",
+            "status", "--porcelain=v2", "-z", "--branch", "--no-renames",
+            "--no-ahead-behind", "--ignore-submodules=none", "--untracked-files=all",
+        ],
+        5_000u64,
+    ) {
+        .Ok(res) if res.ok => res,
+        _ => return .None,
+    }
+    let raw = r.stdout.view_of()
+    if raw.len() == 0u64 || raw[raw.len() - 1u64] != 0u8 {
+        return .None
+    }
+    let i: u64 = 0
+    let branch_ok = false
+    let head_sha = ""
+    let changes: Vec<str> = []
+    let expected_head_line = "# branch.head $expected_branch"
+    while i < raw.len() {
+        let end = i
+        while end < raw.len() && raw[end] != 0u8 { end += 1 }
+        if end > i {
+            let b = std.bytes.Bytes.with_capacity(end - i)
+            for k in i..end { b.push_byte(raw[k]) }
+            let rec = b.into_str_lossy()
+            if host_starts_with(rec, "# ") {
+                if rec == expected_head_line {
+                    branch_ok = true
+                } else if host_starts_with(rec, "# branch.oid ") {
+                    let cand = host_str_slice(rec, 13, rec.len())
+                    if dws_is_oid_hex(cand) { head_sha = cand }
+                }
+            } else {
+                changes.push(rec)
+            }
+        }
+        i = end + 1
+    }
+    if !branch_ok || head_sha.is_empty() {
+        return .None
+    }
+    if changes.is_empty() {
+        return .Some((head_sha, "clean"))
+    }
+    if changes.len() > 1000u64 {
+        return .None
+    }
+    let remaining: u64 = 67_108_864u64
+    let digest_buf = std.bytes.Bytes.with_capacity(512)
+    for ci in 0..changes.len() {
+        let rec = changes[ci]
+        digest_buf.push_str(rec)
+        digest_buf.push_byte(0u8)
+        let .Some((rel_p, deleted_in_wt)) = dws_extract_porcelain_v2_path(rec) else {
+            return .None
+        }
+        if !domain_workspace_valid_rel_path(rel_p) {
+            return .None
+        }
+        if deleted_in_wt {
+            continue
+        }
+        match dws_resolve_confined(path, rel_p) {
+            .File { full_path, len: flen, .. } => {
+                if flen > remaining { return .None }
+                let fraw = match try std.sys.Fs.read(full_path) {
+                    .Ok(bytes) => bytes,
+                    .Err(_) => return .None,
+                }
+                if fraw.len() > remaining { return .None }
+                remaining -= fraw.len()
+                digest_buf.push_u64(fraw.len())
+                digest_buf.push_byte(0u8)
+                digest_buf.push_bytes(fraw.view_of())
+            },
+            _ => return .None,
+        }
+    }
+    .Some((head_sha, host_sha256_hex(digest_buf.view_of())))
+}
+
 priv fn dws_read_worktree_digest(path: str) -> (str, bool) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     match try ws_git_run(
         path,
@@ -406,6 +565,55 @@ priv fn dws_parse_pr_rows_json(
     }
 }
 
+priv fn dws_push_pr_check(mut checks: Vec<DwsPrCheck>, el: std.json.Cursor, nm: str, st: str) {
+    let raw_u: Option<str> = match acp_json_opt_str(el, "detailsUrl") {
+        .Some(v) => .Some(v),
+        .None => acp_json_opt_str(el, "targetUrl"),
+    }
+    let u_opt: Option<str> = match raw_u {
+        .Some(u) if dws_is_safe_http_url(u) => .Some(u),
+        _ => .None,
+    }
+    let comp_at: Option<str> = match acp_json_opt_str(el, "completedAt") {
+        .Some(v) => .Some(v),
+        .None => acp_json_opt_str(el, "createdAt"),
+    }
+    checks.push(DwsPrCheck {
+        name: host_utf8_prefix(nm, 512u64),
+        state: st.clone(),
+        url: u_opt,
+        started_at: acp_json_opt_str(el, "startedAt"),
+        completed_at: comp_at,
+    })
+}
+
+priv fn dws_parse_check_entry_state(el: std.json.Cursor) -> Option<str> {
+    // StatusContext uses `state`; CheckRun uses `status` + `conclusion` (where running checks
+    // emit `"conclusion": ""` with `"status": "IN_PROGRESS"`). Fall back to `status` whenever
+    // `state`/`conclusion` yields `.None` or a CheckRun has not completed.
+    if acp_json_opt_str(el, "state") is .Some(st_v) {
+        if dws_parse_check_state(st_v) is .Some(parsed) {
+            return .Some(parsed)
+        }
+    }
+    let status_opt = acp_json_opt_str(el, "status")
+    let status_completed = match status_opt {
+        .None => true,
+        .Some(sv) => sv.is_empty() || sv == "COMPLETED",
+    }
+    if status_completed {
+        if acp_json_opt_str(el, "conclusion") is .Some(cv) {
+            if dws_parse_check_state(cv) is .Some(parsed) {
+                return .Some(parsed)
+            }
+        }
+    }
+    match status_opt {
+        .Some(sv) => dws_parse_check_state(sv),
+        .None => .None,
+    }
+}
+
 priv fn dws_parse_pr_details_json(
     raw: str,
     lab: bool,
@@ -437,55 +645,55 @@ priv fn dws_parse_pr_details_json(
     if !lab {
         if acp_json_opt_field(doc, "statusCheckRollup") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
             let iter = arr
-            let idx: u64 = 0
+            let total: u64 = 0
             loop {
                 let .Some(el) = acp_json_next_elem(mut iter) else { break }
-                if idx >= 100u64 { checks_trunc = true; break }
-                idx += 1
+                if total >= 100u64 { checks_trunc = true; break }
+                total += 1
                 if acp_json_kind_or_null(el) != .Object { continue }
                 let nm = (acp_json_opt_str(el, "name") ?? (acp_json_opt_str(el, "context") ?? "")).trim()
                 if nm.is_empty() { continue }
-                let st_raw = acp_json_opt_str(el, "state") ?? (acp_json_opt_str(el, "conclusion") ?? (acp_json_opt_str(el, "status") ?? ""))
-                let .Some(st) = dws_parse_check_state(st_raw) else { continue }
+                let .Some(st) = dws_parse_check_entry_state(el) else { continue }
                 if st == "failed" { ci_failed = true }
                 if st != "passed" { all_passed = false }
-                let raw_u: Option<str> = match acp_json_opt_str(el, "detailsUrl") {
-                    .Some(v) => .Some(v),
-                    .None => acp_json_opt_str(el, "targetUrl"),
-                }
-                let u_opt: Option<str> = match raw_u {
-                    .Some(u) if dws_is_safe_http_url(u) => .Some(u),
-                    _ => .None,
-                }
-                let comp_at: Option<str> = match acp_json_opt_str(el, "completedAt") {
-                    .Some(v) => .Some(v),
-                    .None => acp_json_opt_str(el, "createdAt"),
-                }
-                checks.push(DwsPrCheck {
-                    name: if nm.len() > 512u64 { host_str_slice(nm, 0, 512u64) } else { nm },
-                    state: st,
-                    url: u_opt,
-                    started_at: acp_json_opt_str(el, "startedAt"),
-                    completed_at: comp_at,
-                })
+                dws_push_pr_check(mut checks, el, nm, st)
+            }
+            if total >= 100u64 || total != checks.len() {
+                checks_trunc = true
+                all_passed = false
             }
         }
-    } else if acp_json_opt_field(doc, "head_pipeline") is .Some(hp) && acp_json_kind_or_null(hp) == .Object {
-        if acp_json_opt_str(hp, "status") is .Some(st_raw) {
-            if dws_parse_check_state(st_raw) is .Some(st) {
-                if st == "failed" { ci_failed = true }
-                if st != "passed" { all_passed = false }
-                let u_opt: Option<str> = match acp_json_opt_str(hp, "web_url") {
-                    .Some(u) if dws_is_safe_http_url(u) => .Some(u),
-                    _ => .None,
+    } else {
+        let pipe_opt: Option<std.json.Cursor> = match acp_json_opt_field(doc, "head_pipeline") {
+            .Some(hp) if acp_json_kind_or_null(hp) == .Object => .Some(hp),
+            _ => match acp_json_opt_field(doc, "pipeline") {
+                .Some(p) if acp_json_kind_or_null(p) == .Object => .Some(p),
+                _ => .None,
+            },
+        }
+        if pipe_opt is .Some(hp) {
+            if acp_json_opt_str(hp, "status") is .Some(st_raw) {
+                match dws_parse_check_state(st_raw) {
+                    .Some(st) => {
+                        if st == "failed" { ci_failed = true }
+                        if st != "passed" { all_passed = false }
+                        let u_opt: Option<str> = match acp_json_opt_str(hp, "web_url") {
+                            .Some(u) if dws_is_safe_http_url(u) => .Some(u),
+                            _ => .None,
+                        }
+                        checks.push(DwsPrCheck {
+                            name: "GitLab CI",
+                            state: st,
+                            url: u_opt,
+                            started_at: acp_json_opt_str(hp, "started_at"),
+                            completed_at: acp_json_opt_str(hp, "finished_at"),
+                        })
+                    },
+                    .None => {
+                        checks_trunc = true
+                        all_passed = false
+                    },
                 }
-                checks.push(DwsPrCheck {
-                    name: "GitLab CI",
-                    state: st,
-                    url: u_opt,
-                    started_at: acp_json_opt_str(hp, "started_at"),
-                    completed_at: acp_json_opt_str(hp, "finished_at"),
-                })
             }
         }
     }
@@ -497,8 +705,17 @@ priv fn dws_parse_pr_details_json(
     if !lab { dws_collect_pr_comments(doc, "reviews", mut comments, mut comments_trunc) }
 
     let ci_passed = view.state == "open" && !checks_trunc && !checks.is_empty() && all_passed && !ci_failed
-    let review_ok = (acp_json_opt_str(doc, "reviewDecision") ?? "") == "APPROVED"
-    let merge_ready = ci_passed && merge_state == "mergeable" && review_ok
+    // Fail-closed mergeReady: requires explicit merge-queue/auto-merge/review/CLEAN signals (hosted-review-delivery.ts).
+    let merge_queue_off = acp_json_opt_bool(doc, "isInMergeQueue") == .Some(false)
+        && acp_json_opt_bool(doc, "isMergeQueueEnabled") == .Some(false)
+    let auto_merge_off = match ext_field(doc, "autoMergeRequest") {
+        .Some(am) => acp_json_kind_or_null(am) == .Null,
+        .None => false,
+    }
+    let review_ok = acp_json_opt_str(doc, "reviewDecision") == .Some("APPROVED")
+    let clean_mergeable = acp_json_opt_str(doc, "mergeable") == .Some("MERGEABLE")
+        && acp_json_opt_str(doc, "mergeStateStatus") == .Some("CLEAN")
+    let merge_ready = !lab && ci_passed && merge_queue_off && auto_merge_off && review_ok && clean_mergeable
 
     .Some(DwsPrDetails {
         view: view.clone(),
@@ -513,10 +730,314 @@ priv fn dws_parse_pr_details_json(
         ci_failed,
         ci_passed,
         merge_ready,
-        remote_sha: head_sha,
+        remote_sha: .None,
         default_branch: .None,
         live_provider: true,
     })
+}
+
+// ============================================================================
+// Single-Query GitHub GraphQL Delivery Observation (`hosted-review-delivery.ts`)
+// ============================================================================
+
+priv const DWS_GITHUB_DELIVERY_GRAPHQL: str = r"query Delivery($owner:String!, $name:String!, $branch:String!, $ref:String!) { repository(owner:$owner, name:$name) { url viewerPermission isArchived defaultBranchRef { name } ref(qualifiedName:$ref) { ...Tip } open: pullRequests(headRefName:$branch, states:[OPEN], first:1) { totalCount nodes { ...Identity baseRef { ...Tip } isInMergeQueue isMergeQueueEnabled autoMergeRequest { enabledAt } mergeable mergeStateStatus reviewDecision commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:100) { totalCount nodes { kind: __typename ... on CheckRun { name status conclusion detailsUrl startedAt completedAt } ... on StatusContext { context state targetUrl createdAt } } } } } } } } } past: pullRequests(headRefName:$branch, states:[CLOSED,MERGED], first:1, orderBy:{field:CREATED_AT, direction:DESC}) { nodes { ...Identity } } } } fragment Tip on Ref { prefix name target { kind: __typename oid } } fragment Identity on PullRequest { number url title state isDraft headRefName isCrossRepository headRefOid baseRefName }"
+
+priv struct DwsGithubDeliveryData {
+    repo: str
+    default_branch: str
+    remote_sha: Option<str>
+    details: Option<DwsPrDetails>
+}
+
+priv fn dws_graphql_tip_oid(ref_cur: std.json.Cursor, expected_branch: str) -> Option<str> {
+    if acp_json_kind_or_null(ref_cur) != .Object { return .None }
+    if acp_json_opt_str(ref_cur, "name") != .Some(expected_branch.clone()) { return .None }
+    if acp_json_opt_str(ref_cur, "prefix") != .Some("refs/heads/") { return .None }
+    let .Some(target) = acp_json_opt_field(ref_cur, "target") else { return .None }
+    if acp_json_kind_or_null(target) != .Object { return .None }
+    if acp_json_opt_str(target, "kind") != .Some("Commit") { return .None }
+    let .Some(oid) = acp_json_opt_str(target, "oid") else { return .None }
+    if !dws_is_oid_hex(oid) { return .None }
+    .Some(oid)
+}
+
+priv fn dws_graphql_check_has_result(el: std.json.Cursor, want: str) -> bool {
+    let kind = acp_json_opt_str(el, "kind") ?? ""
+    if kind == "CheckRun" {
+        return acp_json_opt_str(el, "status") == .Some("COMPLETED")
+            && acp_json_opt_str(el, "conclusion") == .Some(want.clone())
+    }
+    if kind == "StatusContext" {
+        return acp_json_opt_str(el, "state") == .Some(want.clone())
+    }
+    false
+}
+
+priv fn dws_is_valid_github_repo_url(url: str) -> bool {
+    if !host_starts_with(url, "https://github.com/") { return false }
+    let rest = host_str_slice(url, 19u64, url.len())
+    let .Some(sp) = host_str_find_byte(rest, '/', 0) else { return false }
+    if sp == 0u64 || sp + 1 >= rest.len() { return false }
+    if host_str_find_byte(rest, '/', sp + 1).is_some() { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        let ok = b == '/' || b == '-' || b == '_' || b == '.'
+            || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn dws_parse_github_delivery_graphql(raw: str, branch: str) -> Option<DwsGithubDeliveryData> {
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    if acp_json_opt_field(doc, "errors") is .Some(ef) && acp_json_kind_or_null(ef) != .Null {
+        return .None
+    }
+    let .Some(data) = acp_json_opt_field(doc, "data") else { return .None }
+    if acp_json_kind_or_null(data) != .Object { return .None }
+    let .Some(info) = acp_json_opt_field(data, "repository") else { return .None }
+    if acp_json_kind_or_null(info) != .Object { return .None }
+
+    if acp_json_opt_bool(info, "isArchived") != .Some(false) { return .None }
+    let perm = acp_json_opt_str(info, "viewerPermission") ?? ""
+    if perm != "ADMIN" && perm != "WRITE" && perm != "MAINTAIN" { return .None }
+    let repo_url = acp_json_opt_str(info, "url") ?? ""
+    if !dws_is_valid_github_repo_url(repo_url) { return .None }
+    let .Some(def_ref) = acp_json_opt_field(info, "defaultBranchRef") else { return .None }
+    if acp_json_kind_or_null(def_ref) != .Object { return .None }
+    let def_branch = acp_json_opt_str(def_ref, "name") ?? ""
+    if !ws_is_valid_branch_ref(def_branch) { return .None }
+    let repo = host_ascii_lower(host_str_slice(repo_url, 8u64, repo_url.len()))
+
+    let .Some(ref_f) = ext_field(info, "ref") else { return .None }
+    let remote_sha: Option<str> = if acp_json_kind_or_null(ref_f) == .Null {
+        .None
+    } else {
+        match dws_graphql_tip_oid(ref_f, branch) {
+            .Some(oid) => .Some(oid),
+            .None => return .None,
+        }
+    }
+
+    let .Some(open_f) = acp_json_opt_field(info, "open") else { return .None }
+    if acp_json_kind_or_null(open_f) != .Object { return .None }
+    let .Some(open_total) = acp_json_opt_i64(open_f, "totalCount") else { return .None }
+    let .Some(open_nodes_f) = acp_json_opt_field(open_f, "nodes") else { return .None }
+    if acp_json_kind_or_null(open_nodes_f) != .Array { return .None }
+    let open_nodes: Vec<std.json.Cursor> = []
+    let oit = open_nodes_f
+    loop {
+        let .Some(el) = acp_json_next_elem(mut oit) else { break }
+        open_nodes.push(el)
+    }
+    if open_total != open_nodes.len().to_i64() || open_nodes.len() > 1u64 { return .None }
+
+    let .Some(past_f) = acp_json_opt_field(info, "past") else { return .None }
+    if acp_json_kind_or_null(past_f) != .Object { return .None }
+    let .Some(past_nodes_f) = acp_json_opt_field(past_f, "nodes") else { return .None }
+    if acp_json_kind_or_null(past_nodes_f) != .Array { return .None }
+    let past_nodes: Vec<std.json.Cursor> = []
+    let pit = past_nodes_f
+    loop {
+        let .Some(el) = acp_json_next_elem(mut pit) else { break }
+        past_nodes.push(el)
+    }
+    if past_nodes.len() > 1u64 { return .None }
+
+    let active = open_nodes.len() == 1u64
+    let has_row = active || past_nodes.len() == 1u64
+    if !has_row {
+        return .Some(DwsGithubDeliveryData {
+            repo,
+            default_branch: def_branch,
+            remote_sha,
+            details: .None,
+        })
+    }
+
+    let row = if active { open_nodes[0] } else { past_nodes[0] }
+    if acp_json_kind_or_null(row) != .Object { return .None }
+    let num = acp_json_opt_i64(row, "number") ?? 0i64
+    let pr_url = acp_json_opt_str(row, "url") ?? ""
+    if num <= 0i64 || host_ascii_lower(pr_url) != "https://$repo/pull/$num" { return .None }
+    if acp_json_opt_str(row, "headRefName") != .Some(branch.clone()) { return .None }
+    if acp_json_opt_bool(row, "isCrossRepository") != .Some(false) { return .None }
+    let .Some(is_draft) = acp_json_opt_bool(row, "isDraft") else { return .None }
+    let .Some(head_oid) = acp_json_opt_str(row, "headRefOid") else { return .None }
+    if !dws_is_oid_hex(head_oid) { return .None }
+    let .Some(base_branch) = acp_json_opt_str(row, "baseRefName") else { return .None }
+    if !ws_is_valid_branch_ref(base_branch) { return .None }
+    let raw_st = acp_json_opt_str(row, "state") ?? ""
+    let title_opt: Option<str> = match acp_json_opt_str(row, "title") {
+        .Some(t) if !t.trim().is_empty() => .Some(t.trim()),
+        _ => .None,
+    }
+    let view_state: str = if raw_st == "OPEN" {
+        if is_draft { "draft" } else { "open" }
+    } else if raw_st == "MERGED" {
+        "merged"
+    } else if raw_st == "CLOSED" {
+        "closed"
+    } else {
+        return .None
+    }
+    let view = DwsPrView {
+        number: num,
+        url: pr_url,
+        state: view_state.clone(),
+        title: title_opt,
+        repo: repo.clone(),
+    }
+
+    if !active {
+        if view_state != "merged" && view_state != "closed" { return .None }
+        return .Some(DwsGithubDeliveryData {
+            repo,
+            default_branch: def_branch.clone(),
+            remote_sha: remote_sha.clone(),
+            details: .Some(DwsPrDetails {
+                view,
+                base_branch: .Some(base_branch),
+                base_sha: .None,
+                head_sha: .Some(head_oid),
+                merge_state: "unknown",
+                checks: [],
+                comments: [],
+                checks_truncated: false,
+                comments_truncated: false,
+                ci_failed: false,
+                ci_passed: false,
+                merge_ready: false,
+                remote_sha,
+                default_branch: .Some(def_branch),
+                live_provider: true,
+            }),
+        })
+    }
+
+    // Active OPEN PR: validate live baseRef tip (PM 021), remoteSha agreement, commit oid, and rollup!
+    if raw_st != "OPEN" { return .None }
+    if remote_sha != .Some(head_oid.clone()) { return .None }
+    let .Some(base_ref_f) = acp_json_opt_field(row, "baseRef") else { return .None }
+    let .Some(base_sha) = dws_graphql_tip_oid(base_ref_f, base_branch) else { return .None }
+
+    let .Some(commits_f) = acp_json_opt_field(row, "commits") else { return .None }
+    let .Some(cnodes_f) = acp_json_opt_field(commits_f, "nodes") else { return .None }
+    if acp_json_kind_or_null(cnodes_f) != .Array { return .None }
+    let cnodes: Vec<std.json.Cursor> = []
+    let cit = cnodes_f
+    loop {
+        let .Some(el) = acp_json_next_elem(mut cit) else { break }
+        cnodes.push(el)
+    }
+    if cnodes.len() != 1u64 { return .None }
+    let .Some(commit_f) = acp_json_opt_field(cnodes[0], "commit") else { return .None }
+    if acp_json_opt_str(commit_f, "oid") != remote_sha { return .None }
+
+    let checks: Vec<DwsPrCheck> = []
+    let checks_trunc = false
+    let rollup_state = ""
+    let all_strict_success = true
+    let any_strict_failure = false
+
+    if acp_json_opt_field(commit_f, "statusCheckRollup") is .Some(rollup_f) && acp_json_kind_or_null(rollup_f) == .Object {
+        rollup_state = acp_json_opt_str(rollup_f, "state") ?? ""
+        if acp_json_opt_field(rollup_f, "contexts") is .Some(ctxs_f) && acp_json_kind_or_null(ctxs_f) == .Object {
+            let ctx_total = acp_json_opt_i64(ctxs_f, "totalCount") ?? -1i64
+            let raw_count: u64 = 0
+            if acp_json_opt_field(ctxs_f, "nodes") is .Some(narr) && acp_json_kind_or_null(narr) == .Array {
+                let nit = narr
+                loop {
+                    let .Some(el) = acp_json_next_elem(mut nit) else { break }
+                    if raw_count >= 100u64 { checks_trunc = true; break }
+                    raw_count += 1
+                    if acp_json_kind_or_null(el) != .Object { continue }
+                    let nm = (acp_json_opt_str(el, "name") ?? (acp_json_opt_str(el, "context") ?? "")).trim()
+                    if nm.is_empty() { continue }
+                    let .Some(st) = dws_parse_check_entry_state(el) else { continue }
+                    if !dws_graphql_check_has_result(el, "SUCCESS") { all_strict_success = false }
+                    if dws_graphql_check_has_result(el, "FAILURE") { any_strict_failure = true }
+                    dws_push_pr_check(mut checks, el, nm, st)
+                }
+            }
+            if raw_count >= 100u64 || raw_count != checks.len() || ctx_total != checks.len().to_i64() {
+                checks_trunc = true
+                all_strict_success = false
+            }
+        }
+    }
+
+    let complete = view_state == "open" && !checks_trunc && !checks.is_empty()
+    let ci_passed = complete && rollup_state == "SUCCESS" && all_strict_success
+    let ci_failed = complete && any_strict_failure
+    let auto_merge_null = match ext_field(row, "autoMergeRequest") {
+        .Some(am) => acp_json_kind_or_null(am) == .Null,
+        .None => false,
+    }
+    let merge_ready = ci_passed
+        && acp_json_opt_bool(row, "isInMergeQueue") == .Some(false)
+        && acp_json_opt_bool(row, "isMergeQueueEnabled") == .Some(false)
+        && auto_merge_null
+        && acp_json_opt_str(row, "reviewDecision") == .Some("APPROVED")
+        && acp_json_opt_str(row, "mergeable") == .Some("MERGEABLE")
+        && acp_json_opt_str(row, "mergeStateStatus") == .Some("CLEAN")
+
+    .Some(DwsGithubDeliveryData {
+        repo,
+        default_branch: def_branch.clone(),
+        remote_sha: remote_sha.clone(),
+        details: .Some(DwsPrDetails {
+            view,
+            base_branch: .Some(base_branch),
+            base_sha: .Some(base_sha),
+            head_sha: .Some(head_oid),
+            merge_state: dws_parse_merge_state(row, false),
+            checks,
+            comments: [],
+            checks_truncated: checks_trunc,
+            comments_truncated: false,
+            ci_failed,
+            ci_passed,
+            merge_ready,
+            remote_sha,
+            default_branch: .Some(def_branch),
+            live_provider: true,
+        }),
+    })
+}
+
+priv fn dws_live_cli_read_delivery_github(
+    root: str,
+    repo_host_path: str,
+    branch: str,
+) -> Option<DwsGithubDeliveryData> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !host_starts_with(host_ascii_lower(repo_host_path), "github.com/") {
+        return .None
+    }
+    let rest = host_str_slice(repo_host_path, 11u64, repo_host_path.len())
+    let .Some(sp) = host_str_find_byte(rest, '/', 0) else { return .None }
+    if sp == 0u64 || sp + 1 >= rest.len() || host_str_find_byte(rest, '/', sp + 1).is_some() {
+        return .None
+    }
+    let owner = host_str_slice(rest, 0, sp)
+    let name = host_str_slice(rest, sp + 1, rest.len())
+    let args: Vec<str> = [
+        "api", "graphql", "--hostname", "github.com",
+        "-f", "query=$DWS_GITHUB_DELIVERY_GRAPHQL",
+        "-f", "owner=$owner",
+        "-f", "name=$name",
+        "-f", "branch=$branch",
+        "-f", "ref=refs/heads/$branch",
+    ]
+    match try ws_cmd_run(host_find_in_path("gh", .None) ?? "gh", .Some(root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 524_288u64) {
+        .Ok(r) if r.ok => dws_parse_github_delivery_graphql(r.stdout.into_str_lossy(), branch),
+        _ => .None,
+    }
 }
 
 priv fn dws_collect_pr_comments(
@@ -536,7 +1057,7 @@ priv fn dws_collect_pr_comments(
             if comments.len() >= 30u64 { comments_trunc = true; break }
             let clipped = if body.len() > 2000u64 {
                 comments_trunc = true
-                "${host_str_slice(body, 0, dws_utf8_floor_str(body, 0, 1999u64))}…"
+                "${host_utf8_prefix(body, 1999u64)}…"
             } else { body }
             let author = match acp_json_opt_field(el, "author") {
                 .Some(af) => acp_json_opt_str(af, "login") ?? (acp_json_opt_str(af, "username") ?? ""),
@@ -554,7 +1075,7 @@ priv fn dws_collect_pr_comments(
                 },
             }
             comments.push(DwsPrComment {
-                author: if author.len() > 128u64 { host_str_slice(author, 0, 128u64) } else { author },
+                author: host_utf8_prefix(author, 128u64),
                 body: clipped,
                 created_at: created_opt,
                 url: u_opt,
@@ -580,7 +1101,7 @@ priv struct DwsPrLookupTarget {
 
 priv fn dws_live_cli_lookup_pr(
     t: DwsPrLookupTarget,
-) -> Option<DwsPrView> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> Option<DwsPrView> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let repo_short = match host_str_find_byte(t.repo_host_path, '/', 0) {
         .Some(sp) => host_str_slice(t.repo_host_path, sp + 1, t.repo_host_path.len()),
         .None => t.repo_host_path.clone(),
@@ -590,17 +1111,18 @@ priv fn dws_live_cli_lookup_pr(
             "mr", "list", "--source-branch=${t.branch}", "--all", "--per-page", "5",
             "-F", "json", "--repo", "https://${t.repo_host_path}",
         ]
-        return match try ws_cmd_run("glab", .Some(t.root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
+        return match try ws_cmd_run(host_find_in_path("glab", .None) ?? "glab", .Some(t.root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
             .Ok(r) if r.ok => dws_parse_pr_rows_json(r.stdout.into_str_lossy(), true, .Some(t.branch.clone()), t.include_closed, repo_short),
             _ => .None,
         }
     }
+    let gh_bin = host_find_in_path("gh", .None) ?? "gh"
     let args: Vec<str> = [
         "pr", "list", "--head=${t.branch}", "--state", "all", "--limit", "5",
         "--json", "number,url,state,isDraft,title,isCrossRepository,headRefName",
         "--repo", t.repo_host_path.clone(),
     ]
-    match try ws_cmd_run("gh", .Some(t.root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
+    match try ws_cmd_run(gh_bin, .Some(t.root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
         .Ok(r) if r.ok => {
             let raw = r.stdout.into_str_lossy()
             let hit = dws_parse_pr_rows_json(raw, false, .Some(t.branch.clone()), t.include_closed, repo_short)
@@ -608,7 +1130,7 @@ priv fn dws_live_cli_lookup_pr(
                 // PM 002: Verify GitHub rename/transfer redirect canonical repo URL when candidate URL differs from remote.
                 let expected_pfx = "https://${host_ascii_lower(t.repo_host_path)}/pull/"
                 if !host_starts_with(host_ascii_lower(pr.url), expected_pfx) {
-                    if (try ws_cmd_run("gh", .Some(t.root.clone()), ["repo", "view", t.repo_host_path.clone(), "--json", "url"], [], DWS_PR_CLI_TIMEOUT_MS, 16_384u64)) is .Ok(rv) && rv.ok {
+                    if (try ws_cmd_run(gh_bin, .Some(t.root.clone()), ["repo", "view", t.repo_host_path.clone(), "--json", "url"], [], DWS_PR_CLI_TIMEOUT_MS, 16_384u64)) is .Ok(rv) && rv.ok {
                         let rvb = host_str_bytes(rv.stdout.into_str_lossy())
                         let rvc = std.json.Cursor.new(rvb.view_of())
                         if host_json_parse_object(mut rvc) is .Ok(rvd) {
@@ -634,12 +1156,12 @@ priv fn dws_live_cli_view_pr_details(
     repo_host_path: str,
     provider: str,
     pr: DwsPrView,
-) -> Option<DwsPrDetails> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> Option<DwsPrDetails> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if provider == "gitlab" {
         let args: Vec<str> = [
             "mr", "view", "${pr.number}", "--comments", "-F", "json", "--repo", "https://$repo_host_path",
         ]
-        return match try ws_cmd_run("glab", .Some(root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
+        return match try ws_cmd_run(host_find_in_path("glab", .None) ?? "glab", .Some(root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
             .Ok(r) if r.ok => dws_parse_pr_details_json(r.stdout.into_str_lossy(), true, pr),
             _ => .None,
         }
@@ -648,7 +1170,7 @@ priv fn dws_live_cli_view_pr_details(
         "pr", "view", "${pr.number}", "--repo", repo_host_path.clone(),
         "--json", "number,url,title,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews",
     ]
-    match try ws_cmd_run("gh", .Some(root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
+    match try ws_cmd_run(host_find_in_path("gh", .None) ?? "gh", .Some(root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
         .Ok(r) if r.ok => dws_parse_pr_details_json(r.stdout.into_str_lossy(), false, pr),
         _ => .None,
     }
@@ -702,24 +1224,6 @@ priv fn dws_lookup_pr_for_workspace(
                     repo: match repo_opt { .Some(r) => r.clone(), .None => "" },
                 })
             }
-        }
-    }
-    if repo_opt is .Some(repo) && !repo.is_empty() {
-        let rs = db.prepare(
-            "SELECT number, url, state, title, repo FROM open_pull_request
-             WHERE lower(repo) = lower(?1) AND upper(state) = 'OPEN'
-             ORDER BY checked_at DESC LIMIT 1;",
-        )?
-        defer rs.finalize_quiet()
-        rs.bind_text(1, repo)?
-        if rs.step()? is .Row {
-            return .Some(DwsPrView {
-                number: rs.column_i64(0),
-                url: rs.column_text(1)?,
-                state: dws_normalize_pr_state(rs.column_text(2)?),
-                title: rs.column_text_opt(3)?,
-                repo: rs.column_text(4)?,
-            })
         }
     }
     .None
@@ -810,7 +1314,24 @@ priv fn dws_handle_pull_request(
         }
     }
 
-    let cache_key = "${where.machine_id}\x00${where.path}\x00${branch_opt ?? ""}\x00${linked_url_opt ?? ""}"
+    // Resolve HEAD branch BEFORE computing cache_key so switching branches never hits a stale PR badge (PM 014).
+    let resolved_branch_opt: Option<str> = match branch_opt {
+        .Some(b) if !b.trim().is_empty() => .Some(b.trim()),
+        _ => if linked_url_opt.is_none() && where.is_git {
+            if where.local {
+                dws_read_git_head_branch(where.path)
+            } else {
+                match dws_remote_git_run(db, rt, where, ["symbolic-ref", "--short", "-q", "HEAD"]) {
+                    .Ok((true, out, _)) if !out.trim().is_empty() => .Some(out.trim()),
+                    _ => .None,
+                }
+            }
+        } else {
+            .None
+        },
+    }
+
+    let cache_key = "${where.machine_id}\x00${where.path}\x00${resolved_branch_opt ?? ""}\x00${linked_url_opt ?? ""}"
     if !refresh {
         if dws_pr_cache_get(db, cache_key, now_ms) is .Some(cached_json) {
             return .Ok { result_json: cached_json, events: [] }
@@ -824,7 +1345,7 @@ priv fn dws_handle_pull_request(
         pw.field_str("scope", where.scope)
         if where.remote_name is .Some(rn) && !rn.is_empty() { pw.field_str("remoteName", rn) }
         if dws_canonical_key_for_where(db, where) is .Some(ck) && !ck.is_empty() { pw.field_str("canonicalKey", ck) }
-        if branch_opt is .Some(b) && !b.trim().is_empty() { pw.field_str("branch", b.trim()) }
+        if resolved_branch_opt is .Some(b) && !b.is_empty() { pw.field_str("branch", b) }
         if linked_url_opt is .Some(lu) { pw.field_str("linkedUrl", lu) }
         pw.end_object()
         let out_json = match ssh_remote_machine_rpc(db, rt, where.machine_id, "workspace.pullRequest", pw.finish(), 15_000u64, .Some("workspace.pullRequest")) {
@@ -839,7 +1360,8 @@ priv fn dws_handle_pull_request(
         let pr_opt: Option<DwsPrView> = .None
         if dws_parse_review_link(linked_url) is .Some((host, hrepo, num, lab, canon_url)) {
             if host == "github.com" || host == "gitlab.com" {
-                let cmd = if lab { "glab" } else { "gh" }
+                let prog = if lab { "glab" } else { "gh" }
+                let cmd = host_find_in_path(prog, .None) ?? prog
                 let args: Vec<str> = if lab {
                     ["mr", "view", "$num", "-F", "json", "--repo", "https://$hrepo"]
                 } else {
@@ -882,10 +1404,7 @@ priv fn dws_handle_pull_request(
     let remote_name = where.remote_name ?? "origin"
     let remote_url_opt = dws_read_git_remote_url(where.path, remote_name)
     let repo_short_opt: Option<str> = match remote_url_opt { .Some(u) => dws_extract_repo_from_remote(u), .None => .None }
-    let target_branch_opt: Option<str> = match branch_opt {
-        .Some(b) if !b.trim().is_empty() => .Some(b.trim()),
-        _ => dws_read_git_head_branch(where.path),
-    }
+    let target_branch_opt = resolved_branch_opt
 
     let pr_opt: Option<DwsPrView> = .None
     if remote_url_opt is .Some(rurl) && target_branch_opt is .Some(tb) {
@@ -1009,12 +1528,14 @@ priv fn dws_handle_pull_request_details(
     if !dws_is_safe_git_ref_arg(branch) {
         return .Err { message: "taskWorkspace.pullRequestDetails requires a valid branch", problem_code: .Some("bad_args") }
     }
+    let want_delivery = acp_json_opt_bool(doc, "delivery") ?? false
     if !where.local {
         let pw = std.json.Writer.with_capacity(256)
         pw.begin_object()
         pw.field_str("root", where.path)
         pw.field_str("scope", where.scope)
         pw.field_str("branch", branch)
+        if want_delivery { pw.field_bool("delivery", true) }
         if where.remote_name is .Some(rn) && !rn.is_empty() { pw.field_str("remoteName", rn) }
         if dws_canonical_key_for_where(db, where) is .Some(ck) && !ck.is_empty() { pw.field_str("canonicalKey", ck) }
         pw.end_object()
@@ -1035,18 +1556,27 @@ priv fn dws_handle_pull_request_details(
     let remote_url_opt = dws_read_git_remote_url(where.path, remote_name)
     let repo_short_opt: Option<str> = match remote_url_opt { .Some(u) => dws_extract_repo_from_remote(u), .None => .None }
     let det_opt: Option<DwsPrDetails> = .None
+    let gql_opt: Option<DwsGithubDeliveryData> = .None
 
     if remote_url_opt is .Some(rurl) {
         if domain_workspace_review_repo(rurl) is .Some(hrepo) {
             let prov = domain_workspace_detect_pr_provider(rurl)
-            if dws_live_cli_lookup_pr(DwsPrLookupTarget {
-                root: where.path.clone(),
-                repo_host_path: hrepo.clone(),
-                provider: prov.clone(),
-                branch: branch.clone(),
-                include_closed: true,
-            }) is .Some(live_pr) {
-                det_opt = dws_live_cli_view_pr_details(where.path, hrepo, prov, live_pr)
+            if want_delivery && prov == "github" {
+                gql_opt = dws_live_cli_read_delivery_github(where.path, hrepo, branch)
+                if gql_opt is .Some(gd) {
+                    det_opt = gd.details.clone()
+                }
+            }
+            if gql_opt.is_none() {
+                if dws_live_cli_lookup_pr(DwsPrLookupTarget {
+                    root: where.path.clone(),
+                    repo_host_path: hrepo.clone(),
+                    provider: prov.clone(),
+                    branch: branch.clone(),
+                    include_closed: true,
+                }) is .Some(live_pr) {
+                    det_opt = dws_live_cli_view_pr_details(where.path, hrepo, prov, live_pr)
+                }
             }
         }
     }
@@ -1054,6 +1584,31 @@ priv fn dws_handle_pull_request_details(
     match dws_read_git_head_branch(where.path) {
         .Some(cb) if cb == branch => (),
         _ => return .Ok { result_json: "{\"details\":null,\"error\":\"branch_changed\"}", events: [] },
+    }
+
+    if want_delivery {
+        if gql_opt is .Some(gd) && det_opt.is_none() {
+            let .Some((head_sha, wt_digest)) = dws_read_delivery_worktree(where.path, branch) else {
+                return .Ok { result_json: "{\"details\":null,\"error\":\"branch_changed\"}", events: [] }
+            }
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_null("details")
+            w.key("delivery")
+            w.begin_object()
+            w.field_str("worktree", wt_digest)
+            w.field_str("repo", gd.repo)
+            w.field_str("remoteName", remote_name)
+            w.field_str("headSha", head_sha)
+            host_json_write_opt_str(mut w, "remoteSha", gd.remote_sha)
+            w.field_str("defaultBranch", gd.default_branch)
+            w.field_bool("mergeReady", false)
+            w.field_bool("ciFailed", false)
+            w.field_bool("ciPassed", false)
+            w.end_object()
+            w.end_object()
+            return .Ok { result_json: w.finish(), events: [] }
+        }
     }
 
     if det_opt.is_none() {
@@ -1080,9 +1635,18 @@ priv fn dws_handle_pull_request_details(
     let .Some(det) = det_opt else {
         return .Ok { result_json: "{\"details\":null,\"error\":\"unavailable\"}", events: [] }
     }
-    let head_sha = dws_read_git_head_sha(where.path) ?? ""
-    let (wt_digest, _) = dws_read_worktree_digest(where.path)
-    let default_branch = where.default_branch ?? (where.base ?? "main")
+    let (head_sha, wt_digest) = match dws_read_delivery_worktree(where.path, branch) {
+        .Some(pair) => pair,
+        .None => {
+            let hs = dws_read_git_head_sha(where.path) ?? ""
+            let (wd, _) = dws_read_worktree_digest(where.path)
+            (hs, wd)
+        },
+    }
+    let default_branch = match det.default_branch {
+        .Some(db_br) => db_br.clone(),
+        .None => where.default_branch ?? (where.base ?? "main"),
+    }
     let repo_str = if !det.view.repo.is_empty() { det.view.repo.clone() } else { repo_short_opt ?? "" }
     .Ok {
         result_json: dws_encode_pr_details_reply(det, DwsPrDetailsReplyCtx {
@@ -1094,6 +1658,72 @@ priv fn dws_handle_pull_request_details(
         }),
         events: [],
     }
+}
+
+priv fn dws_parse_nonneg_count(doc: std.json.Cursor, key: str) -> Option<i64> {
+    if acp_json_opt_i64(doc, key) is .Some(n) {
+        return if n >= 0 { .Some(n) } else { .None }
+    }
+    if acp_json_opt_str(doc, key) is .Some(s) && !s.is_empty() {
+        for i in 0..s.len() {
+            if !host_is_ascii_digit(s.byte(i)) { return .None }
+        }
+        return match dws_parse_i64(s) {
+            .Some(n) if n >= 0 => .Some(n),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+priv fn dws_parse_pr_diff_revision(
+    raw: str,
+    canon_url: str,
+    lab: bool,
+    num: i64,
+) -> Option<(str, str, Option<i64>)> {
+    let mb = host_str_bytes(raw)
+    let mc = std.json.Cursor.new(mb.view_of())
+    let .Ok(mdoc) = host_json_parse_object(mut mc) else { return .None }
+    let got_num = acp_json_opt_i64(mdoc, if lab { "iid" } else { "number" }) ?? -1
+    if got_num != num { return .None }
+    let canonical = acp_json_opt_str(mdoc, if lab { "web_url" } else { "html_url" }) ?? ""
+    if !canonical.is_empty() {
+        match dws_parse_review_link(canonical) {
+            .Some((_, _, _, _, cu)) if cu == canon_url => (),
+            _ => return .None,
+        }
+    }
+    let head_sha = if lab {
+        match acp_json_opt_field(mdoc, "diff_refs") { .Some(dr) => acp_json_opt_str(dr, "head_sha") ?? "", .None => "" }
+    } else {
+        match acp_json_opt_field(mdoc, "head") { .Some(h) => acp_json_opt_str(h, "sha") ?? "", .None => "" }
+    }
+    let base_sha = if lab {
+        match acp_json_opt_field(mdoc, "diff_refs") { .Some(dr) => acp_json_opt_str(dr, "base_sha") ?? "", .None => "" }
+    } else {
+        match acp_json_opt_field(mdoc, "base") { .Some(b) => acp_json_opt_str(b, "sha") ?? "", .None => "" }
+    }
+    if !dws_is_oid_hex(head_sha) || !dws_is_oid_hex(base_sha) {
+        return .None
+    }
+    let count = dws_parse_nonneg_count(mdoc, if lab { "changes_count" } else { "changed_files" })
+    .Some((head_sha, base_sha, count))
+}
+
+priv fn dws_hunk_lines_mismatch(dv: DwsDiffView) -> bool {
+    for hi in 0..dv.hunks.len() {
+        let h = dv.hunks[hi]
+        let old_c: i64 = 0
+        let new_c: i64 = 0
+        for li in 0..h.lines.len() {
+            let k = h.lines[li].kind
+            if k != "add" { old_c += 1 }
+            if k != "del" { new_c += 1 }
+        }
+        if h.old_lines != old_c || h.new_lines != new_c { return true }
+    }
+    false
 }
 
 /// M-087: `pullRequestDiff` facade — reads a linked PR/MR's patch files via `gh api` / `glab api`
@@ -1154,68 +1784,150 @@ pub fn domain_workspace_pull_request_diff(
         return .Ok { result_json: "{\"error\":\"unsupported\"}", events: [] }
     }
     let proj = host_str_slice(hrepo, host.len() + 1u64, hrepo.len())
-    let cmd = if lab { "glab" } else { "gh" }
-    let endpoint = if lab { "projects/$proj/merge_requests/$num" } else { "repos/$proj/pulls/$num" }
-    let meta_raw = match try ws_cmd_run(cmd, .Some(where.path.clone()), ["api", "--hostname", host.clone(), endpoint.clone()], [], 10_000u64, 2_097_152u64) {
+    let prog = if lab { "glab" } else { "gh" }
+    let cmd = host_find_in_path(prog, .None) ?? prog
+    let endpoint = if lab {
+        "projects/${proj.replace("/", "%2F")}/merge_requests/$num"
+    } else {
+        "repos/$proj/pulls/$num"
+    }
+    let deadline_ns = std.sys.Clock.now() + 25_000_000_000u64
+
+    let meta_raw = match try ws_cmd_run(cmd, .Some(where.path.clone()), ["api", "--hostname", host.clone(), endpoint.clone()], [], DWS_PR_DIFF_TIMEOUT_MS, 2_097_152u64) {
         .Ok(r) if r.ok => r.stdout.into_str_lossy(),
         _ => return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] },
     }
-    let mb = host_str_bytes(meta_raw)
-    let mc = std.json.Cursor.new(mb.view_of())
-    let mdoc = match host_json_parse_object(mut mc) {
-        .Ok(d) => d,
-        .Err(_) => return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] },
-    }
-    let head_sha = if lab {
-        match acp_json_opt_field(mdoc, "diff_refs") { .Some(dr) => acp_json_opt_str(dr, "head_sha") ?? "", .None => "" }
-    } else {
-        match acp_json_opt_field(mdoc, "head") { .Some(h) => acp_json_opt_str(h, "sha") ?? "", .None => "" }
-    }
-    let base_sha = if lab {
-        match acp_json_opt_field(mdoc, "diff_refs") { .Some(dr) => acp_json_opt_str(dr, "base_sha") ?? "", .None => "" }
-    } else {
-        match acp_json_opt_field(mdoc, "base") { .Some(b) => acp_json_opt_str(b, "sha") ?? "", .None => "" }
-    }
-    if !dws_is_oid_hex(head_sha) || !dws_is_oid_hex(base_sha) {
+    let .Some((head_sha, base_sha, count_opt)) = dws_parse_pr_diff_revision(meta_raw, canon_url, lab, num) else {
         return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] }
     }
-    let files_ep = if lab { "$endpoint/diffs?per_page=100" } else { "$endpoint/files?per_page=100" }
-    let files_raw = match try ws_cmd_run(cmd, .Some(where.path), ["api", "--hostname", host, files_ep], [], 10_000u64, 4_194_304u64) {
-        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
-        _ => return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] },
-    }
-    let fb = host_str_bytes(files_raw)
-    let fc = std.json.Cursor.new(fb.view_of())
-    let diffs_json = std.bytes.Bytes.with_capacity(512)
-    diffs_json.push_byte('[')
-    let count: u64 = 0
-    if (try fc.next_doc()) is .Ok(.Some(farr)) && acp_json_kind_or_null(farr) == .Array {
+
+    let diffs_buf = std.bytes.Bytes.with_capacity(512)
+    let seen: Set<str> = Set.new()
+    let diff_count: u64 = 0
+    let truncated = false
+    let over_budget = false
+    let remaining = DWS_PR_DIFF_MAX_BYTES
+    let base_files_ep = "$endpoint/${if lab { "diffs" } else { "files" }}?per_page=100"
+    let max_pages: i64 = 5
+
+    for page in 1..(max_pages + 1) {
+        let ep = if page == 1 { base_files_ep.clone() } else { "$base_files_ep&page=$page" }
+        let files_raw = match try ws_cmd_run(cmd, .Some(where.path.clone()), ["api", "--hostname", host.clone(), ep], [], DWS_PR_DIFF_TIMEOUT_MS, 8_388_608u64) {
+            .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+            _ => return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] },
+        }
+        let fb = host_str_bytes(files_raw)
+        let fc = std.json.Cursor.new(fb.view_of())
+        let .Some(farr) = (try { fc.next_doc()? } catch { std.json.Bad { .. } => .None }) else {
+            return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] }
+        }
+        if acp_json_kind_or_null(farr) != .Array {
+            return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] }
+        }
+        let page_items: u64 = 0
         let iter = farr
         loop {
             let .Some(el) = acp_json_next_elem(mut iter) else { break }
-            if acp_json_kind_or_null(el) != .Object { continue }
-            let path = if lab { acp_json_opt_str(el, "new_path") ?? "" } else { acp_json_opt_str(el, "filename") ?? "" }
-            if !domain_workspace_valid_rel_path(path) { continue }
-            let patch = if lab { acp_json_opt_str(el, "diff") ?? "" } else { acp_json_opt_str(el, "patch") ?? "" }
-            let dv = dws_parse_unified_diff(path, "diff --git a/$path b/$path\n--- a/$path\n+++ b/$path\n$patch") ?? DwsDiffView {
-                path: path.clone(), from: .None, change: "modified", binary: false, truncated: patch.trim().is_empty(), hunks: [], plus: 0, minus: 0,
+            page_items += 1
+            if page_items > 100u64 {
+                return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] }
             }
-            if count > 0 { diffs_json.push_byte(',') }
-            diffs_json.push_str(dws_encode_diff_view(dv))
-            count += 1
+            if acp_json_kind_or_null(el) != .Object {
+                truncated = true
+                continue
+            }
+            let path = if lab { acp_json_opt_str(el, "new_path") ?? "" } else { acp_json_opt_str(el, "filename") ?? "" }
+            if !domain_workspace_valid_rel_path(path) || seen.contains(path) {
+                truncated = true
+                continue
+            }
+            let patch_opt = acp_json_opt_str(el, if lab { "diff" } else { "patch" })
+            let patch = patch_opt ?? ""
+            let dv = dws_parse_unified_diff(path, "diff --git a/$path b/$path\n--- a/$path\n+++ b/$path\n$patch") ?? DwsDiffView {
+                path: path.clone(), from: .None, change: "modified", binary: false, truncated: false, hunks: [], plus: 0, minus: 0,
+            }
+            let status = acp_json_opt_str(el, "status") ?? ""
+            let is_renamed = status == "renamed" || (acp_json_opt_bool(el, "renamed_file") ?? false)
+            if is_renamed {
+                let prev_opt = acp_json_opt_str(el, if lab { "old_path" } else { "previous_filename" })
+                let .Some(prev_path) = prev_opt else { truncated = true; continue }
+                if !domain_workspace_valid_rel_path(prev_path) { truncated = true; continue }
+                dv.change = "renamed"
+                dv.from = .Some(prev_path)
+            } else if status == "removed" || (acp_json_opt_bool(el, "deleted_file") ?? false) {
+                dv.change = "deleted"
+            } else if status == "added" || (acp_json_opt_bool(el, "new_file") ?? false) {
+                dv.change = "added"
+            }
+            let missing_patch = patch_opt.is_none() || patch.trim().is_empty()
+            let add_opt = acp_json_opt_i64(el, "additions")
+            let del_opt = acp_json_opt_i64(el, "deletions")
+            let metadata_only = dv.change == "renamed" && add_opt == .Some(0) && del_opt == .Some(0)
+            let gh_counts_mismatch = !lab && (add_opt != .Some(dv.plus) || del_opt != .Some(dv.minus))
+            if (acp_json_opt_bool(el, "too_large") ?? false)
+                || (acp_json_opt_bool(el, "collapsed") ?? false)
+                || (missing_patch && !metadata_only)
+                || (!missing_patch && dv.hunks.is_empty())
+                || gh_counts_mismatch
+                || dws_hunk_lines_mismatch(dv)
+            {
+                dv.truncated = true
+            }
+            let encoded = dws_encode_diff_view(dv)
+            if encoded.len() + 2 > remaining {
+                over_budget = true
+                truncated = true
+                break
+            }
+            if dv.truncated || dv.binary { truncated = true }
+            let _ = seen.insert(path)
+            if diff_count > 0 { diffs_buf.push_byte(',') }
+            diffs_buf.push_str(encoded)
+            remaining -= encoded.len() + 1
+            diff_count += 1
+        }
+        let reached_count = match count_opt {
+            .Some(cnt) => (page * 100) >= cnt,
+            .None => false,
+        }
+        if page_items < 100u64 || over_budget || reached_count || std.sys.Clock.now() + 2_000_000_000u64 >= deadline_ns {
+            break
         }
     }
-    diffs_json.push_byte(']')
-    let out = std.bytes.Bytes.with_capacity(256 + diffs_json.len())
+
+    // Mid-read HEAD/base/count drift check: re-fetch PR metadata after paging files!
+    let after_raw = match try ws_cmd_run(cmd, .Some(where.path), ["api", "--hostname", host, endpoint], [], DWS_PR_DIFF_TIMEOUT_MS, 2_097_152u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] },
+    }
+    let .Some((after_head, after_base, after_count)) = dws_parse_pr_diff_revision(after_raw, canon_url, lab, num) else {
+        return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] }
+    }
+    if after_head != head_sha || after_base != base_sha || after_count != count_opt {
+        return .Ok { result_json: "{\"error\":\"changed\"}", events: [] }
+    }
+    if count_opt != .Some(diff_count.to_i64()) {
+        truncated = true
+    }
+    if diff_count == 0u64 && truncated {
+        return .Ok {
+            result_json: if over_budget { "{\"error\":\"too_large\"}" } else { "{\"error\":\"unavailable\"}" },
+            events: [],
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256 + diffs_buf.len())
     out.push_str("{\"url\":")
-    out.push_str(std.json.encode<str>(url))
+    out.push_str(std.json.encode<str>(canon_url))
     out.push_str(",\"headSha\":")
     out.push_str(std.json.encode<str>(head_sha))
     out.push_str(",\"baseSha\":")
     out.push_str(std.json.encode<str>(base_sha))
-    out.push_str(",\"diffs\":")
-    out.push_bytes(diffs_json.view_of())
-    out.push_str(",\"truncated\":false}")
+    out.push_str(",\"diffs\":[")
+    out.push_bytes(diffs_buf.view_of())
+    out.push_str("],\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_byte('}')
     .Ok { result_json: out.into_str_lossy(), events: [] }
 }
 

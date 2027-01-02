@@ -871,3 +871,122 @@ test "W13-02 remote SSH deployment root, managed runtimes/node discovery, and lo
         assert adapter_locate_local_bundle_payload("codex", host_data, .None) is .Err(.DigestMismatch { .. })
     }
 }
+
+test "Swarm regressions: non-isolated env preserves vendor API keys/XDG/SSH_AUTH_SOCK, login_env null profile, symlink bin" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("abt-swarm-reg")?
+        defer tmp.close_quiet()
+
+        // 1. Non-isolated local ACP env preserves vendor API keys/endpoints/XDG_*/SSH_AUTH_SOCK
+        //    and strips injection keys, YUKI_SUPERVISOR*, and cross-vendor keys (#39 #1).
+        let inherited: Vec<str> = [
+            "PATH=/usr/bin:/bin",
+            "HOME=${tmp.path()}",
+            "ANTHROPIC_API_KEY=sk-ant-test-1",
+            "ANTHROPIC_BASE_URL=https://proxy.example.test",
+            "OPENAI_API_KEY=sk-openai-cross-vendor",
+            "OPENROUTER_API_KEY=sk-or-test-1",
+            "XDG_CONFIG_HOME=/tmp/xdg-cfg",
+            "SSH_AUTH_SOCK=/tmp/ssh-agent.sock",
+            "LD_PRELOAD=/evil/lib.so",
+            "NODE_OPTIONS=--require=/evil.js",
+            "YUKI_SUPERVISOR_TOKEN=secret-sup-tok",
+            "YUKI_SUPERVISOR=1",
+        ]
+        let .Ok((claude_env, claude_iso, _)) = adapter_build_minimal_env(
+            "claude", inherited, .None, .None, .Standard, .None,
+        ) else { assert false; return }
+        assert !claude_iso
+        assert host_vec_contains_str(claude_env, "ANTHROPIC_API_KEY=sk-ant-test-1")
+        assert host_vec_contains_str(claude_env, "ANTHROPIC_BASE_URL=https://proxy.example.test")
+        assert host_vec_contains_str(claude_env, "XDG_CONFIG_HOME=/tmp/xdg-cfg")
+        assert host_vec_contains_str(claude_env, "SSH_AUTH_SOCK=/tmp/ssh-agent.sock")
+        assert !host_vec_contains_str(claude_env, "OPENAI_API_KEY=sk-openai-cross-vendor")
+        assert !host_vec_contains_str(claude_env, "LD_PRELOAD=/evil/lib.so")
+        assert !host_vec_contains_str(claude_env, "NODE_OPTIONS=--require=/evil.js")
+        assert !host_vec_contains_str(claude_env, "YUKI_SUPERVISOR_TOKEN=secret-sup-tok")
+        assert !host_vec_contains_str(claude_env, "YUKI_SUPERVISOR=1")
+
+        let .Ok((oc_env, _, _)) = adapter_build_minimal_env(
+            "opencode", inherited, .None, .None, .Standard, .None,
+        ) else { assert false; return }
+        assert host_vec_contains_str(oc_env, "OPENROUTER_API_KEY=sk-or-test-1")
+        assert host_vec_contains_str(oc_env, "XDG_CONFIG_HOME=/tmp/xdg-cfg")
+        assert !host_vec_contains_str(oc_env, "LD_PRELOAD=/evil/lib.so")
+
+        // Isolated profile still enforces strict minimal allowlist (ambient ANTHROPIC_API_KEY stripped).
+        let prof_dir = std.path.join(tmp.path(), "prof-home")
+        std.sys.Fs.make_dir_all(prof_dir)?
+        let .Ok((iso_env, is_iso, _)) = adapter_build_minimal_env(
+            "claude", inherited, .Some(prof_dir), .None, .Standard, .None,
+        ) else { assert false; return }
+        assert is_iso
+        assert !host_vec_contains_str(iso_env, "ANTHROPIC_API_KEY=sk-ant-test-1")
+
+        // 2. `login_env_inject_acp_session_start`: `"profile": null` MUST NOT be treated as isolated (#33 #5).
+        let ov: Map<str, str> = Map.new()
+        ov.insert("NVM_BIN", "/opt/nvm/bin")
+        ov.insert("PATH", "/opt/nvm/bin:/usr/bin")
+        let cap = LoginShellCapture {
+            status: "ok", shell: "/bin/sh", ms: 5u64, timed_out: false,
+            changed: ["NVM_BIN", "PATH"], path_segments: ["/opt/nvm/bin"],
+            problem: .None, overlay: move ov, env: Map.new(),
+        }
+        let null_prof_req = r#"{"jsonrpc":"2.0","id":1,"method":"session.start","params":{"hostId":"h1","runtimeId":"claude","profile":null,"blood":{"driverProtocol":"acp","hasProfileEnv":false,"envPairs":["HOME=/tmp"]}}}"#
+        let null_prof_b = host_str_bytes(null_prof_req)
+        let .Some(rewritten_null) = login_env_inject_acp_session_start(null_prof_b.view_of(), cap) else {
+            assert false; return
+        }
+        let rewritten_null_s = rewritten_null.into_str_lossy()
+        assert rewritten_null_s.contains("NVM_BIN=/opt/nvm/bin")
+
+        let real_prof_req = r#"{"jsonrpc":"2.0","id":2,"method":"session.start","params":{"hostId":"h2","runtimeId":"claude","profile":{"id":"p1"},"blood":{"driverProtocol":"acp","hasProfileEnv":true,"envPairs":["HOME=/tmp"]}}}"#
+        let real_prof_b = host_str_bytes(real_prof_req)
+        if login_env_inject_acp_session_start(real_prof_b.view_of(), cap) is .Some(rew_iso) {
+            assert !rew_iso.into_str_lossy().contains("NVM_BIN=/opt/nvm/bin")
+        }
+
+        // 3. Symlink-aware executable check (`host_is_exec_file`, PM 249 / #39 #29 / #154 #2).
+        let real_bin = std.path.join(tmp.path(), "real-yuki-server")
+        let link_bin = std.path.join(tmp.path(), "link-yuki-server")
+        std.sys.write_text(real_bin, "#!/bin/sh\nexit 0\n")?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "755")
+        std.sys.arg(mut ch, real_bin)
+        let _ = std.sys.Process.run_status(ch)?
+        std.sys.Fs.symlink(real_bin, link_bin)?
+        assert host_is_exec_file(link_bin)
+
+        // 4. `login_env_build_primary_patch`: preserves explicit caller env (e.g. HTTP_PROXY),
+        //    augments missing keys, appends login PATH after caller PATH (#155 B#5), strips
+        //    YUKI_SUPERVISOR*, and skips invalid `=` keys without wiping prior keys (#129).
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HTTP_PROXY", "http://127.0.0.1:9999")
+            std.sys.Env.Test.set("PATH", "/custom/bin:/usr/bin:/bin")
+            let p_ov: Map<str, str> = Map.new()
+            p_ov.insert("NVM_BIN", "/opt/nvm/bin")
+            p_ov.insert("HTTP_PROXY", "http://127.0.0.1:7890")
+            p_ov.insert("PATH", "/opt/nvm/bin:/usr/bin:/bin")
+            p_ov.insert("BAD=KEY", "should-not-wipe")
+            p_ov.insert("YUKI_SUPERVISOR_EXTRA", "secret")
+            let patch = login_env_build_primary_patch_from(p_ov, login_env_current_map())
+            provide { std.sys.Env.Overlay(patch) } {
+                assert std.sys.Env.var("HTTP_PROXY") == .Some("http://127.0.0.1:9999")
+                assert std.sys.Env.var("NVM_BIN") == .Some("/opt/nvm/bin")
+                assert std.sys.Env.var("PATH") == .Some("/custom/bin:/usr/bin:/bin:/opt/nvm/bin")
+                assert std.sys.Env.var("YUKI_SUPERVISOR_EXTRA").is_none()
+            }
+        }
+
+        // 5. `login_env_primary_patch_cancellable`: returns immediately without spawning when stop=true.
+        let stop_flag = std.sync.Shared.new_atomic(true)
+        let cur_env = login_env_current_map()
+        let t0 = std.sys.Clock.now()
+        let cancelled_patch = login_env_primary_patch_cancellable(cur_env, 5_000u64, move stop_flag)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert elapsed_ms < 250u64
+        provide { std.sys.Env.Overlay(cancelled_patch) } {
+            assert std.sys.Env.var("YUKI_CANCELLED_ONLY_ABSENT_KEY").is_none()
+        }
+    }
+}

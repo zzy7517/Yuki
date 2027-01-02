@@ -273,9 +273,6 @@ pub fn domain_ssh_askpass_cli(args: Vec<str>) -> u8 needs {
     let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
     let .Some(doc) = doc_opt else { return 1u8 }
     let .Some(secret) = acp_json_opt_str(doc, "value") else { return 1u8 }
-    if secret.is_empty() {
-        return 1u8
-    }
     let out = std.bytes.Bytes.with_capacity(secret.len() + 1u64)
     out.push_str(secret)
     out.push_byte('\n')
@@ -349,17 +346,13 @@ priv fn dssh_self_exe_path() -> Option<str> needs { std.sys.Fs } {
 priv fn dssh_resolve_askpass_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("YUKI_SSH_ASKPASS_BIN") is .Some(v) {
         let trimmed = v.trim()
-        if !trimmed.is_empty() {
-            match try std.sys.Fs.stat(trimmed) {
-                .Ok(st) if st.kind == .File => return .Some(trimmed),
-                _ => (),
-            }
+        if !trimmed.is_empty() && host_is_exec_file(trimmed) {
+            return .Some(trimmed)
         }
     }
     if ssh_resolve_self_exe_path_env() is .Some(p) && places_basename(p) == "yuki-server" {
-        match try std.sys.Fs.stat(p) {
-            .Ok(st) if st.kind == .File => return .Some(p),
-            _ => (),
+        if host_is_exec_file(p) {
+            return .Some(p)
         }
     }
     .None
@@ -594,7 +587,7 @@ priv fn dssh_askpass_deliver(
     ch.active_prompt_id = .None
     ch.active_expires_at = 0i64
     match secret_opt {
-        .Some(secret) if !secret.is_empty() => {
+        .Some(secret) => {
             let w = std.json.Writer.with_capacity(secret.len() + 24u64)
             w.begin_object()
             w.field_str("value", secret)
@@ -1253,6 +1246,13 @@ priv fn dssh_rewrite_meta_fields(raw: str, now_ms: i64, mark_stable: bool) -> st
     if acp_json_opt_str(doc, "socketPath") is .Some(v) { w.field_str("socketPath", v) }
     if acp_json_opt_str(doc, "remoteRoot") is .Some(v) { w.field_str("remoteRoot", v) }
     if acp_json_opt_str(doc, "binaryPath") is .Some(v) { w.field_str("binaryPath", v) }
+    if acp_json_opt_str(doc, "expectedSha256") is .Some(v) && !v.is_empty() {
+        w.field_str("expectedSha256", v)
+        w.field_str("sha256", acp_json_opt_str(doc, "sha256") ?? v)
+    } else if acp_json_opt_str(doc, "sha256") is .Some(v) && !v.is_empty() {
+        w.field_str("expectedSha256", v)
+        w.field_str("sha256", v)
+    }
     if acp_json_opt_str(doc, "sshBin") is .Some(v) { w.field_str("sshBin", v) }
     if acp_json_opt_str(doc, "envPath") is .Some(v) { w.field_str("envPath", v) }
     if acp_json_opt_str(doc, "envHome") is .Some(v) { w.field_str("envHome", v) }

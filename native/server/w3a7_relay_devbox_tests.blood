@@ -372,7 +372,14 @@ priv fn w3a7_ws_recv(mut ws: W3a7WsClient, timeout_ms: u64) -> W3a7WsMsg needs {
 priv fn w3a7_run_echo_ws_server(
     port_slot: std.sync.Shared<std.sync.Atomic<u16>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move captured_hdrs: Option<std.sync.Shared<std.sync.Mutex<Vec<str>>>> = .None,
 ) needs { std.sys.Net, std.sys.Clock } {
+    defer {
+        match move captured_hdrs {
+            .Some(ch) => std.sync.Shared.release_mutex(move ch),
+            .None => (),
+        }
+    }
     let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 32 }) {
         .Ok(fd) => move fd,
         .Err(_) => return,
@@ -419,6 +426,9 @@ priv fn w3a7_run_echo_ws_server(
                         hb.push_bytes(inbox.view_range(0u64, hend))
                         let htxt = hb.into_str_lossy()
                         if host_ws_server_check_upgrade("GET", htxt) is .Some(acc_k) {
+                            if captured_hdrs is .Some(ch) {
+                                ch.with_mutex({ v => v.push(htxt.clone()) })
+                            }
                             inbox.consume(hend + 4u64)
                             host_ws_write_upgrade_response(mut outbox, acc_k)
                             upgraded = true
@@ -486,6 +496,32 @@ priv fn w3a7_wait_connected(
         if conn == want_connected && url_ok { return }
         assert std.sys.Clock.now() < deadline
         std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+priv fn w3a7_wait_snap_error(
+    snap: std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>,
+    timeout_ms: u64,
+) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let (st, err_opt) = snap.with_mutex({ s => (s.status.clone(), s.error.clone()) })
+        if st == "error" && err_opt.is_some() { return }
+        assert std.sys.Clock.now() < deadline
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+priv fn w3a7_wait_captured_hdr(
+    captured: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    timeout_ms: u64,
+) -> str needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let got = captured.with_mutex({ v => if v.len() > 0 { v[v.len() - 1].clone() } else { "" } })
+        if !got.is_empty() { return got }
+        assert std.sys.Clock.now() < deadline
+        std.sys.Clock.sleep(std.time.millis(10i64))
     }
 }
 
@@ -1611,6 +1647,297 @@ test "P4 relay parity: grace expiry, splice counter drain, fallback splice taggi
                 },
                 _ => assert false,
             }
+        }
+    }
+}
+
+// ============================================================================
+// Test 6: Audit #48/#35 Loopback E2E Regressions
+//   - #1: `HostRelayServer` closes with `"unknown_credential"` (NOT `"bad_credential"`).
+//   - #2: Relay & Devbox upstream WS dials forward `X-Yuki-Caller-Device-Id` & `X-Yuki-Caller-Transport`.
+//   - #5/#7: `host_relay_run_bridge` survives unresolvable DNS at startup, keeps `relay-bridge.ctl`
+//            responsive, surfaces error status, and cleans up `relay-bridge.ctl` on stop.
+//   - #9/#24/#25: Devbox `POST /phone` fails closed `503` without live ctl, `POST /relay` validates URL
+//                 and preserves existing `relayEpoch`, and default `host_name` uses OS hostname.
+// ============================================================================
+
+test "Audit #48/#35 loopback regressions: unknown_credential close, offline DNS startup & ctl resilience, caller WS headers, Devbox POST /phone fail-closed & POST /relay epoch preservation" {
+    provide { SqliteFfi, TlsFfi, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("a48e")?
+        defer tmp.close_quiet()
+
+        // ------------------------------------------------------------------
+        // A. `#48` #1 + #2 + #5 + #7: Live RelayServer + Offline DNS bridge + Caller WS Headers
+        // ------------------------------------------------------------------
+        let relay_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move relay_stop)
+        let relay_port = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move relay_port)
+
+        let echo_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move echo_stop)
+        let echo_port = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move echo_port)
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+
+        let br_dir = std.path.join(tmp.path(), "bridge")
+        std.sys.Fs.create_dir_mode(br_dir, 448u32)?
+        let br_id = host_relay_load_or_create_identity(br_dir)?
+
+        // Pre-register a paired E2EE device on the bridge DB so we can test E2EE resume -> upstream WS headers
+        // and verify `unknown_credential` on the real `HostRelayServer`.
+        let dev_seed: [u8; 32] = [31u8; 32]
+        let dev_pub_b64 = host_relay_b64url_encode(std.crypto.ed25519_public(dev_seed))
+        {
+            let bdb = device_store_open_bridge(br_dir, true, 1000)?
+            defer bdb.close_quiet()
+            let _ = device_store_register_e2ee(
+                bdb,
+                DeviceRegisterE2eeInput {
+                    device_id: "dev_hdr_test_1",
+                    device_name: "Header Phone",
+                    pub_key: dev_pub_b64.clone(),
+                    transport: "relay+devbox",
+                },
+                1000,
+            )?
+        }
+
+        let br_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move br_stop)
+        let br_snap = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial("ws://nonexistent-audit48.invalid:9999"))
+        defer std.sync.Shared.release_mutex(move br_snap)
+
+        scope {
+            let t_relay = fork {
+                let rcfg = HostRelayServerConfig {
+                    hostname: "127.0.0.1",
+                    port: 0u16,
+                    db_path: ":memory:",
+                }
+                let _ = try host_relay_server_run(rcfg, move .Some(relay_stop.share()), .None, move .Some(relay_port.share()))
+                0u8
+            }
+            defer {
+                relay_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move t_relay)
+            }
+            let t_echo = fork {
+                w3a7_run_echo_ws_server(echo_port, echo_stop, move .Some(captured.share()))
+                0u8
+            }
+            defer {
+                echo_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move t_echo)
+            }
+
+            let rport = w3a7_wait_port(relay_port, 4_000u64)
+            let eport = w3a7_wait_port(echo_port, 4_000u64)
+
+            // 1. Start bridge with UNRESOLVABLE external DNS (`#48` #5): MUST NOT exit! Must bind `relay-bridge.ctl`
+            //    and surface `status == "error"` with non-empty `error`!
+            scope {
+                let t_br = fork {
+                    let bcfg = HostRelayBridgeConfig {
+                        relay_url: "ws://nonexistent-audit48.invalid:9999",
+                        data_dir: br_dir.clone(),
+                        host_ws_url: "ws://127.0.0.1:$eport/ws",
+                        host_auth_token: .Some("master-tok-48"),
+                        reconnect_base_ms: 150u64,
+                    }
+                    let _ = try host_relay_run_bridge(bcfg, move .Some(br_stop.share()), .None, move .Some(br_snap.share()))
+                    0u8
+                }
+                defer {
+                    br_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                    let _ = std.tasks.Task.join_ok(move t_br)
+                }
+
+                w3a7_wait_ctl_ready(br_dir, 4_000u64)
+                // Wait briefly for first DNS failure attempt to publish error snapshot.
+                w3a7_wait_snap_error(br_snap, 4_000u64)
+
+                // 2. Dynamically reconfigure live bridge via `relay-bridge.ctl` to point to our live loopback `HostRelayServer`!
+                {
+                    let bdb = device_store_open_bridge(br_dir, false, 1000)?
+                    defer bdb.close_quiet()
+                    let _ = host_db_set_setting(
+                        bdb,
+                        "relay.config",
+                        "{\"mode\":\"external\",\"url\":\"ws://127.0.0.1:$rport\",\"status\":\"connecting\",\"relayEpoch\":1,\"updatedAt\":2000}",
+                        2000,
+                    )?
+                }
+                let reconf = host_relay_ctl_call(br_dir, "\"op\":\"reconfigure\"", 4_000u64)
+                assert reconf is .Some(rj) && rj.contains("\"ok\":true")
+                w3a7_wait_connected(br_snap, true, "127.0.0.1:$rport", 5_000u64)
+
+                // 3. `#48` #1: Connect to live online host on `HostRelayServer` with an UNKNOWN credential ->
+                //    MUST close with `4401` and exact reason `"unknown_credential"` (NEVER `"bad_credential"`!).
+                let bad_ws = w3a7_ws_connect_tcp(rport, "/v1/connect/${br_id.relay_host_id}")?
+                defer host_fd_close(bad_ws.fd)
+                let bad_eph = host_relay_b64url_encode(std.crypto.x25519_public([55u8; 32]))
+                let bad_nonce = host_relay_b64url_encode([56u8; 16])
+                w3a7_ws_send_text(
+                    bad_ws,
+                    "{\"type\":\"relay-auth\",\"v\":1,\"credential\":\"not-a-valid-token\",\"e2eeHello\":{\"v\":1,\"clientEphemeralPubB64\":\"$bad_eph\",\"clientNonceB64\":\"$bad_nonce\"}}",
+                )
+                match w3a7_ws_recv(mut bad_ws, 2_000u64) {
+                    .Close { code, reason } => {
+                        assert code == RELAY_CLOSE_BAD_CREDENTIAL.to_u16()
+                        assert reason == "unknown_credential"
+                    },
+                    _ => assert false,
+                }
+            }
+
+            // 4. Bridge exited cleanly via scope defer -> `defer` inside bridge cleaned up `relay-bridge.ctl` (`#48` #5).
+            assert !std.sys.Fs.exists(std.path.join(br_dir, "relay-bridge.ctl"))?
+
+            // ------------------------------------------------------------------
+            // B. `#48` #2 + #9 + #24 + #25: Live Devbox Server Regressions
+            // ------------------------------------------------------------------
+            let dbx_dir = std.path.join(tmp.path(), "d")
+            std.sys.Fs.create_dir_mode(dbx_dir, 448u32)?
+            let dbx_id = host_relay_load_or_create_identity(dbx_dir)?
+            {
+                let ddb = device_store_open_bridge(dbx_dir, true, 1000)?
+                defer ddb.close_quiet()
+                let _ = device_store_register_e2ee(
+                    ddb,
+                    DeviceRegisterE2eeInput {
+                        device_id: "dev_dbx_hdr_1",
+                        device_name: "Devbox Header Client",
+                        pub_key: dev_pub_b64.clone(),
+                        transport: "devbox",
+                    },
+                    1000,
+                )?
+                // Seed existing `relay.config` with `relayEpoch: 7` to test `#48` #24 preservation!
+                let _ = host_db_set_setting(
+                    ddb,
+                    "relay.config",
+                    "{\"mode\":\"external\",\"url\":\"wss://old-relay.example.test\",\"status\":\"connected\",\"relayEpoch\":7,\"updatedAt\":1500}",
+                    1500,
+                )?
+            }
+            // Write a dead `relay-bridge.ctl` to prove Devbox `POST /phone` fails closed `503` (PM 220)!
+            std.sys.write_text(std.path.join(dbx_dir, "relay-bridge.ctl"), "{\"port\":1,\"token\":\"dead\"}\n")?
+
+            let prebound = host_devbox_prebind(dbx_dir, .None)?
+            let sock_path = prebound.socket_path.clone()
+            let dbx_stop = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move dbx_stop)
+            let t_dbx = fork {
+                let dcfg = HostDevboxConfig {
+                    data_dir: dbx_dir.clone(),
+                    host_ws_url: "ws://127.0.0.1:$eport/ws",
+                    host_auth_token: .Some("master-tok-48"),
+                    allow_insecure_loopback_relay: true,
+                }
+                let _ = try host_devbox_serve(dcfg, move .Some(dbx_stop.share()), .None, .Some(prebound.clone()))
+                0u8
+            }
+            defer {
+                dbx_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move t_dbx)
+            }
+
+            // `#48` #25: `POST /pair` advertises real OS hostname (never literal `"devbox"` when `host_name` omitted).
+            let offer_resp = w3a7_unix_http(sock_path, "POST /pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+            assert offer_resp.contains("200 OK")
+            assert offer_resp.contains("\"hostName\":\"${host_relay_os_hostname()}\"")
+
+            // `#48` #9 (PM 220): `POST /phone` with dead `relay-bridge.ctl` MUST fail closed `503` (no unconfirmed URI!).
+            let phone_resp = w3a7_unix_http(sock_path, "POST /phone HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+            assert phone_resp.contains("503 Service Unavailable")
+            assert !phone_resp.contains("yuki://pair")
+
+            // `#48` #24: `POST /relay` rejects invalid URLs and preserves existing `relayEpoch == 7` on valid URL!
+            let bad_rel = w3a7_unix_http(
+                sock_path,
+                "POST /relay HTTP/1.1\r\nHost: localhost\r\nX-Yuki-Relay: http://not-websocket.example.test\r\nAuthorization: Bearer sec-audit48\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )?
+            assert bad_rel.contains("400 Bad Request")
+
+            let ok_rel = w3a7_unix_http(
+                sock_path,
+                "POST /relay HTTP/1.1\r\nHost: localhost\r\nX-Yuki-Relay: wss://new-relay.example.test/\r\nAuthorization: Bearer sec-audit48\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )?
+            assert ok_rel.contains("200 OK")
+            {
+                let ddb = device_store_open_bridge(dbx_dir, false, 1000)?
+                defer ddb.close_quiet()
+                let loaded = host_relay_boot_load_config(ddb)?
+                assert loaded.relay_epoch == 7i64
+                assert loaded.url == .Some("wss://new-relay.example.test")
+            }
+
+            // `#48` #2: E2EE `.Device` auth over Devbox Unix socket forwards `X-Yuki-Caller-Device-Id`
+            // and `X-Yuki-Caller-Transport: devbox` on the loopback upstream WS dial!
+            let c_eph_priv: [u8; 32] = [41u8; 32]
+            let c_eph_pub_b64 = host_relay_b64url_encode(std.crypto.x25519_public(c_eph_priv))
+            let c_nonce: [u8; 16] = [42u8; 16]
+            let c_nonce_b64 = host_relay_b64url_encode(c_nonce)
+            let hw = std.json.Writer.with_capacity(256)
+            hw.begin_object()
+            hw.field_i64("v", 1i64)
+            hw.field_str("clientEphemeralPubB64", c_eph_pub_b64)
+            hw.field_str("clientNonceB64", c_nonce_b64)
+            hw.end_object()
+            let hello_b64 = host_relay_b64url_encode(hw.finish_bytes().view_of())
+            let ws_dbx = w3a7_ws_connect_unix(sock_path, "/connect/${dbx_id.relay_host_id}", "X-Yuki-E2ee-Hello: $hello_b64\r\n")?
+            defer host_fd_close(ws_dbx.fd)
+            let ready = match w3a7_ws_recv(mut ws_dbx, 2_000u64) {
+                .Text { text } => {
+                    let tb = host_str_bytes(text)
+                    let tc = std.json.Cursor.new(tb.view_of())
+                    let td = tc.next_doc()?.get()?
+                    assert (acp_json_opt_str(td, "type") ?? "") == "relay-hello"
+                    relay_srv_parse_e2ee_ready_cursor(acp_json_opt_field(td, "e2eeReady").get()?).get()?
+                },
+                _ => { assert false; return },
+            }
+            let ce = w3a7_client_e2ee_complete(
+                dbx_id.relay_host_id,
+                dbx_id.x25519_pub_b64,
+                c_eph_priv,
+                c_eph_pub_b64,
+                c_nonce,
+                c_nonce_b64,
+                ready,
+            )?
+            let sig_b64 = w3a7_sign_ed25519(dev_seed, host_relay_build_device_auth_msg(HostRelayDeviceAuthInputs {
+                transcript_hash_b64: ce.transcript_hash_b64.clone(),
+                device_id: "dev_dbx_hdr_1",
+                mode: "device",
+                pair_nonce: "",
+            }))
+            let aw = std.json.Writer.with_capacity(384)
+            aw.begin_object()
+            aw.field_str("type", "e2ee-auth")
+            aw.field_i64("v", 1i64)
+            aw.field_str("mode", "device")
+            aw.field_str("transcriptHashB64", ce.transcript_hash_b64)
+            aw.field_str("deviceId", "dev_dbx_hdr_1")
+            aw.field_str("signatureB64", sig_b64)
+            aw.end_object()
+            let sealed_auth = w3a7_client_seal(mut ce, HOST_RELAY_E2EE_TYPE_AUTH_JSON, aw.finish())?
+            w3a7_ws_send_bin(ws_dbx, sealed_auth.view_of())
+            match w3a7_ws_recv(mut ws_dbx, 2_000u64) {
+                .Binary { data } => {
+                    let (pt, txt) = w3a7_client_open(mut ce, data.view_of())?
+                    assert pt == HOST_RELAY_E2EE_TYPE_AUTH_JSON && txt.contains("\"e2ee-authenticated\"")
+                },
+                _ => assert false,
+            }
+            // Wait for loopback echo server to receive the upstream WS upgrade request with caller headers!
+            let seen_hdr = w3a7_wait_captured_hdr(captured, 2_000u64)
+            assert seen_hdr.contains("Authorization: Bearer master-tok-48")
+            assert seen_hdr.contains("X-Yuki-Caller-Device-Id: dev_dbx_hdr_1")
+            assert seen_hdr.contains("X-Yuki-Caller-Transport: devbox")
+            assert seen_hdr.contains("X-Yuki-Caller-Scopes: [\"client\"]")
         }
     }
 }

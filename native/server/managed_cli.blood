@@ -802,6 +802,9 @@ priv fn mcli_install_blocking(
         }
         let (polled, _) = mcli_flight_poll(db, data_dir, cur_job.job_id, .Some(wid.clone()), now_ms)?
         cur_job = polled
+        if cur_job.state == "downloading" || cur_job.state == "verifying" {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
     }
     if cur_job.state == "ready" {
         return mcli_verify_managed_version(data_dir, cur_job.runtime, cur_job.version, .Some(cur_job.expected_sha256))
@@ -825,7 +828,7 @@ priv fn mcli_user_cli_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails
 }
 
 priv fn mcli_is_user_executable(path: str) -> bool needs { std.sys.Fs } {
-    (try mcli_user_cli_stat(path)) is .Ok(st) && st.kind == .File && (st.mode & 73u16) != 0u16
+    host_is_exec_file(path)
 }
 
 /// Validates an explicit user-supplied CLI path (supports spaces, symlinks to real executables).

@@ -45,6 +45,15 @@ pub struct DtBugReviewSettleOutcome {
     pub parent_in_review: bool
 }
 
+/// Prepared parent-worktree context and tamper-guarded prompt for a `bug_review` run (`#37` #1).
+pub struct DtBugReviewPreparedTurn {
+    pub parent_task_id: str
+    pub cwd: str
+    pub branch: Option<str>
+    pub is_layerfs: Option<bool>
+    pub prompt: str
+}
+
 // ============================================================================
 // Query & Scope Helpers
 // ============================================================================
@@ -245,7 +254,9 @@ priv fn dt_br_read_default_reviewer_json(db: SqliteDb, machine_id: str) -> Optio
         let b = host_str_bytes(raw)
         let c = std.json.Cursor.new(b.view_of())
         if (try c.next_doc()) is .Ok(.Some(doc)) {
-            if acp_json_opt_field(doc, machine_id) is .Some(mc) {
+            // Use `get_field` (not `opt_field`) so explicit `"<machineId>": null` suppresses fallback (#37 #26)!
+            let mc_opt: Option<std.json.Cursor> = try { doc.get_field(machine_id)? } catch { std.json.Bad { .. } => .None }
+            if mc_opt is .Some(mc) {
                 let k = acp_json_kind_or_null(mc)
                 if k == .Null {
                     return .None
@@ -1232,6 +1243,225 @@ pub fn dt_br_recover_guards(
     recovered
 }
 
+/// Resolves the parent task's existing worktree, captures `snapshot_json` for the tamper guard,
+/// and builds the read-only Bug Review / repair-delta prompt (`#37` #1).
+/// Never checks out a fresh worktree against `review_task_id`.
+pub fn domain_tasks_prepare_bug_review_turn(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    review_task_id: str,
+    owner_machine: str,
+    is_remote: bool,
+    now_ms: i64,
+) -> Result<DtBugReviewPreparedTurn, str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let _ = rt
+    let _ = owner_machine
+    let _ = is_remote
+    let parent_task_id = dt_br_parent_of(db, review_task_id)? ?? review_task_id.clone()
+    let ws_stmt = db.prepare(
+        "SELECT w.path, COALESCE(w.allocated_branch, w.branch, t.worktree_branch), t.workspace_mode,
+                (SELECT d.path FROM project_directory pd JOIN directory d ON d.id = pd.directory_id
+                 WHERE pd.project_id = t.project_id ORDER BY pd.position ASC LIMIT 1)
+         FROM task t
+         LEFT JOIN task_workspace w ON w.task_id = t.id AND w.path IS NOT NULL AND w.path <> ''
+         WHERE t.id = ?1
+         ORDER BY w.position ASC
+         LIMIT 1;",
+    )?
+    defer ws_stmt.finalize_quiet()
+    ws_stmt.bind_text(1, parent_task_id)?
+    if ws_stmt.step()? is .Done {
+        return .Err("Parent task for Bug Review no longer exists")
+    }
+    let wpath_opt = ws_stmt.column_text_opt(0)?
+    let branch = ws_stmt.column_text_opt(1)?
+    let ws_mode = ws_stmt.column_text(2)?
+    let proj_dir_opt = ws_stmt.column_text_opt(3)?
+    let cwd = match wpath_opt {
+        .Some(p) if !p.is_empty() => p,
+        _ => if ws_mode != "worktree" {
+            match proj_dir_opt {
+                .Some(p) if !p.is_empty() => p,
+                _ => return .Err("The executor workspace is missing"),
+            }
+        } else {
+            return .Err("The executor workspace is missing")
+        },
+    }
+    let is_layerfs: Option<bool> = if ws_mode == "worktree" && !is_remote {
+        .Some(layerfs_inside_layer_workspace(cwd))
+    } else {
+        .None
+    }
+    let prompt = match dt_br_prepare_review_tx(db, parent_task_id, now_ms)? {
+        .Ok(p) => p,
+        .Err(reason) => return .Err(reason),
+    }
+    .Ok(DtBugReviewPreparedTurn {
+        parent_task_id,
+        cwd,
+        branch,
+        is_layerfs,
+        prompt,
+    })
+}
+
+/// Verifies/restores the tamper-guarded parent worktree (outside SQLite TX), settles the
+/// Bug Review round (`dt_br_settle_tx`), syncs Inbox, and emits `tasks` / `inbox` events (`#37` #1).
+pub fn domain_tasks_settle_bug_review_run(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    review_task_id: str,
+    run_id: str,
+    run_status: str,
+    error_opt: Option<str>,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = rt
+    let parent_tid = match try dt_br_parent_of(db, review_task_id) {
+        .Ok(.Some(p)) if !p.is_empty() => p,
+        _ => review_task_id.clone(),
+    }
+    // Always run git verification & tamper restoration OUTSIDE the SQLite transaction.
+    let restore_err: Option<str> = match try dt_br_verify_and_restore(db, parent_tid, now_ms) {
+        .Ok(.Ok(_)) => .None,
+        .Ok(.Err(msg)) => .Some(msg),
+        .Err(err) => .Some(err.format()),
+    }
+    let eff_run_status = if run_status == "completed" || run_status == "interrupted" || run_status == "failed" {
+        run_status.clone()
+    } else {
+        "failed"
+    }
+    let settle_err: Option<str> = match restore_err {
+        .Some(re) if !re.is_empty() => .Some(re),
+        _ => if eff_run_status != "completed" {
+            match error_opt {
+                .Some(e) if !e.is_empty() => .Some(e.clone()),
+                _ => .Some("Bug Review run $eff_run_status."),
+            }
+        } else {
+            .None
+        },
+    }
+    let tx_settled: Result<bool, ServerError> = try db.with_transaction() {
+        if !run_id.is_empty() {
+            let ru = db.prepare(
+                "UPDATE task_run
+                 SET status = ?1, error = COALESCE(error, ?2),
+                     finished_at = COALESCE(finished_at, ?3), last_event_at = ?3, reported = 1
+                 WHERE id = ?4 AND status IN ('queued', 'starting', 'running');",
+            )?
+            defer ru.finalize_quiet()
+            ru.bind_text(1, eff_run_status)?
+            ru.bind_opt_text(2, settle_err)?
+            ru.bind_i64(3, now_ms)?
+            ru.bind_text(4, run_id)?
+            let _ = ru.step()?
+        }
+        let outcome = dt_br_settle_tx(db, parent_tid, settle_err, now_ms)?
+        if host_sql_has_table(db, "inbox_item") {
+            let _ = domain_inbox_reconsider_question(db, parent_tid, false, now_ms)?
+            let _ = domain_inbox_sync_task(db, parent_tid, now_ms)?
+        }
+        outcome.is_some()
+    }
+    let settled = match tx_settled {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let evs: Vec<HostWireOutboundEvent> = []
+    if settled {
+        let p_det = match try domain_tasks_encode_detail(db, parent_tid) {
+            .Ok(.Some(d)) => d,
+            _ => "{}",
+        }
+        evs.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: p_det.clone(), at_ms: now_ms })
+        evs.push(HostWireOutboundEvent { target: "tasks.$parent_tid", name: "task:updated", data_json: p_det, at_ms: now_ms })
+        if review_task_id != parent_tid {
+            let r_det = match try domain_tasks_encode_detail(db, review_task_id) {
+                .Ok(.Some(d)) => d,
+                _ => "{}",
+            }
+            evs.push(HostWireOutboundEvent { target: "tasks.$review_task_id", name: "task:updated", data_json: r_det, at_ms: now_ms })
+        }
+        evs.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms })
+    }
+    evs
+}
+
+/// Periodic sweep for `host_boot_timers.blood` that reaps and settles any `bug_review` run
+/// exceeding the 10-minute timeout (`#37` #1).
+pub fn domain_tasks_sweep_bug_review_timeouts(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let evs: Vec<HostWireOutboundEvent> = []
+    if !host_sql_has_table(db, "task_bug_review") || !host_sql_has_table(db, "task_run") {
+        return evs
+    }
+    let expired: Vec<(str, str)> = match try {
+        let out: Vec<(str, str)> = []
+        let s = db.prepare(
+            "SELECT b.task_id, COALESCE(b.review_task_id, b.task_id), COALESCE(r.started_at, r.created_at)
+             FROM task_bug_review b
+             JOIN task_run r ON r.task_id = COALESCE(b.review_task_id, b.task_id)
+             WHERE b.phase = 'reviewing' AND r.role = 'bug_review' AND r.status IN ('starting', 'running');",
+        )?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            let ptid = s.column_text(0)?
+            let rtid = s.column_text(1)?
+            let started = s.column_i64(2)
+            if task_bug_review_timeout_expired(started, now_ms) {
+                out.push((ptid, rtid))
+            }
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => return evs,
+    }
+    for i in 0..expired.len() {
+        let (parent_tid, run_tid) = expired[i]
+        // Stop live reviewer session first so it cannot keep mutating files during restore.
+        let _ = host_api_reap_sessions_for_task(mut rt, run_tid, "bug_review_timeout")
+        if (try dt_br_verify_and_restore(db, parent_tid, now_ms)) is .Err(_) {
+            // Best-effort restore before timeout settlement; timeout state still advances.
+        }
+        let tx_timed: Result<bool, ServerError> = try db.with_transaction() {
+            let hit = dt_br_check_timeout_tx(db, parent_tid, now_ms)?
+            if hit && host_sql_has_table(db, "inbox_item") {
+                let _ = domain_inbox_reconsider_question(db, parent_tid, false, now_ms)?
+                let _ = domain_inbox_sync_task(db, parent_tid, now_ms)?
+            }
+            hit
+        }
+        let timed_out = match tx_timed {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if timed_out {
+            let p_det = match try domain_tasks_encode_detail(db, parent_tid) {
+                .Ok(.Some(d)) => d,
+                _ => "{}",
+            }
+            evs.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: p_det.clone(), at_ms: now_ms })
+            evs.push(HostWireOutboundEvent { target: "tasks.$parent_tid", name: "task:updated", data_json: p_det, at_ms: now_ms })
+            if run_tid != parent_tid {
+                let r_det = match try domain_tasks_encode_detail(db, run_tid) {
+                    .Ok(.Some(d)) => d,
+                    _ => "{}",
+                }
+                evs.push(HostWireOutboundEvent { target: "tasks.$run_tid", name: "task:updated", data_json: r_det, at_ms: now_ms })
+            }
+            evs.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms })
+        }
+    }
+    evs
+}
+
 
 // ============================================================================
 // Task Create Spec Parser (relocated from `domain_tasks_p0.blood` for <=1800 LoC)
@@ -1426,6 +1656,44 @@ priv fn dt_orch_check_tier_obj(
     .Ok(())
 }
 
+priv fn dt_json_collect_raw_fields(raw_json: str, mut vals: Map<str, str>) {
+    let raw = host_str_bytes(if raw_json.is_empty() { "{}" } else { raw_json })
+    let cur = std.json.Cursor.new(raw.view_of())
+    if (try cur.next_doc()) is .Ok(.Some(doc)) && acp_json_kind_or_null(doc) == .Object {
+        let obj = doc
+        loop {
+            let f_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => .None }
+            let .Some(entry) = f_opt else { break }
+            let k = entry.key_str() ?? ""
+            if !k.is_empty() {
+                if (try acp_cursor_raw_str(entry.value)) is .Ok(raw_v) {
+                    vals.insert(k, raw_v)
+                }
+            }
+            continue
+        }
+    }
+}
+
+/// Merges top-level keys of `patch_json` onto `existing_json` while PRESERVING explicit `null`
+/// values (unlike RFC 7396 `json_patch`, which deletes keys mapped to `null`, `#37` #26).
+priv fn dt_json_merge_preserving_null(existing_json: str, patch_json: str) -> str {
+    let vals: Map<str, str> = Map.new()
+    dt_json_collect_raw_fields(existing_json, mut vals)
+    dt_json_collect_raw_fields(patch_json, mut vals)
+    let w = std.json.Writer.with_capacity(existing_json.len() + patch_json.len() + 32u64)
+    w.begin_object()
+    let ks = vals.keys()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if vals.lookup(k) is .Some(raw_v) {
+            w.field_raw(k, raw_v) ?? ()
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
 /// Validates and merges `dispatchTiers`, `dispatchTiersByHost`, `defaultBugReviewer`,
 /// and `defaultBugReviewerByHost` for `tasks.setSettings` (`M-070`), rejecting unknown
 /// or cross-machine agents and cascading reviewer cleanup when a tier is emptied.
@@ -1506,19 +1774,13 @@ pub fn dt_orch_validate_and_merge_settings_tx(
         }
     }
 
-    // Persist validated values (merging per-host maps with existing SQLite values via json_patch).
+    // Persist validated values.
     if tiers_raw is .Some(v) {
         let _ = host_db_set_setting(db, "tasks.dispatchTiers", v, now_ms)?
     }
     if tiers_host_raw is .Some(v) {
         let existing = dt_read_setting_json(db, "tasks.dispatchTiersByHost")? ?? "{}"
-        let merged = {
-            let ms = db.prepare("SELECT json_patch(CASE WHEN json_valid(?1) THEN ?1 ELSE '{}' END, ?2);")?
-            defer ms.finalize_quiet()
-            ms.bind_text(1, existing)?
-            ms.bind_text(2, v)?
-            if ms.step()? is .Row { ms.column_text(0)? } else { v.clone() }
-        }
+        let merged = dt_json_merge_preserving_null(existing, v)
         let _ = host_db_set_setting(db, "tasks.dispatchTiersByHost", merged, now_ms)?
     }
     if rev_raw is .Some(v) {
@@ -1526,13 +1788,7 @@ pub fn dt_orch_validate_and_merge_settings_tx(
     }
     if rev_host_raw is .Some(v) {
         let existing = dt_read_setting_json(db, "tasks.defaultBugReviewerByHost")? ?? "{}"
-        let merged = {
-            let ms = db.prepare("SELECT json_patch(CASE WHEN json_valid(?1) THEN ?1 ELSE '{}' END, ?2);")?
-            defer ms.finalize_quiet()
-            ms.bind_text(1, existing)?
-            ms.bind_text(2, v)?
-            if ms.step()? is .Row { ms.column_text(0)? } else { v.clone() }
-        }
+        let merged = dt_json_merge_preserving_null(existing, v)
         let _ = host_db_set_setting(db, "tasks.defaultBugReviewerByHost", merged, now_ms)?
     }
     // Cascade: if defaultBugReviewer points to a tier that is now empty, clear it.

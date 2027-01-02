@@ -580,8 +580,24 @@ pub fn host_prevalidate_existing_db_ro(
         }
     }
     let ro = HostRoDb.open(db_path)?
-    let (_, existing) = try {
-        host_ro_capture_snapshot(ro)?
+    let existing: Vec<HostAppliedRow> = try {
+        let has_mig: i64 = {
+            let s = ro.prepare("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='schema_migration';")?
+            defer s.finalize_quiet()
+            match s.step()? { .Row => s.column_i64(0), .Done => 0i64 }
+        }
+        let rows: Vec<HostAppliedRow> = []
+        if has_mig > 0i64 {
+            let ms = ro.prepare("SELECT id, checksum FROM schema_migration ORDER BY id;")?
+            defer ms.finalize_quiet()
+            while ms.step()? is .Row {
+                rows.push(HostAppliedRow {
+                    id: ms.column_text_or_empty(0)?,
+                    checksum: ms.column_text_or_empty(1)?,
+                })
+            }
+        }
+        rows
     } catch {
         err => {
             ro.close_quiet()
@@ -708,8 +724,29 @@ pub fn host_apply_migrations(
         applied_now.push(m.id.clone())
     }
 
-    // 4. Post-migration integrity + foreign key gate.
-    host_verify_integrity(db)?
+    // 4. Post-migration integrity + foreign key gate (`#156` #3):
+    //    ALWAYS run when migrations were applied OR when the prior writer did not record a clean
+    //    handoff (`host.clean_handoff_epoch == host.writer_epoch`). Skip the O(DB-size) quick_check
+    //    only on clean warm restarts with zero pending migrations.
+    let prior_clean_handoff = if applied_now.is_empty() && !existing.is_empty() && host_sql_has_table(db, "setting") {
+        let cur_ep: Option<str> = match try host_sql_query_opt_text_1(db, "SELECT value FROM setting WHERE key = ?1 LIMIT 1;", "host.writer_epoch") {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let clean_ep: Option<str> = match try host_sql_query_opt_text_1(db, "SELECT value FROM setting WHERE key = ?1 LIMIT 1;", "host.clean_handoff_epoch") {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        match (cur_ep, clean_ep) {
+            (.Some(a), .Some(b)) if !a.is_empty() && a == b => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+    if !prior_clean_handoff {
+        host_verify_integrity(db)?
+    }
 
     let final_rows = host_read_applied_rows_rw(db)?
     let latest_id = if final_rows.len() > 0 { final_rows[final_rows.len() - 1].id.clone() } else { "" }

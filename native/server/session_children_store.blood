@@ -42,6 +42,115 @@ pub fn NativeChildFlushTracker.take_due(mut t: NativeChildFlushTracker, now_ms: 
     due
 }
 
+priv fn session_bound_child_steps_json(
+    raw_steps_json: str,
+    step_count: u64,
+    truncated: bool,
+    reasons_json: str,
+    max_bytes: u64,
+) -> (str, u64, bool, str) {
+    if raw_steps_json.len() <= max_bytes {
+        return (raw_steps_json.clone(), step_count, truncated, reasons_json.clone())
+    }
+    let items: Vec<str> = []
+    let bytes = host_str_bytes(raw_steps_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if (try cur.next_doc()) is .Ok(.Some(doc)) && acp_json_kind_or_null(doc) == .Array {
+        let iter = doc
+        while acp_json_next_elem(mut iter) is .Some(el) {
+            if (try acp_cursor_raw_str(el)) is .Ok(raw_el) && !raw_el.is_empty() {
+                items.push(raw_el)
+            }
+        }
+    }
+    // Keep as many newest steps as fit within `max_bytes` instead of wiping all steps to `"[]"`.
+    let kept_rev: Vec<str> = []
+    let used: u64 = 2u64 // "[]"
+    let i = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        let sep: u64 = if kept_rev.is_empty() { 0u64 } else { 1u64 }
+        let need = items[i].len() + sep
+        if used + need > max_bytes {
+            break
+        }
+        used += need
+        kept_rev.push(items[i].clone())
+    }
+    // If even the newest single step alone exceeds `max_bytes`, shrink its text/output/input
+    // with `session_max_fitting_length` so the latest step is preserved within budget.
+    if kept_rev.is_empty() && !items.is_empty() && max_bytes > 128u64 {
+        let last_arr = "[${items[items.len() - 1u64]}]"
+        let parsed = parse_child_steps_json(last_arr)
+        if (try parsed.pop()) is .Ok(s) {
+            let field_cap = max_bytes - 128u64
+            let clipped_step = match move s.kind {
+                .Text { text, .. } => SessionChildStep {
+                    seq: s.seq, round: s.round, at_ms: s.at_ms,
+                    kind: .Text { text: session_max_fitting_length(text, field_cap), truncated: true },
+                },
+                .Tool { call_id, name, input, status, output, exit_code, .. } => {
+                    let half = field_cap / 2u64
+                    let inp_c: Option<str> = match input { .Some(v) => .Some(session_max_fitting_length(v, half)), .None => .None }
+                    let out_c: Option<str> = match output { .Some(v) => .Some(session_max_fitting_length(v, half)), .None => .None }
+                    SessionChildStep {
+                        seq: s.seq, round: s.round, at_ms: s.at_ms,
+                        kind: .Tool {
+                            call_id: move call_id, name: move name, input: inp_c, status, output: out_c,
+                            output_truncated: true, exit_code,
+                        },
+                    }
+                },
+                .Status { status, summary, model } => SessionChildStep {
+                    seq: s.seq, round: s.round, at_ms: s.at_ms,
+                    kind: .Status {
+                        status,
+                        summary: match summary { .Some(v) => .Some(session_max_fitting_length(v, field_cap)), .None => .None },
+                        model: move model,
+                    },
+                },
+            }
+            let sw = std.json.Writer.with_capacity(max_bytes)
+            session_write_child_step_json(mut sw, clipped_step)
+            let clipped_json = sw.finish()
+            if clipped_json.len() + 2u64 <= max_bytes {
+                used = clipped_json.len() + 2u64
+                kept_rev.push(clipped_json)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(used)
+    out.push_byte('[')
+    let k = kept_rev.len()
+    let first = true
+    while k > 0u64 {
+        k -= 1u64
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str(kept_rev[k])
+    }
+    out.push_byte(']')
+    let next_reasons = if reasons_json.contains("\"size_limit\"") {
+        reasons_json.clone()
+    } else {
+        let rlist = parse_child_reasons_json(reasons_json)
+        rlist.push(.SizeLimit)
+        let rw = std.json.Writer.with_capacity(64)
+        rw.begin_array()
+        for r in rlist {
+            rw.str(match r {
+                .StepLimit => "step_limit",
+                .SizeLimit => "size_limit",
+                .PrefixEvicted => "prefix_evicted",
+                .SessionGap => "session_gap",
+            })
+        }
+        rw.end_array()
+        rw.finish()
+    }
+    (out.into_str_lossy(), kept_rev.len(), true, next_reasons)
+}
+
 /// Persists all tracked native children for `session_id` into `session_native_child`,
 /// bounding retained rows to `max_children` (default `SESSION_MAX_NATIVE_CHILDREN = 24`).
 pub fn session_native_child_save_all(
@@ -57,8 +166,13 @@ pub fn session_native_child_save_all(
     let cap = if max_children == 0u64 { SESSION_MAX_NATIVE_CHILDREN } else { max_children }
     db.with_transaction() {
         for r in rows {
-            let safe_steps = session_max_fitting_length(r.steps_json, SESSION_MAX_CHILD_BYTES)
-            let final_steps = if safe_steps == r.steps_json { r.steps_json } else { "[]" }
+            let (final_steps, final_step_count, final_truncated, final_reasons) = session_bound_child_steps_json(
+                r.steps_json,
+                r.step_count,
+                r.truncated,
+                r.truncation_reasons_json,
+                SESSION_MAX_CHILD_BYTES,
+            )
             let ins = db.prepare(
                 "INSERT INTO session_native_child (
                    session_id, child_key, parent_key, depth, name, status, background,
@@ -103,11 +217,11 @@ pub fn session_native_child_save_all(
             ins.bind_opt_text(12, r.summary)?
             ins.bind_opt_text(13, r.output)?
             ins.bind_i64(14, r.rounds.to_i64())?
-            ins.bind_i64(15, r.step_count.to_i64())?
+            ins.bind_i64(15, final_step_count.to_i64())?
             ins.bind_i64(16, r.seq.to_i64())?
             ins.bind_i64(17, r.source_seq)?
-            ins.bind_bool(18, r.truncated)?
-            ins.bind_text(19, r.truncation_reasons_json)?
+            ins.bind_bool(18, final_truncated)?
+            ins.bind_text(19, final_reasons)?
             ins.bind_text(20, final_steps)?
             ins.bind_i64(21, r.started_at_ms)?
             ins.bind_i64(22, r.updated_at_ms)?
@@ -329,17 +443,9 @@ pub fn session_native_child_recover_on_boot(
         if live_session_ids.contains(sid) {
             continue
         }
-        let has_bg_live = {
-            let bq = db.prepare(
-                "SELECT 1 FROM session_native_child
-                 WHERE session_id = ?1 AND background = 1 AND no_terminal_event = 0
-                   AND status NOT IN ('completed', 'failed', 'stopped') LIMIT 1;",
-            )?
-            defer bq.finalize_quiet()
-            bq.bind_text(1, sid)?
-            bq.step()? is .Row
-        }
-        total += session_native_child_settle_persisted(db, sid, .Stopped, has_bg_live, at_ms)?
+        // Any session absent from `live_session_ids` did NOT survive restart — settle ALL
+        // non-terminal children (including orphaned background ones) rather than leaving them running.
+        total += session_native_child_settle_persisted(db, sid, .Stopped, false, at_ms)?
     }
     total
 }
@@ -950,7 +1056,7 @@ pub fn host_plan_interrupted_continuations(
         let q = db.prepare(
             "SELECT m.id, m.reply_to_id, m.conversation_id, m.agent_id,
                     COALESCE(u.author, ''), COALESCE(u.text, ''),
-                    c.scope, c.archived, COALESCE(p.archived, 0),
+                    c.scope, c.kind, COALESCE(m.data, ''), c.archived, COALESCE(p.archived, 0),
                     a.deleted_at,
                     (SELECT s.native_id FROM participant pt JOIN session s ON s.id = pt.session_id
                      WHERE pt.conversation_id = m.conversation_id AND pt.agent_id = m.agent_id AND s.retired = 0 LIMIT 1),
@@ -975,22 +1081,37 @@ pub fn host_plan_interrupted_continuations(
             let trig_author = q.column_text(4)?
             let trig_text = q.column_text(5)?
             let scope = q.column_text(6)?
-            let conv_arch = q.column_bool(7)
-            let proj_arch = q.column_bool(8)
-            let agent_del = q.column_i64_opt(9)?.is_some()
-            let has_native = match q.column_text_opt(10)? { .Some(n) if !n.is_empty() => true, _ => false }
-            let has_newer = q.column_bool(11)
-            let queued = host_db_i64_to_u64(q.column_i64(12))
+            let conv_kind = q.column_text(7)?
+            let msg_data = q.column_text(8)?
+            let conv_arch = q.column_bool(9)
+            let proj_arch = q.column_bool(10)
+            let agent_del = q.column_i64_opt(11)?.is_some()
+            let has_native = match q.column_text_opt(12)? { .Some(n) if !n.is_empty() => true, _ => false }
+            let has_newer = q.column_bool(13)
+            let queued = host_db_i64_to_u64(q.column_i64(14))
+            let by_process_end = if !msg_data.trim().is_empty() {
+                let db_bytes = host_str_bytes(msg_data)
+                let dcur = std.json.Cursor.new(db_bytes.view_of())
+                match try dcur.next_doc() {
+                    .Ok(.Some(ddoc)) => {
+                        let code = acp_json_opt_str(ddoc, "code") ?? ""
+                        code == "restart"
+                            || code == "host_restarted"
+                            || acp_json_opt_bool(ddoc, "interruptedByProcessEnd") == .Some(true)
+                    },
+                    _ => false,
+                }
+            } else { false }
             let cont_id = session_continuation_id(reply_id)
             let cont_exists = host_sql_exists_1(db, "SELECT 1 FROM message WHERE id = ?1 LIMIT 1;", cont_id)?
             let plan = session_plan_chat_continuation(SessionChatContinuationInput {
                 interrupted_reply_id: reply_id.clone(),
                 interrupted_trigger_id: trig_id,
-                interrupted_by_process_end: true,
+                interrupted_by_process_end: by_process_end,
                 is_continuation_trigger: session_is_continuation_id(reply_id),
                 has_native_session: has_native,
                 conversation_available: true,
-                conversation_is_task_or_captain: scope == "task" || scope == "captain",
+                conversation_is_task_or_captain: scope == "task" || conv_kind == "captain",
                 conversation_archived: conv_arch,
                 project_archived: proj_arch,
                 agent_available: !agent_del,
@@ -1073,8 +1194,41 @@ pub fn host_plan_interrupted_continuations(
     (chat_plans, task_plans)
 }
 
+/// Executes a single verbatim, tool-less `oneshot` turn across `.Local`, `.Broker`, and `.Remote`
+/// SSH backends, with explicit optional `model_override` and `restricted` enforcement (`#28` #4, `#36` #1).
+pub fn host_api_oneshot_opts(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    agent_id: str,
+    conversation_id: Option<str>,
+    cwd: str,
+    prompt: str,
+    model_override: Option<str>,
+    restricted: bool,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> (str, str, bool) needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let (_, text, status, timed_out) = domain_sess_run_oneshot(
+        db,
+        mut rt,
+        DomainSessOneshotReq {
+            agent_id: agent_id.clone(),
+            runtime_id: "",
+            model: match model_override { .Some(m) => m.clone(), .None => "" },
+            conversation_id: match conversation_id { .Some(c) => c.clone(), .None => "" },
+            cwd: cwd.clone(),
+            prompt: prompt.clone(),
+            schema_raw: .None,
+            restricted,
+            timeout_ms,
+        },
+        now_ms,
+    )?
+    (text, status, timed_out)
+}
+
 /// Executes a single verbatim, tool-less `oneshot` turn (`contexts.ts` `oneshot`), retiring
-/// the naming session immediately afterward.
+/// the naming session immediately afterward. Delegates to `host_api_oneshot_opts`.
 pub fn host_api_oneshot(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1084,85 +1238,8 @@ pub fn host_api_oneshot(
     prompt: str,
     timeout_ms: u64,
     now_ms: i64,
-) -> (str, str, bool) needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
-    let .Some(agent) = host_db_get_agent(db, agent_id)? else {
-        fail ServerError.InvalidArg { detail: "unknown agent '$agent_id' for oneshot" }
-    }
-    let sid = api_next_id(mut rt, "sess-oneshot", now_ms)
-    let row = host_db_ensure_session(db, HostEnsureSessionInput {
-        session_id: sid.clone(), agent_id: .Some(agent.id.clone()), conversation_id: conversation_id.clone(),
-        project_id: .None, task_id: .None, runtime: agent.runtime.clone(), cwd: cwd.clone(),
-        model: agent.model.clone() ?? "", purpose: "naming", at: now_ms,
-    })?
-    defer {
-        if (try host_db_retire_session(db, sid, host_now_ms())) is .Err(_) { () }
-    }
-    let sess = api_open_live_session(db, mut rt, row, .Naming, .None, .None, .None, now_ms)?
-    let turn_id = "oneshot-$sid"
-    let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(prompt.clone()), now_ms)
-    sess.active_turn_id = .Some(turn_id.clone())
-    let b = std.mem.replace(mut sess.backend, .Closed)
-    let init_evs: Vec<DriverEvent> = match move b {
-        .Local { client } => {
-            let r = try client.start_prompt_with_images(turn_id, prompt, [], std.json.Cursor.new("{}"))
-            api_restore_backend(mut sess, .Local { client: move client })
-            match r { .Ok(evs) => move evs, .Err(err) => {
-                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
-                fail err
-            }}
-        },
-        .Broker { conn, gen_fp, native_id, capabilities } => {
-            let pw = std.json.Writer.with_capacity(128 + prompt.len())
-            pw.begin_object()
-            pw.field_str("turnId", turn_id)
-            pw.field_str("input", prompt)
-            pw.end_object()
-            let side: Vec<DriverEvent> = []
-            let cr = host_broker_session_control(mut conn, HostBrokerControlReq {
-                native_id: native_id.clone(), host_id: sid.clone(), op: "prompt", args_json: pw.finish(),
-            }, timeout_ms, mut side)
-            api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
-            if cr is .Err(msg) {
-                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
-                fail ServerError.Process { detail: msg }
-            }
-            move side
-        },
-        other => { api_restore_backend(mut sess, move other); [] },
-    }
-    let acc = std.bytes.Bytes.with_capacity(256)
-    let done = false
-    let status = "completed"
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    let cur_evs: Vec<DriverEvent> = move init_evs
-    loop {
-        for ev in move cur_evs {
-            match ev.payload {
-                .TextDelta { text } => acc.push_str(text),
-                .TurnEnded { status: st, .. } => { status = st; done = true },
-                .Exited { .. } => { status = "failed"; done = true },
-                _ => (),
-            }
-        }
-        if done || std.sys.Clock.now() >= deadline { break }
-        let bp = std.mem.replace(mut sess.backend, .Closed)
-        cur_evs = match move bp {
-            .Local { client } => {
-                let got = client.poll_events(10u64)
-                api_restore_backend(mut sess, .Local { client: move client })
-                move got
-            },
-            .Broker { conn, gen_fp, native_id, capabilities } => {
-                let got = host_broker_poll_events(mut conn, sid)
-                api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
-                move got
-            },
-            other => { api_restore_backend(mut sess, move other); done = true; [] },
-        }
-    }
-    let timed_out = !done
-    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_done", 150u64)
-    if timed_out { ("", "aborted", true) } else { (acc.into_str_lossy().trim(), status, false) }
+) -> (str, str, bool) needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    host_api_oneshot_opts(db, mut rt, agent_id, conversation_id, cwd, prompt, .None, false, timeout_ms, now_ms)?
 }
 
 /// Opens a provisional chat session before committing a conversation handoff (`contexts.ts` `prepareHandoff`).
@@ -1173,7 +1250,7 @@ pub fn host_api_prepare_handoff(
     conversation_id: str,
     cwd: str,
     now_ms: i64,
-) -> (str, Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> (str, Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     let .Some(agent) = host_db_get_agent(db, agent_id)? else {
         fail ServerError.InvalidArg { detail: "unknown agent '$agent_id' for handoff" }
     }
@@ -1224,15 +1301,22 @@ pub fn host_session_hydrate_context_from_db(
         let at_ms: Option<i64> = match try q.column_i64_opt(3) { .Ok(v) => v, .Err(_) => .None }
         let comp: Option<i64> = match try q.column_i64_opt(4) { .Ok(v) => v, .Err(_) => .None }
         let cmod: Option<str> = match try q.column_text_opt(5) { .Ok(v) => v, .Err(_) => .None }
-        let reason = session_context_reason_from_db(rsn)
-        if used.is_some() || win.is_some() || reason != .Missing {
-            ctx.reading = SessionContextSaved {
+        let has_saved = used.is_some() || win.is_some() || at_ms.is_some() || rsn.is_some() || comp.is_some()
+        if has_saved {
+            let reason = session_context_reason_from_db(rsn)
+            let saved = SessionContextSaved {
                 model: cmod ?? ctx.reading.model.clone(),
                 used,
                 window: win,
                 observed_at_ms: at_ms ?? ctx.reading.observed_at_ms,
                 compacted_at_ms: comp,
                 reason,
+            }
+            let restored = session_context_restore(.Some(saved), ctx.reading.model, ctx.reading.observed_at_ms)
+            let model_changed = restored.reason == .ModelChanged && reason != .ModelChanged
+            ctx.reading = restored
+            if model_changed {
+                ctx.dirty_for_save = true
             }
             if at_ms is .Some(obs) && obs > ctx.latest_report_at_ms {
                 ctx.latest_report_at_ms = obs
@@ -1294,7 +1378,9 @@ pub fn host_session_reconcile_codex_totals(
     let cr_tot = totals.cache_read ?? 0i64
     let cw_tot = totals.cache_write ?? 0i64
     let r_tot = totals.reasoning ?? 0i64
-    let d_in = if totals.input > prev_in { totals.input - prev_in } else { 0i64 }
+    let cached_tot = cr_tot + cw_tot
+    let non_cache_in = if totals.input > cached_tot { totals.input - cached_tot } else { 0i64 }
+    let d_in = if non_cache_in > prev_in { non_cache_in - prev_in } else { 0i64 }
     let d_out = if totals.output > prev_out { totals.output - prev_out } else { 0i64 }
     let d_cr = if cr_tot > prev_cr { cr_tot - prev_cr } else { 0i64 }
     let d_cw = if cw_tot > prev_cw { cw_tot - prev_cw } else { 0i64 }
@@ -1316,7 +1402,7 @@ pub fn host_session_reconcile_codex_totals(
             cache_read: d_cr,
             cache_write: d_cw,
             reasoning: if totals.reasoning.is_some() { .Some(d_r) } else { .None },
-            total_tokens: d_in + d_out,
+            total_tokens: d_in + d_out + d_cr + d_cw,
         },
         cache_reported: totals.cache_read.is_some() || totals.cache_write.is_some(),
         cache_write_1h: .None,

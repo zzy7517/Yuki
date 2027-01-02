@@ -38,24 +38,94 @@ pub fn domain_plugins_memory_log_entry() -> PluginManifestEntry {
     }
 }
 
-/// Resolves whether `yuki.memory-log` is enabled from `setting('memory.logIndexEnabled')`
-/// or Node-compat `setting('memory.config')` (`logIndexEnabled` boolean OR legacy
-/// `{ provider: "sqlite", enabled: true }`, matching `apps/host/src/memory/index.ts:189-196`).
+/// Resolves whether `yuki.memory-log` is enabled, matching `host_mcp_memory_tools_enabled`
+/// (`domain_memory.blood:325-333`, `host_api_mcp_wire.blood:198-206`): defaults to `true` when
+/// unset, checking `memory.logIndexEnabled`, then `leader.memory.logIndexEnabled`, then legacy
+/// `memory.config.logIndexEnabled`.
 pub fn dplug_memory_log_is_enabled(db: SqliteDb) -> bool needs { SqliteFfi } {
+    if !host_sql_has_table(db, "setting") {
+        return true
+    }
     if (try host_db_get_setting(db, "memory.logIndexEnabled")) is .Ok(.Some(row)) {
         let v = host_ascii_lower(row.value.trim())
-        return v == "true" || v == "1"
+        return v != "false" && v != "0"
+    }
+    if (try host_db_get_setting(db, "leader.memory")) is .Ok(.Some(row)) {
+        let bytes = host_str_bytes(if row.value.is_empty() { "{}" } else { row.value })
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if host_json_parse_object(mut cur) is .Ok(doc) {
+            if acp_json_opt_bool(doc, "logIndexEnabled") is .Some(flag) { return flag }
+        }
     }
     if (try host_db_get_setting(db, "memory.config")) is .Ok(.Some(row)) {
         let bytes = host_str_bytes(if row.value.is_empty() { "{}" } else { row.value })
         let cur = std.json.Cursor.new(bytes.view_of())
         if host_json_parse_object(mut cur) is .Ok(doc) {
             if acp_json_opt_bool(doc, "logIndexEnabled") is .Some(flag) { return flag }
-            let provider = acp_json_opt_str(doc, "provider") ?? ""
-            if provider == "sqlite" && acp_json_opt_bool(doc, "enabled") == .Some(true) { return true }
         }
     }
-    false
+    true
+}
+
+/// Pure sanitizer for plugin worker `KEY=VALUE` environment vectors:
+/// - Strips `YUKI_SUPERVISOR*` secrets via canonical `host_is_supervisor_env_key` (`#36` #2, `#154` #7).
+/// - Injects `NODE_USE_ENV_PROXY=1` when `HTTP_PROXY`/`HTTPS_PROXY` (upper/lower) is non-empty
+///   and `NODE_USE_ENV_PROXY` is unset (`#62` P0-1) so Node's `fetch()` and `WebSocket` honor proxies.
+pub fn dplug_sanitize_worker_env(raw_pairs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(raw_pairs.len() + 1u64)
+    let has_proxy = false
+    let has_node_env_proxy = false
+    for i in 0..raw_pairs.len() {
+        let entry = raw_pairs[i]
+        if host_str_find_byte(entry, '=', 0u64) is .Some(eq) {
+            let key = host_str_slice(entry, 0u64, eq)
+            if host_is_supervisor_env_key(key) {
+                continue
+            }
+            let val = host_str_slice(entry, eq + 1u64, entry.len()).trim()
+            if key == "NODE_USE_ENV_PROXY" {
+                has_node_env_proxy = true
+            } else if !val.is_empty()
+                && (key == "HTTP_PROXY"
+                    || key == "HTTPS_PROXY"
+                    || key == "http_proxy"
+                    || key == "https_proxy")
+            {
+                has_proxy = true
+            }
+        }
+        out.push(entry.clone())
+    }
+    if has_proxy && !has_node_env_proxy {
+        out.push("NODE_USE_ENV_PROXY=1")
+    }
+    out
+}
+
+/// Builds the sanitized process environment for the isolated JS plugin host worker.
+pub fn dplug_build_worker_env() -> Vec<str> needs { std.sys.Env } {
+    dplug_sanitize_worker_env(host_sanitized_child_env())
+}
+
+/// Parses a JSON array of non-empty strings (used for `toolInstructions` from `plugin.activate`).
+pub fn dplug_parse_tool_instructions_json(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() || raw == "[]" { return out }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let arr_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(arr) = arr_opt else { return out }
+    if acp_json_kind_or_null(arr) != .Array { return out }
+    loop {
+        let .Ok(.Some(item)) = (try arr.next_elem()) else { break }
+        if (try item.as_str()) is .Ok(s) {
+            let trimmed = s.trim()
+            if !trimmed.is_empty() && !host_vec_contains_str(out, trimmed) {
+                out.push(trimmed)
+            }
+        }
+    }
+    out
 }
 
 priv fn dplug_opt_nonempty_param(params_opt: Option<std.json.Cursor>, key: str) -> Option<str> {
@@ -438,29 +508,6 @@ priv fn dplug_ws_call_status(
 ) -> Result<str, ExtServeHostCallError> needs {
     SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
 } {
-    if !target.is_local {
-        if target.root_path.is_empty() { return dplug_cb_err(-32_000, "no_workspace", "This workspace is unavailable") }
-        let scope = dws_make_scope(DwsScopeParts {
-            owner_kind: "task",
-            owner_id: target.task_id.clone(),
-            directory_id: target.directory_id.clone(),
-            machine_id: target.machine_id.clone(),
-        })
-        let pw = std.json.Writer.with_capacity(256)
-        pw.begin_object()
-        pw.field_str("root", target.root_path)
-        pw.field_str("scope", scope)
-        pw.field_bool("refreshRemote", false)
-        if target.base_ref is .Some(b) { pw.field_str("base", b) }
-        pw.end_object()
-        return match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.status", pw.finish(), 20_000u64, .Some("workspace.status")) {
-            .Ok((raw, _)) => match dws_extract_remote_status_or_err(raw) {
-                .Ok(sjson) => .Ok(sjson),
-                .Err((code, msg)) => dplug_cb_err(-32_000, code, msg),
-            },
-            .Err((code, msg)) => dplug_cb_err(-32_000, code, msg),
-        }
-    }
     let aw = std.json.Writer.with_capacity(128)
     aw.begin_object()
     aw.field_str("taskId", target.task_id)
@@ -485,37 +532,6 @@ priv fn dplug_ws_call_diff(
 ) -> Result<str, ExtServeHostCallError> needs {
     SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
 } {
-    if !target.is_local {
-        if target.root_path.is_empty() { return dplug_cb_err(-32_000, "no_workspace", "This workspace is unavailable") }
-        let scope = dws_make_scope(DwsScopeParts {
-            owner_kind: "task",
-            owner_id: target.task_id.clone(),
-            directory_id: target.directory_id.clone(),
-            machine_id: target.machine_id.clone(),
-        })
-        let pw = std.json.Writer.with_capacity(256)
-        pw.begin_object()
-        pw.field_str("root", target.root_path)
-        pw.field_str("scope", scope)
-        pw.field_str("path", path)
-        if from_opt is .Some(f) && !f.is_empty() { pw.field_str("from", f) }
-        if committed_opt is .Some(c) && !c.is_empty() { pw.field_str("committed", c) }
-        pw.end_object()
-        return match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.diff", pw.finish(), 20_000u64, .Some("workspace.diff")) {
-            .Ok((raw, _)) => {
-                let rb = host_str_bytes(raw)
-                let rc = std.json.Cursor.new(rb.view_of())
-                if host_json_parse_object(mut rc) is .Ok(rdoc) {
-                    if acp_json_opt_str(rdoc, "error") is .Some(ec) && !ec.is_empty() {
-                        return dplug_cb_err(-32_000, ec, "remote workspace diff failed: $ec")
-                    }
-                    if acp_json_opt_field(rdoc, "diff").is_some() { return .Ok(dplug_raw_field(rdoc, "diff", raw)) }
-                }
-                .Ok(raw)
-            },
-            .Err((code, msg)) => dplug_cb_err(-32_000, code, msg),
-        }
-    }
     let aw = std.json.Writer.with_capacity(256)
     aw.begin_object()
     aw.field_str("taskId", target.task_id)
@@ -692,29 +708,13 @@ priv fn dplug_ws_handle_read_diffs(
     items_buf.push_byte(']')
     let items_json = items_buf.into_str_lossy()
 
-    let batch_raw = if !target.is_local {
-        if target.root_path.is_empty() { return dplug_cb_err(-32_000, "no_workspace", "This workspace is unavailable") }
-        let scope = dws_make_scope(DwsScopeParts {
-            owner_kind: "task",
-            owner_id: target.task_id.clone(),
-            directory_id: target.directory_id.clone(),
-            machine_id: target.machine_id.clone(),
-        })
-        let c_part = match committed_opt { .Some(c) => ",\"committed\":${std.json.encode<str>(c)}", .None => "" }
-        let req_p = "{\"root\":${std.json.encode<str>(target.root_path)},\"scope\":${std.json.encode<str>(scope)},\"items\":$items_json$c_part}"
-        match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.diffBatch", req_p, 20_000u64, .Some("workspace.diffBatch")) {
-            .Ok((raw, _)) => raw,
-            .Err((code, msg)) => return dplug_cb_err(-32_000, code, msg),
-        }
-    } else {
-        let d_part = match req_dir_id { .Some(d) => ",\"directoryId\":${std.json.encode<str>(d)}", .None => "" }
-        let c_part = match committed_opt { .Some(c) => ",\"committed\":${std.json.encode<str>(c)}", .None => "" }
-        let req_a = "{\"taskId\":${std.json.encode<str>(task_id)}$d_part$c_part,\"items\":$items_json}"
-        match domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diffBatch", req_a, CallerContext.local(0u64, now_ms), now_ms) {
-            .Some(.Ok { result_json, .. }) => result_json,
-            .Some(.Err { message, problem_code }) => return dplug_cb_err(-32_000, problem_code ?? "workspace_error", message),
-            .None => return dplug_cb_err(-32_000, "workspace_unavailable", "taskWorkspace.diffBatch unavailable"),
-        }
+    let d_part = match req_dir_id { .Some(d) => ",\"directoryId\":${std.json.encode<str>(d)}", .None => "" }
+    let c_part = match committed_opt { .Some(c) => ",\"committed\":${std.json.encode<str>(c)}", .None => "" }
+    let req_a = "{\"taskId\":${std.json.encode<str>(task_id)}$d_part$c_part,\"items\":$items_json}"
+    let batch_raw = match domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diffBatch", req_a, CallerContext.local(0u64, now_ms), now_ms) {
+        .Some(.Ok { result_json, .. }) => result_json,
+        .Some(.Err { message, problem_code }) => return dplug_cb_err(-32_000, problem_code ?? "workspace_error", message),
+        .None => return dplug_cb_err(-32_000, "workspace_unavailable", "taskWorkspace.diffBatch unavailable"),
     }
     let bbytes = host_str_bytes(batch_raw)
     let bcur = std.json.Cursor.new(bbytes.view_of())
@@ -747,19 +747,9 @@ priv fn dplug_ws_handle_read_diffs(
     .Ok(out.into_str_lossy())
 }
 
-priv fn dplug_truncate_utf8_chars(text: str, max_chars: u64) -> str {
-    let chars: u64 = 0u64
-    let byte_pos: u64 = 0u64
-    let n = text.len()
-    while byte_pos < n && chars < max_chars {
-        let lead = text.byte(byte_pos)
-        let step: u64 = if lead < 0x80u8 { 1u64 } else if (lead & 0xE0u8) == 0xC0u8 { 2u64 } else if (lead & 0xF0u8) == 0xE0u8 { 3u64 } else if (lead & 0xF8u8) == 0xF0u8 { 4u64 } else { 1u64 }
-        if byte_pos + step > n { break }
-        byte_pos += step
-        chars += 1u64
-    }
-    if byte_pos >= n { return text.clone() }
-    "${host_str_slice(text, 0u64, byte_pos)}\n…(truncated)"
+priv fn dplug_truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    "${host_utf8_prefix(text, max_bytes)}\n…(truncated)"
 }
 
 priv fn dplug_ws_handle_read_project_docs(
@@ -778,57 +768,43 @@ priv fn dplug_ws_handle_read_project_docs(
     out.push_str("{\"docs\":[")
     let written: u64 = 0u64
     let caller = CallerContext.local(0u64, now_ms)
+    let eff_dir_part = if !target.directory_id.is_empty() {
+        ",\"directoryId\":${std.json.encode<str>(target.directory_id)}"
+    } else {
+        ""
+    }
     for i in 0..doc_paths.len() {
         let doc_path = doc_paths[i]
-        let content_opt: Option<str> = if target.is_local {
-            let d_part = match req_dir_id { .Some(d) => ",\"directoryId\":${std.json.encode<str>(d)}", .None => "" }
-            let args = "{\"taskId\":${std.json.encode<str>(task_id)},\"path\":${std.json.encode<str>(doc_path)}$d_part}"
-            match domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", args, caller, now_ms) {
-                .Some(.Ok { result_json, .. }) => {
-                    let fb = host_str_bytes(result_json)
-                    let fc = std.json.Cursor.new(fb.view_of())
-                    match host_json_parse_object(mut fc) {
-                        .Ok(fdoc) if (acp_json_opt_str(fdoc, "kind") ?? "") == "text" => {
-                            if acp_json_opt_field(fdoc, "lines") is .Some(larr) && acp_json_kind_or_null(larr) == .Array {
-                                let joined = std.bytes.Bytes.with_capacity(1024)
-                                let it = larr
-                                let lc: u64 = 0u64
-                                loop {
-                                    let .Some(el) = acp_json_next_elem(mut it) else { break }
-                                    if (try el.as_str()) is .Ok(line) {
-                                        if lc > 0 { joined.push_byte('\n') }
-                                        joined.push_str(line)
-                                        lc += 1u64
-                                    }
+        let args = "{\"taskId\":${std.json.encode<str>(task_id)},\"path\":${std.json.encode<str>(doc_path)}$eff_dir_part}"
+        let content_opt: Option<str> = match domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", args, caller, now_ms) {
+            .Some(.Ok { result_json, .. }) => {
+                let fb = host_str_bytes(result_json)
+                let fc = std.json.Cursor.new(fb.view_of())
+                match host_json_parse_object(mut fc) {
+                    .Ok(fdoc) if (acp_json_opt_str(fdoc, "kind") ?? "") == "text" => {
+                        if acp_json_opt_field(fdoc, "lines") is .Some(larr) && acp_json_kind_or_null(larr) == .Array {
+                            let joined = std.bytes.Bytes.with_capacity(1024)
+                            let it = larr
+                            let lc: u64 = 0u64
+                            loop {
+                                let .Some(el) = acp_json_next_elem(mut it) else { break }
+                                if (try el.as_str()) is .Ok(line) {
+                                    if lc > 0 { joined.push_byte('\n') }
+                                    joined.push_str(line)
+                                    lc += 1u64
                                 }
-                                let txt = joined.into_str_lossy()
-                                if txt.trim().is_empty() { .None } else { .Some(txt) }
-                            } else { .None }
-                        },
-                        _ => .None,
-                    }
-                },
-                _ => .None,
-            }
-        } else if !target.root_path.is_empty() {
-            let rp = "{\"root\":${std.json.encode<str>(target.root_path)},\"args\":[\"show\",${std.json.encode<str>("HEAD:$doc_path")}]}"
-            match ssh_remote_machine_rpc(db, rt, target.machine_id, "git.run", rp, 10_000u64, .None) {
-                .Ok((raw, _)) => {
-                    let rb = host_str_bytes(raw)
-                    let rc = std.json.Cursor.new(rb.view_of())
-                    match host_json_parse_object(mut rc) {
-                        .Ok(rdoc) if acp_json_bool_or(rdoc, "ok", false) => {
-                            let txt = acp_json_opt_str(rdoc, "stdout") ?? ""
+                            }
+                            let txt = joined.into_str_lossy()
                             if txt.trim().is_empty() { .None } else { .Some(txt) }
-                        },
-                        _ => .None,
-                    }
-                },
-                .Err(_) => .None,
-            }
-        } else { .None }
+                        } else { .None }
+                    },
+                    _ => .None,
+                }
+            },
+            _ => .None,
+        }
         if content_opt is .Some(raw_content) {
-            let capped = dplug_truncate_utf8_chars(raw_content, DPLUG_MAX_PROJECT_DOC_CHARS)
+            let capped = dplug_truncate_utf8(raw_content, DPLUG_MAX_PROJECT_DOC_CHARS)
             if written > 0 { out.push_byte(',') }
             written += 1u64
             out.push_str("{\"path\":${std.json.encode<str>(doc_path)},\"content\":${std.json.encode<str>(capped)}}")
@@ -920,7 +896,7 @@ priv fn dplug_run_cli_capture(
     for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
     if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
     let opts = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false,
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
     }
     let child = match try std.sys.spawn_io(cmd, opts) { .Ok(c) => move c, .Err(_) => return .None }
     let stdout = std.bytes.Bytes.with_capacity(4096)
@@ -934,7 +910,7 @@ priv fn dplug_run_cli_capture(
         match try child.read_stdout_within(mut stdout, step) {
             .Ok(0u64) => break,
             .Ok(_) => if stdout.len() > max_bytes { ok = false; break },
-            .Err(std.sys.IoError { kind: .TimedOut, .. }) => continue,
+            .Err(err) if ext_serve_is_transient_read_err(err) => continue,
             .Err(_) => { ok = false; break },
         }
     }
@@ -1016,9 +992,7 @@ pub fn dplug_encode_pr_file_diff(row: std.json.Cursor, is_lab: bool) -> Option<(
             cur_nl = nl
             seen_ol = 0i64
             seen_nl = 0i64
-            hunks_buf.push_str("{\"oldStart\":$os,\"oldLines\":$ol,\"newStart\":$ns,\"newLines\":$nl")
-            if !heading.is_empty() { hunks_buf.push_str(",\"heading\":${std.json.encode<str>(heading)}") }
-            hunks_buf.push_str(",\"lines\":[")
+            hunks_buf.push_str("{\"oldStart\":$os,\"oldLines\":$ol,\"newStart\":$ns,\"newLines\":$nl,\"heading\":${std.json.encode<str>(heading)},\"lines\":[")
             continue
         }
         if in_hunk && !line.is_empty() {
@@ -1029,7 +1003,7 @@ pub fn dplug_encode_pr_file_diff(row: std.json.Cursor, is_lab: bool) -> Option<(
                     else if pfx == '-' { minus += 1i64; seen_ol += 1i64; "del" }
                     else { seen_ol += 1i64; seen_nl += 1i64; "context" }
                 let body = host_str_slice(line, 1u64, line.len())
-                let capped = if body.len() > DPLUG_PR_LINE_MAX_BYTES { truncated = true; dplug_truncate_utf8_chars(body, 1024u64) } else { body }
+                let capped = if body.len() > DPLUG_PR_LINE_MAX_BYTES { truncated = true; dplug_truncate_utf8(body, 1024u64) } else { body }
                 if line_in_hunk > 0 { hunks_buf.push_byte(',') }
                 line_in_hunk += 1u64
                 shown += 1u64
@@ -1107,6 +1081,7 @@ priv fn dplug_ws_handle_read_pr_diff(
     let diff_count: u64 = 0u64
     let used_bytes: u64 = 0u64
     let truncated = false
+    let any_over_cap = false
     let seen: Set<str> = Set.new()
     let page: u64 = 1u64
     while page <= 5u64 {
@@ -1128,7 +1103,12 @@ priv fn dplug_ws_handle_read_pr_diff(
             if acp_json_kind_or_null(item) != .Object { truncated = true; continue }
             let .Some((fpath, djson, dtrunc)) = dplug_encode_pr_file_diff(item, link.is_lab) else { truncated = true; continue }
             if seen.contains(fpath) { truncated = true; continue }
-            if used_bytes + djson.len() + 2u64 > DPLUG_PR_DIFF_MAX_BYTES { truncated = true; over_cap = true; continue }
+            if used_bytes + djson.len() + 2u64 > DPLUG_PR_DIFF_MAX_BYTES {
+                truncated = true
+                over_cap = true
+                any_over_cap = true
+                continue
+            }
             seen.insert(fpath)
             if diff_count > 0 { diffs_buf.push_byte(',') }
             diffs_buf.push_str(djson)
@@ -1138,6 +1118,9 @@ priv fn dplug_ws_handle_read_pr_diff(
         }
         if page_len < 100u64 || over_cap { break }
         if count_opt is .Some(c) && (page * 100u64).to_i64() >= c { break }
+        if page == 5u64 && page_len == 100u64 && count_opt.is_none() {
+            truncated = true
+        }
         page += 1u64
     }
     diffs_buf.push_byte(']')
@@ -1148,7 +1131,7 @@ priv fn dplug_ws_handle_read_pr_diff(
     if head_sha != after_head || base_sha != after_base || count_opt != after_count { return .Ok("{\"diff\":{\"error\":\"changed\"}}") }
     if count_opt is .Some(c) && c.to_u64() != diff_count { truncated = true }
     if diff_count == 0u64 && truncated {
-        let ek = if used_bytes >= DPLUG_PR_DIFF_MAX_BYTES { "too_large" } else { "unavailable" }
+        let ek = if any_over_cap { "too_large" } else { "unavailable" }
         return .Ok("{\"diff\":{\"error\":\"$ek\"}}")
     }
     let trunc_s = if truncated { "true" } else { "false" }
@@ -1287,7 +1270,7 @@ pub fn dplug_svc_handle_review_session(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> Result<str, ExtServeHostCallError> needs {
-    SqliteFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
 } {
     let input_opt = acp_json_opt_field(doc, "input")
     let prompt = match input_opt { .Some(inp) => acp_json_opt_str(inp, "prompt") ?? "", .None => "" }
@@ -1343,9 +1326,17 @@ pub fn dplug_svc_handle_review_session(
                 model: s.column_text_opt(3)?,
                 machine_id: s.column_text_opt(4)?,
             }
-            // `host_api_oneshot` runs local/broker ACP sessions, so restrict reviewer
-            // candidates to primary-machine agents (never silently pick a remote SSH agent).
-            if dplug_is_primary_machine(primary_id, cand.machine_id) {
+            // Match legacy `services.ts:305-315`: accept primary-machine agents and any remote
+            // SSH/Devbox agent whose machine is currently online (`host_api_oneshot_opts` runs
+            // local, broker, and remote SSH sessions).
+            let online = if dplug_is_primary_machine(primary_id, cand.machine_id) {
+                true
+            } else if cand.machine_id is .Some(mid) {
+                da_check_machine_online(db, rt, mid).is_ok()
+            } else {
+                false
+            }
+            if online {
                 candidates.push(cand)
             }
         }
@@ -1373,7 +1364,9 @@ pub fn dplug_svc_handle_review_session(
         .Some(p) if !p.is_empty() => p,
         _ => if !rt.subs.default_cwd.is_empty() { rt.subs.default_cwd.clone() } else { rt.subs.data_dir.clone() },
     }
-    match try host_api_oneshot(db, mut rt, reviewer.id, .None, cwd, prompt, timeout_ms, now_ms) {
+    // Pass `restricted: true` (`#36` #1 / legacy `services.ts:346`) so second-perspective
+    // review sessions run read-only with no workspace write/shell/MCP mutation capabilities.
+    match try host_api_oneshot_opts(db, mut rt, reviewer.id, .None, cwd, prompt, .None, true, timeout_ms, now_ms) {
         .Ok((text, status, timed_out)) => {
             if timed_out || status != "completed" || text.trim().is_empty() {
                 let reason = if timed_out { "Review session timed out." } else { "Review session returned empty output." }
@@ -1399,8 +1392,60 @@ pub fn dplug_svc_handle_review_session(
 // M-103: MCP Tool Bridge (`domain_plugins_register_mcp_tools` + `plugin.callTool`)
 // ============================================================================
 
+priv fn dplug_is_builtin_plugin_tool(name: str) -> bool {
+    name == "render_ui" || name == "show_widget" || name == "read_widget_guide"
+}
+
+priv fn dplug_is_known_plugin_tool(mgr: DomainPluginsManager, name: str) -> bool {
+    dplug_is_builtin_plugin_tool(name) || host_vec_contains_str(mgr.known_plugin_tools, name)
+}
+
+priv fn dplug_strip_instruction(text: str, needle: str) -> str {
+    if needle.is_empty() || !text.contains(needle) { return text.clone() }
+    let s = text.replace("\n\n$needle", "")
+    let s2 = s.replace("$needle\n\n", "")
+    s2.replace(needle, "").trim()
+}
+
+priv fn dplug_sync_instructions(
+    mut srv: HostMcpServer,
+    known_plugin_instructions: Vec<str>,
+    wanted_instructions: Vec<str>,
+) {
+    // Strip stale instructions from disabled/crashed plugins without clobbering base server instructions (`#114` #3b).
+    if srv.instructions is .Some(existing) {
+        let cur = existing.clone()
+        for i in 0..known_plugin_instructions.len() {
+            let k = known_plugin_instructions[i].trim()
+            if !k.is_empty() && !host_vec_contains_str(wanted_instructions, k) {
+                cur = dplug_strip_instruction(cur, k)
+            }
+        }
+        srv.instructions = if cur.is_empty() { .None } else { .Some(cur) }
+    }
+    for i in 0..wanted_instructions.len() {
+        let inst = wanted_instructions[i].trim()
+        if inst.is_empty() { continue }
+        match srv.instructions {
+            .None => srv.instructions = .Some(inst),
+            .Some(existing) => {
+                if !existing.contains(inst) {
+                    srv.instructions = .Some("$existing\n\n$inst")
+                }
+            },
+        }
+    }
+}
+
+priv fn dplug_flush_recovered_events(mut rt: HostRuntimeState, move peer_events: Vec<HostWireOutboundEvent>) {
+    for ev in move peer_events {
+        rt.recovered_events.push(move ev)
+    }
+}
+
 /// Mounts all session MCP tools (`render_ui`, `show_widget`, `read_widget_guide`, etc.)
-/// contributed by currently active plugins with `mcp:tools` capability into `HostMcpServer`.
+/// AND `toolInstructions` contributed by currently active plugins with `mcp:tools` capability
+/// into `HostMcpServer`, cleanly unregistering disabled plugin tools from both `.Plugins` and `.Yuki` servers.
 pub fn domain_plugins_register_mcp_tools(
     mgr: DomainPluginsManager,
     mut srv: HostMcpServer,
@@ -1408,6 +1453,7 @@ pub fn domain_plugins_register_mcp_tools(
     srv.allow_role(.Plugins)
     let wanted: Vec<PluginToolEntry> = []
     let wanted_names: Set<str> = Set.new()
+    let wanted_instructions: Vec<str> = []
     for i in 0..mgr.active.len() {
         let act = mgr.active[i]
         let has_cap = match dplug_find_entry(mgr.entries, act.token.plugin_id) {
@@ -1427,11 +1473,17 @@ pub fn domain_plugins_register_mcp_tools(
                 })
             }
         }
+        for k in 0..act.tool_instructions.len() {
+            let inst = act.tool_instructions[k]
+            if !inst.is_empty() && !host_vec_contains_str(wanted_instructions, inst) {
+                wanted_instructions.push(inst.clone())
+            }
+        }
     }
     let prev_names = srv.visible_tool_names()
     for i in 0..prev_names.len() {
         let pname = prev_names[i]
-        if !wanted_names.contains(pname) && srv.role == .Plugins {
+        if !wanted_names.contains(pname) && (srv.role == .Plugins || dplug_is_known_plugin_tool(mgr, pname)) {
             let _ = srv.unregister_tool(pname)
         }
     }
@@ -1448,7 +1500,32 @@ pub fn domain_plugins_register_mcp_tools(
         })?
         registered += 1u64
     }
+    dplug_sync_instructions(mut srv, mgr.known_tool_instructions, wanted_instructions)
     registered
+}
+
+/// Returns true iff a live session with `mcp_role` should mount/sync plugin MCP tools (`#114` #3a).
+/// Excludes `.Naming`, `.Schedule`, and `.BugReviewer` (matching `host_api_mcp_wire.blood:306-326`).
+pub fn dplug_should_sync_session_mcp(role: Option<HostSessionMcpRole>) -> bool {
+    match role {
+        .Some(.Naming) | .Some(.Schedule) | .Some(.BugReviewer) => false,
+        _ => true,
+    }
+}
+
+/// Refreshes every live chat session's attached `HostMcpServer` after plugin enable/disable/crash/restore (`#36` #6, `#114` #3a).
+pub fn dplug_sync_live_sessions_mcp(mgr: DomainPluginsManager, mut rt: HostRuntimeState) {
+    for i in 0..rt.sessions.len() {
+        if std.mem.replace(mut rt.sessions[i].mcp_server, .None) is .Some(srv) {
+            if dplug_should_sync_session_mcp(rt.sessions[i].mcp_role) {
+                match try domain_plugins_register_mcp_tools(mgr, mut srv) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+            rt.sessions[i].mcp_server = .Some(move srv)
+        }
+    }
 }
 
 priv fn dplug_parse_tool_call_result(result_json: str) -> HostMcpToolCallResult {
@@ -1491,7 +1568,14 @@ pub fn domain_plugins_call_mcp_tool(
         }
         if owner_token.is_some() { break }
     }
-    let .Some(token) = owner_token else { dplug_return_manager(mut rt, move mgr); return .None }
+    let .Some(token) = owner_token else {
+        let disabled_plugin_tool = dplug_is_known_plugin_tool(mgr, tool_name)
+        dplug_return_manager(mut rt, move mgr)
+        if disabled_plugin_tool {
+            return .Some(HostMcpToolCallResult.err_text("This plugin is disabled for the current session."))
+        }
+        return .None
+    }
     let safe_args = match ext_serve_validate_compact_json_object(args_json) {
         .Ok(v) => v,
         .Err(err) => { dplug_return_manager(mut rt, move mgr); return .Some(HostMcpToolCallResult.err_text(err.format())) },
@@ -1510,46 +1594,21 @@ pub fn domain_plugins_call_mcp_tool(
     let entries_snapshot = dplug_clone_entries(mgr.entries)
     let rid = mgr.host.next_req_id
     mgr.host.next_req_id += 1
+    mgr.last_invoked_plugin = .Some(token.plugin_id.clone())
+    mgr.last_invoked_ms = now_ms
     let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.callTool\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"toolName\":${std.json.encode<str>(tool_name)},\"arguments\":$safe_args,\"context\":$safe_ctx}}"
     let outcome = dplug_raw_worker_rpc(db, ext_db, mut rt, mut mgr, entries_snapshot, token, req_json, rid, now_ms, 15_000u64, mut peer_events)
+    dplug_flush_recovered_events(mut rt, move peer_events)
     let res = match outcome {
         .Ok { result_json, .. } => dplug_parse_tool_call_result(result_json),
         .RejectedStale => HostMcpToolCallResult.err_text("This plugin is disabled for the current session."),
-        .Faulted { error, crashed, .. } => {
-            if crashed { mgr.teardown_after_crash(ext_db, mut rt, now_ms) }
+        .Faulted { plugin_id, error, crashed, .. } => {
+            if crashed { mgr.teardown_after_crash(ext_db, mut rt, now_ms, .Some(plugin_id)) }
             HostMcpToolCallResult.err_text(error)
         },
     }
     dplug_return_manager(mut rt, move mgr)
     .Some(res)
-}
-
-/// Routes a full MCP JSON-RPC 2.0 request (`initialize`, `tools/list`, `tools/call`) against
-/// all currently mounted plugin tools, bridging `tools/call` to `plugin.callTool` with `context_json`.
-pub fn domain_plugins_route_mcp_jsonrpc(
-    db: SqliteDb,
-    mut rt: HostRuntimeState,
-    bridge_id: str,
-    shim_epoch: i64,
-    raw_json: str,
-    context_json: str,
-    now_ms: i64,
-) -> HostMcpRouteOutcome needs {
-    SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
-} {
-    let srv = match try HostMcpServer.new("plugins", .Plugins, .None, "") {
-        .Ok(s) => s,
-        .Err(_) => return HostMcpRouteOutcome { status_code: 500u16, body: "", is_batch: false, replies: [], initialized: false },
-    }
-    if rt.subs.plugins is .Some(mgr) {
-        match try domain_plugins_register_mcp_tools(mgr, mut srv) { .Ok(_) => (), .Err(_) => () }
-    }
-    let no_db: Option<SqliteDb> = .None
-    let outcome = srv.route_jsonrpc_with(no_db, bridge_id, shim_epoch, raw_json, now_ms, { tname, targs =>
-        domain_plugins_call_mcp_tool(db, mut rt, tname, targs, context_json, now_ms)
-    })
-    match move no_db { .Some(d) => d.close_quiet(), .None => () }
-    outcome
 }
 
 // ============================================================================
@@ -1596,6 +1655,12 @@ pub fn dplug_raw_worker_rpc(
     } catch { err => .Err(err) }
     match line_res {
         .Err(ServerError.InvalidArg { detail }) => .Faulted { plugin_id: token.plugin_id.clone(), error: detail, code: .Some("bad_args"), crashed: false },
+        .Err(ServerError.Timeout { context }) => .Faulted {
+            plugin_id: token.plugin_id.clone(),
+            error: "plugin rpc timeout ($context)",
+            code: .Some("plugin_timeout"),
+            crashed: false,
+        },
         .Err(err) => {
             let msg = err.format()
             ext_serve_teardown_dead_child(mut mgr.host, msg)
@@ -1661,6 +1726,8 @@ pub fn domain_plugins_dispatch_event(
         let token = targets[i]
         let rid = mgr.host.next_req_id
         mgr.host.next_req_id += 1
+        mgr.last_invoked_plugin = .Some(token.plugin_id.clone())
+        mgr.last_invoked_ms = now_ms
         let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.dispatchEvent\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"event\":$safe_event}}"
         let outcome = dplug_raw_worker_rpc(db, ext_db, mut rt, mut mgr, entries_snapshot, token, req_json, rid, now_ms, 5_000u64, mut peer_events)
         match outcome {
@@ -1673,17 +1740,82 @@ pub fn domain_plugins_dispatch_event(
                     total_delivered += 1u64
                 }
             },
-            .Faulted { crashed: true, .. } => { mgr.teardown_after_crash(ext_db, mut rt, now_ms); break },
+            .Faulted { plugin_id, crashed: true, .. } => { mgr.teardown_after_crash(ext_db, mut rt, now_ms, .Some(plugin_id)); break },
             _ => (),
         }
     }
+    dplug_flush_recovered_events(mut rt, move peer_events)
     dplug_return_manager(mut rt, move mgr)
     total_delivered
 }
 
+/// Collects prompt notes contributed by active plugins declaring `prompt:note` (`#36` #12b).
+pub fn domain_plugins_collect_prompt_notes(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    scope_json: str,
+    query: str,
+    now_ms: i64,
+) -> Vec<str> needs {
+    SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let out: Vec<str> = []
+    let .Some(mgr) = std.mem.take(mut rt.subs.plugins) else { return out }
+    let targets: Vec<ExtActivationToken> = []
+    for i in 0..mgr.active.len() {
+        let act = mgr.active[i]
+        let has_cap = match dplug_find_entry(mgr.entries, act.token.plugin_id) {
+            .Some(entry) => host_vec_contains_str(entry.capabilities, "prompt:note"),
+            .None => false,
+        }
+        if has_cap {
+            targets.push(ExtActivationToken { plugin_id: act.token.plugin_id.clone(), generation: act.token.generation })
+        }
+    }
+    if targets.is_empty() { dplug_return_manager(mut rt, move mgr); return out }
+    let safe_scope = match ext_serve_validate_compact_json_object(scope_json) { .Ok(v) => v, .Err(_) => "{}" }
+    let ext_db = match try domain_plugins_open_ext_db(mgr.data_dir) {
+        .Ok(d) => d,
+        .Err(_) => { dplug_return_manager(mut rt, move mgr); return out },
+    }
+    defer ext_db.close_quiet()
+
+    let entries_snapshot = dplug_clone_entries(mgr.entries)
+    let peer_events: Vec<HostWireOutboundEvent> = []
+    for i in 0..targets.len() {
+        let token = targets[i]
+        let rid = mgr.host.next_req_id
+        mgr.host.next_req_id += 1
+        mgr.last_invoked_plugin = .Some(token.plugin_id.clone())
+        mgr.last_invoked_ms = now_ms
+        let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.getPromptNotes\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"scope\":$safe_scope,\"query\":${std.json.encode<str>(query)}}}"
+        let outcome = dplug_raw_worker_rpc(db, ext_db, mut rt, mut mgr, entries_snapshot, token, req_json, rid, now_ms, 5_000u64, mut peer_events)
+        match outcome {
+            .Ok { result_json, .. } => {
+                let rb = host_str_bytes(result_json)
+                let rc = std.json.Cursor.new(rb.view_of())
+                if host_json_parse_object(mut rc) is .Ok(rdoc) {
+                    let notes_raw = dplug_raw_field(rdoc, "notes", "[]")
+                    let parsed = dplug_parse_tool_instructions_json(notes_raw)
+                    for n in move parsed {
+                        out.push(move n)
+                    }
+                }
+            },
+            .Faulted { plugin_id, crashed: true, .. } => { mgr.teardown_after_crash(ext_db, mut rt, now_ms, .Some(plugin_id)); break },
+            _ => (),
+        }
+    }
+    dplug_flush_recovered_events(mut rt, move peer_events)
+    dplug_return_manager(mut rt, move mgr)
+    out
+}
+
 /// Converts outbound Wire events carrying canonical domain event names into
-/// `HostPluginDomainEvent` JSON objects and forwards them to subscribed plugins.
-pub fn dplug_forward_wire_events(
+/// `HostPluginDomainEvent` JSON objects and forwards them to subscribed plugins,
+/// deduplicating paired `tasks` / `tasks.<id>` emissions and normalizing `BoardTaskDetail`
+/// payloads to `{ kind, taskId, change, at }` (`#36` #9).
+pub fn domain_plugins_forward_wire_events(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     events: Vec<HostWireOutboundEvent>,
@@ -1691,7 +1823,19 @@ pub fn dplug_forward_wire_events(
 ) -> u64 needs {
     SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
 } {
+    // Fast O(1) exit when no active plugin subscribes to domain events.
+    let has_listener = match rt.subs.plugins {
+        .Some(mgr) => for i in 0..mgr.active.len() {
+            if !mgr.active[i].events_json.is_empty() && mgr.active[i].events_json != "[]" {
+                break true
+            }
+        } else { false },
+        .None => false,
+    }
+    if !has_listener { return 0u64 }
+
     let forwarded: u64 = 0u64
+    let seen_keys: Set<str> = Set.new()
     for i in 0..events.len() {
         let ev = events[i]
         if !dplug_is_domain_event_kind(ev.name) { continue }
@@ -1699,8 +1843,20 @@ pub fn dplug_forward_wire_events(
         let dcur = std.json.Cursor.new(dbuf.view_of())
         let event_json = match host_json_parse_object(mut dcur) {
             .Ok(doc) => {
-                if acp_json_opt_str(doc, "kind") is .Some(k) && k == ev.name { ev.data_json.clone() }
-                else {
+                if acp_json_opt_str(doc, "kind") is .Some(k) && k == ev.name {
+                    ev.data_json.clone()
+                } else if ev.name == "task:updated" {
+                    let tid = acp_json_opt_str(doc, "taskId") ?? (acp_json_opt_str(doc, "id") ?? "")
+                    let change = acp_json_opt_str(doc, "change") ?? "changed"
+                    let dedup = "task:updated:$tid:$change:${ev.at_ms}"
+                    if !tid.is_empty() {
+                        if seen_keys.contains(dedup) { continue }
+                        seen_keys.insert(dedup)
+                        "{\"kind\":\"task:updated\",\"taskId\":${std.json.encode<str>(tid)},\"change\":${std.json.encode<str>(change)},\"at\":${ev.at_ms}}"
+                    } else {
+                        "{\"kind\":\"task:updated\",\"taskId\":\"\",\"change\":${std.json.encode<str>(change)},\"at\":${ev.at_ms}}"
+                    }
+                } else {
                     let trimmed = ev.data_json.trim()
                     if trimmed.len() >= 2u64 && trimmed.byte(0) == '{' && trimmed.byte(trimmed.len() - 1u64) == '}' {
                         let inner = host_str_slice(trimmed, 1u64, trimmed.len() - 1u64).trim()

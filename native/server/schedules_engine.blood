@@ -961,7 +961,7 @@ priv fn task_make_probe_swarm(swarm_id: str, task_id: str, task_cwd: str) -> Swa
 /// isolated temp directory against real SQLite and real filesystem `dev:ino` metadata.
 pub fn task_run_n4_probe(
     work_dir: str,
-) -> TaskSchedulesProbeReport needs { SqliteFfi, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ServerError } {
+) -> TaskSchedulesProbeReport needs { SqliteFfi, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { ServerError } {
     // 1. High-fan-in 3,000-dep task_graph_gate timing + graph algorithms
     let fanin_total: u64 = 3000
     let fanin_in: Vec<u32> = []

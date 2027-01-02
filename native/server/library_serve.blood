@@ -839,6 +839,106 @@ priv fn lib_serve_handle_skills_preview(
     }
 }
 
+priv fn lib_serve_parse_skill_agents(cur: std.json.Cursor) -> Vec<LibSkillAgentTarget> fails { ServerError } {
+    let kind = try {
+        cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected agents array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "agents must be an array" }
+    }
+    let out: Vec<LibSkillAgentTarget> = Vec.new()
+    let arr = cur
+    loop {
+        let next = try {
+            arr.next_elem()?
+        } catch {
+            err => fail ServerError.InvalidArg { detail: "malformed agents array: ${err.format()}" },
+        }
+        let .Some(item) = next else { break }
+        let .Some(target) = lib_serve_opt_nonempty_str(item, "target") else {
+            fail ServerError.InvalidArg { detail: "skill agent target requires non-empty target" }
+        }
+        let .Some(runtime) = lib_serve_opt_nonempty_str(item, "runtime") else {
+            fail ServerError.InvalidArg { detail: "skill agent target requires non-empty runtime" }
+        }
+        let on_this_machine = acp_json_opt_bool(item, "onThisMachine") ?? true
+        let exists = acp_json_opt_bool(item, "exists") ?? true
+        out.push(LibSkillAgentTarget { target, runtime, on_this_machine, exists })
+    }
+    out
+}
+
+priv fn lib_serve_parse_skill_projects(cur: std.json.Cursor) -> Vec<LibSkillProjectTarget> fails { ServerError } {
+    let kind = try {
+        cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected projects array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "projects must be an array" }
+    }
+    let out: Vec<LibSkillProjectTarget> = Vec.new()
+    let arr = cur
+    loop {
+        let next = try {
+            arr.next_elem()?
+        } catch {
+            err => fail ServerError.InvalidArg { detail: "malformed projects array: ${err.format()}" },
+        }
+        let .Some(item) = next else { break }
+        let .Some(project_id) = lib_serve_opt_nonempty_str(item, "projectId") else {
+            fail ServerError.InvalidArg { detail: "skill project target requires non-empty projectId" }
+        }
+        let on_this_machine = acp_json_opt_bool(item, "onThisMachine") ?? true
+        let work_dirs = lib_serve_str_array_or_empty(item, "workDirs")?
+        out.push(LibSkillProjectTarget { project_id, on_this_machine, work_dirs })
+    }
+    out
+}
+
+priv fn lib_serve_handle_skills_plan(
+    params_opt: Option<std.json.Cursor>,
+) -> str fails { ServerError } {
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "skills.plan requires params object" } }
+    let agents: Vec<LibSkillAgentTarget> = match acp_json_opt_field(p, "agents") {
+        .Some(ac) => lib_serve_parse_skill_agents(ac)?,
+        .None => [],
+    }
+    let roots: Vec<LibSkillRuntimeRoot> = match acp_json_opt_field(p, "roots") {
+        .Some(rc) => lib_serve_parse_skill_roots(rc)?,
+        .None => [],
+    }
+    let in_shared = acp_json_opt_bool(p, "inShared") ?? false
+    let projects: Vec<LibSkillProjectTarget> = match acp_json_opt_field(p, "projects") {
+        .Some(pc) => lib_serve_parse_skill_projects(pc)?,
+        .None => [],
+    }
+    let plan = lib_skill_plan_placements(agents, roots, in_shared, projects)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"userRoots\":[")
+    for i in 0..plan.user_roots.len() {
+        if i > 0 { out.push_byte(',') }
+        let r = plan.user_roots[i]
+        out.push_str("{\"runtime\":")
+        out.push_str(std.json.encode<str>(r.runtime))
+        out.push_str(",\"dir\":")
+        out.push_str(std.json.encode<str>(r.dir))
+        out.push_str(",\"readsShared\":")
+        out.push_str(if r.reads_shared { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str("],\"projectDirs\":")
+    out.push_str(host_json_encode_str_array(plan.project_dirs))
+    out.push_str(",\"skippedSharedRuntimes\":")
+    out.push_str(host_json_encode_str_array(plan.skipped_shared_runtimes))
+    out.push_str(",\"skippedCrossMachineTargets\":")
+    out.push_str(host_json_encode_str_array(plan.skipped_cross_machine_targets))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
 priv fn lib_serve_handle_skills_sync_exclude(
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { std.sys.Fs } fails { ServerError } {
@@ -966,21 +1066,30 @@ priv fn lib_catalog_apply(db: SqliteDb, mid: str, item: std.json.Cursor) needs {
     let _ = stmt.step()?
 }
 
-priv fn lib_catalog_dispatch(db: SqliteDb, method: str, params: Option<std.json.Cursor>) -> str needs { SqliteFfi } fails { ServerError } {
-    let .Some(p) = params else { fail ServerError.InvalidArg { detail: "missing catalog parameters" } }
-    let .Some(mid) = lib_serve_opt_nonempty_str(p, "machineId") else { fail ServerError.InvalidArg { detail: "missing machineId" } }
+priv fn lib_catalog_read_head(db: SqliteDb, mid: str) -> (i64, str) needs { SqliteFfi } fails { ServerError } {
     let head = db.prepare("SELECT revision,commit_id FROM lib_catalog_revision WHERE machine_id=?1")?
     defer head.finalize_quiet()
     head.bind_text(1, mid)?
-    let revision = if head.step()? is .Row { head.column_i64(0) } else { 0i64 }
+    if head.step()? is .Row {
+        (head.column_i64(0), head.column_text(1)?)
+    } else {
+        (0i64, "")
+    }
+}
+
+priv fn lib_catalog_dispatch(db: SqliteDb, method: str, params: Option<std.json.Cursor>) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(p) = params else { fail ServerError.InvalidArg { detail: "missing catalog parameters" } }
+    let .Some(mid) = lib_serve_opt_nonempty_str(p, "machineId") else { fail ServerError.InvalidArg { detail: "missing machineId" } }
     if method == "catalog.head" {
         // An interrupted upload is never acknowledged as a committed mutation.
+        // Finalize any statement BEFORE ROLLBACK and read committed head AFTER ROLLBACK.
         if db.query_i64("SELECT COUNT(*) FROM lib_catalog_batch")? > 0 {
             db.exec("ROLLBACK")?
         }
-        let receipt = if revision > 0 { head.column_text(1)? } else { "" }
+        let (revision, receipt) = lib_catalog_read_head(db, mid)?
         return "{\"revision\":$revision,\"commitId\":${std.json.encode<str>(receipt)}}"
     }
+    let (revision, _) = lib_catalog_read_head(db, mid)?
     if method == "catalog.read" {
         let .Some(table) = acp_json_opt_str(p, "table") else { fail ServerError.InvalidArg { detail: "missing table" } }
         let .Some(offset) = acp_json_opt_i64(p, "offset") else { fail ServerError.InvalidArg { detail: "missing offset" } }
@@ -1351,6 +1460,8 @@ priv fn lib_serve_dispatch_line(
         try lib_serve_handle_skills_retract(db, params_opt)
     } else if method == "skills.preview" {
         try lib_serve_handle_skills_preview(params_opt)
+    } else if method == "skills.plan" {
+        try lib_serve_handle_skills_plan(params_opt)
     } else if method == "skills.syncExclude" {
         try lib_serve_handle_skills_sync_exclude(params_opt)
     } else if method == "catalog.read" || method == "catalog.commit" || method == "catalog.head" {

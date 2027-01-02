@@ -87,22 +87,6 @@ priv fn ch_utf8_char_len(s: str, pos: u64) -> u64 {
     if pos + want <= s.len() { want } else { s.len() - pos }
 }
 
-/// Counts UTF-16 code units (matching JavaScript `String.length`): 4-byte UTF-8 -> 2, others -> 1.
-pub fn ch_utf16_len(s: str) -> u64 {
-    let pos: u64 = 0u64
-    let units: u64 = 0u64
-    let n = s.len()
-    while pos < n {
-        let clen = ch_utf8_char_len(s, pos)
-        if clen == 0u64 {
-            break
-        }
-        units += if clen == 4u64 { 2u64 } else { 1u64 }
-        pos += clen
-    }
-    units
-}
-
 priv fn ch_normalize_newlines(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
     let i: u64 = 0u64
@@ -510,7 +494,7 @@ pub fn ch_dingtalk_title(markdown: str) -> str {
     }
     let plain = cleaned.into_str_lossy().trim()
     let title = if plain.is_empty() { "回复" } else { plain }
-    if ch_utf16_len(title) <= 40u64 {
+    if host_utf16_len(title) <= 40u64 {
         return title
     }
     // Truncate at code-point boundary <= 40 UTF-16 units.
@@ -731,7 +715,7 @@ priv fn ch_split_preview(rows: Vec<str>, open: Option<ChannelFence>) -> str {
 }
 
 priv fn ch_split_fits(markdown: str, limit: u64, platform: str) -> bool {
-    ch_utf16_len(ch_render_platform(platform, markdown)) <= limit
+    host_utf16_len(ch_render_platform(platform, markdown)) <= limit
 }
 
 priv fn ch_split_emit(mut pieces: Vec<str>, rows: Vec<str>, open: Option<ChannelFence>) {

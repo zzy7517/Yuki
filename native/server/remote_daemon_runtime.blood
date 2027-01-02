@@ -56,6 +56,8 @@ pub struct RemoteRtState {
     pub model_probes: Vec<RemoteRtPendingModelProbe>
     pub admin_tickets: Map<str, DaAdminTicket>
     pub admin_data_dir: Option<str>
+    pub oauth_listeners: Vec<LibMcpOAuthListener>
+    pub oauth_lib_dir: Option<str>
 }
 
 pub fn remote_rt_state_new() -> RemoteRtState {
@@ -66,6 +68,8 @@ pub fn remote_rt_state_new() -> RemoteRtState {
         model_probes: [],
         admin_tickets: Map.new(),
         admin_data_dir: .None,
+        oauth_listeners: [],
+        oauth_lib_dir: .None,
     }
 }
 
@@ -138,7 +142,12 @@ pub fn remote_rt_invalidate_models(mut rt: RemoteRtState, runtime_id: str) needs
 }
 
 pub fn remote_rt_shutdown(move rt: RemoteRtState) needs { PtyFfi, std.sys.Fs, std.sys.Process } {
-    let RemoteRtState { admin_tickets, admin_data_dir, model_probes, .. } = move rt
+    let RemoteRtState { admin_tickets, admin_data_dir, model_probes, oauth_listeners, .. } = move rt
+    for i in 0..oauth_listeners.len() {
+        if oauth_listeners[i].raw_fd >= 0 {
+            let _ = PtyFfi.close_fd(oauth_listeners[i].raw_fd)
+        }
+    }
     for p in move model_probes {
         let RemoteRtPendingModelProbe { handle, .. } = move p
         remote_rt_abort_probe_handle(move handle)
@@ -1136,7 +1145,7 @@ pub fn remote_rt_handle_rpc(
     method: str,
     params: std.json.Cursor,
     now_ms: i64,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Clock } {
     if method == "runtime.library" {
         remote_rt_handle_library(mut state, mut rt_ext, mut client, req_id, params, now_ms)
         return true

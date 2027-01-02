@@ -33,7 +33,7 @@ import {
   space,
   weight,
 } from "../../../ui";
-import { RemoveMachine } from "./machine-dialogs";
+import { canRemoveMachine, RemoveMachine } from "./machine-dialogs";
 import { MachineResourcePanel } from "./machine-resources";
 
 /** A machine's detail dialog off phones. */
@@ -49,6 +49,7 @@ export function MachineDetail(props: {
   const c = colors();
   const fingerprint = signal("");
   const removing = signal(false);
+  const removable = (): boolean => canRemoveMachine(host, props.item);
   const pending = (): boolean => props.item.status === "pending";
   const candidates = (): BoardTaskView[] =>
     host.tasks().filter((item) => item.status === "in_progress");
@@ -280,7 +281,7 @@ export function MachineDetail(props: {
         <Each of={pending() ? [] : candidates()} key={(item) => item.id}>
           {(item) => <MachineTaskSubscription id={item().id} />}
         </Each>
-        <If when={props.item.kind !== "primary"}>
+        <If when={removable()}>
           <View style={rowStyle()}>
             <Label style={{ flex: 1 }}>{uiText("removeMachine")}</Label>
             <Button
@@ -301,7 +302,7 @@ export function MachineDetail(props: {
           </Selectable>
         </If>
       </SmoothScroll>
-      <If when={removing()}>
+      <If when={removing() && removable()}>
         <RemoveMachine
           item={props.item}
           phone={props.phone}

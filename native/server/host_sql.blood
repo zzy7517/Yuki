@@ -185,3 +185,16 @@ pub fn host_sql_is_primary_machine(
         .None => false,
     }
 }
+
+/// Escapes SQL `LIKE` wildcard characters (`\`, `%`, `_`) with `\` (for `LIKE ... ESCAPE '\'`),
+/// stripping any embedded NUL bytes.
+pub fn host_escape_like_literal(term: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(term.len() + 2u64)
+    for i in 0..term.len() {
+        let c = term.byte(i)
+        if c == 0u8 { continue }
+        if c == '%' || c == '_' || c == '\\' { b.push_byte('\\') }
+        b.push_byte(c)
+    }
+    b.into_str_lossy()
+}

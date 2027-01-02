@@ -1671,3 +1671,107 @@ test "host restart settles only local task runs including legacy nullable machin
         assert db.query_i64("SELECT count(*) FROM task_run WHERE id IN ('b','c') AND finished_at IS NULL AND error IS NULL;")? == 2
     }
 }
+
+test "D15 #27 #4, #6, #9, #13: auto cleanup + setSettings trigger, non-empty dead leftover remove_tree, primary UUID alias, and atRisk.paths" {
+    // #27 #13: dws_parse_cached_facts accepts remote `atRisk.paths` fallback as well as `samplePaths`
+    let facts_remote_raw = "{\"state\":\"present\",\"branch\":\"feat/1\",\"changes\":{\"staged\":0,\"unstaged\":0,\"untracked\":0},\"atRisk\":{\"count\":2,\"paths\":[\".env\",\".npmrc\"],\"complete\":true}}"
+    let .Some(pf) = dws_parse_cached_facts(facts_remote_raw) else { assert false; return }
+    assert pf.at_risk_count == 2u64 && pf.at_risk_samples.len() == 2u64
+    assert pf.at_risk_samples[0] == ".env" && pf.at_risk_samples[1] == ".npmrc"
+
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dws-27-cleanup")?
+        defer tmp.close_quiet()
+
+        let data_dir = std.path.join(tmp.path(), "data")
+        let wt_root = std.path.join(data_dir, "worktrees")
+        let repo_dir = std.path.join(tmp.path(), "main-repo")
+        let wt_done = std.path.join(wt_root, "task-1")
+        let wt_active = std.path.join(wt_root, "task-2")
+        let dead_leftover = std.path.join(wt_root, "task-99")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(wt_root)?
+
+        dws_test_git(repo_dir, ["init", "-q", "-b", "main"])?
+        dws_test_git(repo_dir, ["config", "user.name", "Test User"])?
+        dws_test_git(repo_dir, ["config", "user.email", "test@example.com"])?
+        std.sys.Fs.write(std.path.join(repo_dir, "README.md"), std.bytes.of_str("hello\n"))?
+        dws_test_git(repo_dir, ["add", "-A"])?
+        dws_test_git(repo_dir, ["commit", "-q", "-m", "init"])?
+        dws_test_git(repo_dir, ["worktree", "add", "-q", "-b", "yuki/1", wt_done.clone()])?
+        dws_test_git(repo_dir, ["worktree", "add", "-q", "-b", "yuki/2", wt_active.clone()])?
+
+        // #27 #6: Non-empty corrupt unreadable local leftover under `<data_dir>/worktrees/task-99`
+        std.sys.Fs.make_dir_all(std.path.join(dead_leftover, "nested"))?
+        std.sys.Fs.write(std.path.join(dead_leftover, ".git"), std.bytes.of_str("gitdir: /nonexistent/corrupt/path\n"))?
+        std.sys.Fs.write(std.path.join(dead_leftover, "nested/junk.txt"), std.bytes.of_str("corrupt leftover\n"))?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        // #27 #9: UUID primary machine `mach-uuid-1` while upgraded directory uses `'primary'` alias!
+        db.exec(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO machine (id, kind, name, status, created_at) VALUES ('mach-uuid-1', 'primary', 'PrimaryBox', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'mach-uuid-1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'mach-uuid-1', 'Demo', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at) VALUES ('d1', 'primary', '$repo_dir', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (number, id, title, status, assignee_agent, project_id, workspace_mode, created_at, updated_at) VALUES
+               (1, 't-done', 'Done Task', 'done', 'a1', 'p1', 'worktree', 100, 100),
+               (2, 't-active', 'Active Task', 'in_progress', 'a1', 'p1', 'worktree', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES
+               ('t-done', 'd1', 0, '$wt_done', 'yuki/1'),
+               ('t-active', 'd1', 0, '$wt_active', 'yuki/2');
+             PRAGMA foreign_keys = ON;",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 20_000i64)
+
+        // #27 #9: dws_list_claimed_worktrees MUST resolve `'primary'` directory as machine_online=true!
+        let claimed = dws_list_claimed_worktrees(db)?
+        assert claimed.len() == 2u64
+        assert claimed[0].machine_online && claimed[1].machine_online
+
+        // #27 #9: taskWorkspace.sessionCreate matches UUID agent against `'primary'` directory!
+        let r_sc = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "sessionCreate", "{\"taskId\":\"t-active\"}", caller, 20_001i64)
+        assert r_sc is .Some(.Ok { .. })
+
+        // #27 #4: Turn all cleanup rules OFF -> auto cleanup keeps t-done!
+        let r_off = domain_workspace_dispatch(db, mut rt, "workspaces", "setSettings", "{\"finished\":false,\"merged\":null,\"idle\":null}", caller, 20_002i64)
+        assert r_off is .Some(.Ok { .. })
+        let _ = domain_workspace_run_auto_cleanup(db, mut rt, "hourly", 20_003i64)
+        assert std.sys.Fs.exists(wt_done)?
+
+        // #27 #4: Enabling `finished: true` via workspaces.setSettings triggers automatic cleanup (`trigger='settings'`)!
+        let r_on = domain_workspace_dispatch(db, mut rt, "workspaces", "setSettings", "{\"finished\":true}", caller, 20_004i64)
+        assert r_on is .Some(.Ok { .. })
+        assert !std.sys.Fs.exists(wt_done)?
+        assert std.sys.Fs.exists(wt_active)?
+        let trig_cnt = db.query_i64("SELECT COUNT(*) FROM workspace_cleanup_run WHERE trigger = 'settings' AND removed = 1;")?
+        assert trig_cnt == 1i64
+
+        // #27 #6: Scan discovers non-empty corrupt leftover; workspaces.remove(discardChanges:true) removes it cleanly!
+        let r_scan = domain_workspace_dispatch(db, mut rt, "workspaces", "scan", "{}", caller, 20_005i64)
+        assert r_scan is .Some(.Ok { .. })
+        let lkey = dws_leftover_key("mach-uuid-1", dead_leftover)
+        let r_rm = domain_workspace_dispatch(
+            db, mut rt, "workspaces", "remove",
+            "{\"keys\":[${std.json.encode<str>(lkey)}],\"discardChanges\":true}",
+            caller, 20_006i64,
+        )
+        let .Some(.Ok { result_json: rm_j, .. }) = r_rm else { assert false; return }
+        assert rm_j.contains("\"outcome\":\"removed\"")
+        assert !std.sys.Fs.exists(dead_leftover)?
+
+        // #27 #6 security: dws_remove_dead_local_leftover rejects paths outside `<data_dir>/worktrees` and symlinks!
+        let outside = std.path.join(tmp.path(), "outside-dir")
+        std.sys.Fs.make_dir_all(outside)?
+        let out_id = ws_directory_identity(outside) ?? ""
+        assert dws_remove_dead_local_leftover(wt_root, outside, out_id)? == .AbortedIdentityChanged
+        assert std.sys.Fs.exists(outside)?
+    }
+}
