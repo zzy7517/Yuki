@@ -510,3 +510,100 @@ test "LocalMcpProxyPool.start_proxies falls back to private 0700 /tmp dir when r
         assert !(std.sys.Fs.exists(fallback_dir)?)
     }
 }
+
+test "broker and remote pollers decode valid >2 MiB wire frames without deadlocking" {
+    provide { std.sys.Host } {
+        let py_emit = "import json, struct, sys, time; payload = json.dumps({'jsonrpc':'2.0','method':'session.record','params':{'sessionId':'s-big','seq':1,'record':{'type':'chunk','text':'a'*2400000}}}).encode(); sys.stdout.buffer.write(struct.pack('>BIII', 1, 1, 0, len(payload)) + payload); sys.stdout.buffer.flush(); time.sleep(5)"
+        // 1. Local broker poller (`host_broker_poll_events`)
+        let cmd1 = std.sys.command("python3")
+        std.sys.arg(mut cmd1, "-c")
+        std.sys.arg(mut cmd1, py_emit)
+        let ch1 = std.sys.spawn_io(cmd1, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+        let conn = HostBrokerConnection {
+            fingerprint: "fp-big",
+            socket_path: "",
+            child: move ch1,
+            conn_gen: 1u64,
+            broker_pid: 0u32,
+            broker_caps: [],
+            initial_sessions: [],
+            inbox: std.bytes.Bytes.new(),
+            next_rpc_id: 1i64,
+            next_frame_id: 1u32,
+            ack_count: 0u32,
+            last_acked_sent: 0u32,
+            last_remote_seq: 0i64,
+            pending_final_batch_seq: .None,
+            pending_final_turn_id: .None,
+            pending_final_to_seq: 0i64,
+            pending_events: [],
+            closed: false,
+        }
+        defer conn.child.abort()
+        let wpoll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut wpoll) ?? ()
+        let wevs: Vec<std.sys.PollEvent> = []
+        let dl1 = std.sys.Clock.now() + 3_000_000_000u64
+        while conn.last_remote_seq < 1i64 && !conn.closed && std.sys.Clock.now() < dl1 {
+            let _ = host_broker_poll_events(mut conn, "s-big")
+            if conn.last_remote_seq < 1i64 {
+                let _ = try { std.sys.Poll.wait(mut wpoll, mut wevs, .Some(5_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+            }
+        }
+        assert !conn.closed
+        assert conn.last_remote_seq == 1i64
+        assert conn.inbox.len() == 0u64
+
+        // 2. Remote SSH bridge poller (`api_remote_poll_events`)
+        let cmd2 = std.sys.command("python3")
+        std.sys.arg(mut cmd2, "-c")
+        std.sys.arg(mut cmd2, py_emit)
+        let ch2 = std.sys.spawn_io(cmd2, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+        let bridge = HostRemoteBridge {
+            machine_id: "m-big",
+            ssh_host_id: "ssh-big",
+            owner_host_id: "h-big",
+            ssh_conn_gen: 1u64,
+            remote_conn_gen: 1u64,
+            remote_native_id: "s-big",
+            remote_caps: [],
+            capabilities: DriverCapabilities.default_acp("$ACP_CLIENT_PROTOCOL_VERSION", false, .Unsupported, [], .Explicit),
+            child_pid: ch2.pid(),
+            child: move ch2,
+            stdout_buf: std.bytes.Bytes.new(),
+            stderr_buf: AcpRedactedStderr.new(4096u64),
+            next_rpc_id: 1i64,
+            next_frame_id: 1u32,
+            ack_count: 0u32,
+            last_acked_sent: 0u32,
+            last_remote_seq: 0i64,
+            pending_final_batch_seq: .None,
+            pending_final_turn_id: .None,
+            pending_final_to_seq: 0i64,
+            pending_events: [],
+            exited: false,
+        }
+        defer bridge.child.abort()
+        let dl2 = std.sys.Clock.now() + 3_000_000_000u64
+        while bridge.last_remote_seq < 1i64 && !bridge.exited && std.sys.Clock.now() < dl2 {
+            let _ = api_remote_poll_events(mut bridge, "s-big", 10u64)
+        }
+        assert !bridge.exited
+        assert bridge.last_remote_seq == 1i64
+        assert bridge.stdout_buf.len() == 0u64
+    }
+}

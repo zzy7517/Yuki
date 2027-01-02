@@ -602,7 +602,7 @@ priv fn api_remote_poll_events(
     api_remote_drain_stderr(mut bridge.child, mut bridge.stderr_buf)
     let wait_ns = wait_ms * 1_000_000u64
     for i in 0..64 {
-        if bridge.stdout_buf.len() >= 2_097_152u64 {
+        if bridge.stdout_buf.len() >= WIRE_MAX_RETAINED_BYTES {
             break
         }
         let timeout = if i == 0 { wait_ns } else { 0u64 }
@@ -638,7 +638,19 @@ priv fn api_remote_poll_events(
             },
         }
         match move dec {
-            .Incomplete => break,
+            .Incomplete => {
+                if bridge.stdout_buf.len() > WIRE_MAX_RETAINED_BYTES {
+                    bridge.exited = true
+                    events.push(DriverEvent {
+                        session_id: host_session_id.clone(),
+                        native_id: bridge.remote_native_id.clone(),
+                        seq: 0u64,
+                        received_at_ms: host_now_ms().to_u64(),
+                        payload: .ProtocolError { detail: "remote frame inbox exceeded WIRE_MAX_RETAINED_BYTES" },
+                    })
+                }
+                break
+            },
             .Ready { frame, consumed } => {
                 bridge.stdout_buf.consume(consumed)
                 if frame.kind != FRAME_TYPE_REGULAR {

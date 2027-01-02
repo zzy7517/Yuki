@@ -623,7 +623,7 @@ pub fn host_broker_poll_events(
         return out
     }
     for _ in 0..64 {
-        if conn.inbox.len() >= 2_097_152u64 {
+        if conn.inbox.len() >= WIRE_MAX_RETAINED_BYTES {
             break
         }
         match host_child_read_stdout(mut conn.child, mut conn.inbox, 0u64) {
@@ -638,7 +638,12 @@ pub fn host_broker_poll_events(
             .Err(_) => { conn.closed = true; break },
         }
         match move dec {
-            .Incomplete => break,
+            .Incomplete => {
+                if conn.inbox.len() > WIRE_MAX_RETAINED_BYTES {
+                    conn.closed = true
+                }
+                break
+            },
             .Ready { frame, consumed } => {
                 conn.inbox.consume(consumed)
                 if frame.kind != FRAME_TYPE_REGULAR { continue }
