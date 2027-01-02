@@ -154,42 +154,156 @@ pub fn art_checked_asset(content_type: str, encoded: str) -> Result<std.bytes.By
 // 2. Strict XML SVG Sanitizer (`apps/host/src/artifacts/svg.ts`)
 // ============================================================================
 
-priv fn art_svg_is_allowed_element(name: str) -> bool {
-    name == "svg" || name == "g" || name == "defs" || name == "desc" || name == "title"
-        || name == "symbol" || name == "use" || name == "clipPath" || name == "mask"
-        || name == "path" || name == "rect" || name == "circle" || name == "ellipse"
-        || name == "line" || name == "polygon" || name == "polyline" || name == "text"
-        || name == "tspan" || name == "textPath" || name == "linearGradient"
-        || name == "radialGradient" || name == "stop" || name == "pattern" || name == "marker"
+priv fn art_svg_slice_eq(b: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    let n = e - s
+    if n != lb.len { return false }
+    for k in 0u64..n {
+        if b[s + k] != lb[k] { return false }
+    }
+    true
 }
 
-priv fn art_svg_is_allowed_plain_attr(name: str) -> bool {
-    name == "id" || name == "viewBox" || name == "width" || name == "height"
-        || name == "preserveAspectRatio" || name == "transform" || name == "opacity"
-        || name == "x" || name == "y" || name == "dx" || name == "dy"
-        || name == "x1" || name == "x2" || name == "y1" || name == "y2"
-        || name == "cx" || name == "cy" || name == "r" || name == "rx" || name == "ry"
-        || name == "fx" || name == "fy" || name == "d" || name == "points"
-        || name == "pathLength" || name == "startOffset" || name == "fill-rule"
-        || name == "fill-opacity" || name == "stroke-width" || name == "stroke-opacity"
-        || name == "stroke-linecap" || name == "stroke-linejoin" || name == "stroke-dasharray"
-        || name == "stroke-dashoffset" || name == "stroke-miterlimit" || name == "vector-effect"
-        || name == "offset" || name == "stop-opacity" || name == "gradientUnits"
-        || name == "gradientTransform" || name == "spreadMethod" || name == "patternUnits"
-        || name == "patternContentUnits" || name == "patternTransform" || name == "maskUnits"
-        || name == "maskContentUnits" || name == "clipPathUnits" || name == "clip-rule"
-        || name == "font-family" || name == "font-weight" || name == "font-size"
-        || name == "text-anchor" || name == "dominant-baseline" || name == "markerWidth"
-        || name == "markerHeight" || name == "orient" || name == "refX" || name == "refY"
-        || name == "markerUnits"
+priv fn art_svg_ranges_eq(b: [u8], s1: u64, e1: u64, s2: u64, e2: u64) -> bool {
+    let n = e1 - s1
+    if n != (e2 - s2) { return false }
+    for k in 0u64..n {
+        if b[s1 + k] != b[s2 + k] { return false }
+    }
+    true
 }
 
-priv fn art_svg_is_paint_attr(name: str) -> bool {
-    name == "fill" || name == "stroke" || name == "stop-color" || name == "color"
+priv fn art_svg_is_allowed_element_b(b: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len == 0u64 { return false }
+    match len {
+        1u64 => b[s] == 'g',
+        3u64 => art_svg_slice_eq(b, s, e, "svg") || art_svg_slice_eq(b, s, e, "use"),
+        4u64 => art_svg_slice_eq(b, s, e, "rect") || art_svg_slice_eq(b, s, e, "path")
+            || art_svg_slice_eq(b, s, e, "text") || art_svg_slice_eq(b, s, e, "line")
+            || art_svg_slice_eq(b, s, e, "defs") || art_svg_slice_eq(b, s, e, "stop")
+            || art_svg_slice_eq(b, s, e, "mask") || art_svg_slice_eq(b, s, e, "desc"),
+        5u64 => art_svg_slice_eq(b, s, e, "tspan") || art_svg_slice_eq(b, s, e, "title"),
+        6u64 => art_svg_slice_eq(b, s, e, "circle") || art_svg_slice_eq(b, s, e, "symbol")
+            || art_svg_slice_eq(b, s, e, "marker"),
+        7u64 => art_svg_slice_eq(b, s, e, "polygon") || art_svg_slice_eq(b, s, e, "ellipse")
+            || art_svg_slice_eq(b, s, e, "pattern"),
+        8u64 => art_svg_slice_eq(b, s, e, "clipPath") || art_svg_slice_eq(b, s, e, "polyline")
+            || art_svg_slice_eq(b, s, e, "textPath"),
+        14u64 => art_svg_slice_eq(b, s, e, "linearGradient") || art_svg_slice_eq(b, s, e, "radialGradient"),
+        _ => false,
+    }
 }
 
-priv fn art_svg_is_ref_attr(name: str) -> bool {
-    name == "clip-path" || name == "mask" || name == "marker-start" || name == "marker-mid" || name == "marker-end"
+// 256-byte XML name-char LUT: bit 0 = name_start, bit 1 = name_char, bit 2 = xml_ws.
+priv const ART_SVG_CHAR_LUT: [u8; 256] = [
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,4u8,4u8,0u8,0u8,4u8,0u8,0u8, // 0x00..0x0F (\t,\n,\r)
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8, // 0x10..0x1F
+    4u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,2u8,2u8,0u8, // 0x20..0x2F (' ', '-', '.')
+    2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,2u8,3u8,0u8,0u8,0u8,0u8,0u8, // 0x30..0x3F ('0'..'9', ':')
+    0u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8, // 0x40..0x4F ('A'..'O')
+    3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,0u8,0u8,0u8,0u8,3u8, // 0x50..0x5F ('P'..'Z', '_')
+    0u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8, // 0x60..0x6F ('a'..'o')
+    3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,3u8,0u8,0u8,0u8,0u8,0u8, // 0x70..0x7F ('p'..'z')
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+]
+
+priv const ART_SVG_ATTR_NONE: u8 = 0u8
+priv const ART_SVG_ATTR_PLAIN: u8 = 1u8
+priv const ART_SVG_ATTR_PAINT: u8 = 2u8
+priv const ART_SVG_ATTR_REF: u8 = 3u8
+priv const ART_SVG_ATTR_HREF: u8 = 4u8
+priv const ART_SVG_ATTR_XLINK_HREF: u8 = 5u8
+
+/// Single-dispatch classifier for SVG attribute names (0=disallowed, 1=plain, 2=paint, 3=ref, 4=href, 5=xlink:href).
+priv fn art_svg_classify_attr_b(b: [u8], s: u64, e: u64) -> u8 {
+    let len = e - s
+    if len == 0u64 { return ART_SVG_ATTR_NONE }
+    match b[s] {
+        'x' => {
+            if len == 1u64 { return ART_SVG_ATTR_PLAIN }
+            if len == 2u64 && (b[s + 1u64] == '1' || b[s + 1u64] == '2') { return ART_SVG_ATTR_PLAIN }
+            if len == 10u64 && art_svg_slice_eq(b, s, e, "xlink:href") { return ART_SVG_ATTR_XLINK_HREF }
+            ART_SVG_ATTR_NONE
+        },
+        'y' => {
+            if len == 1u64 || (len == 2u64 && (b[s + 1u64] == '1' || b[s + 1u64] == '2')) { ART_SVG_ATTR_PLAIN } else { ART_SVG_ATTR_NONE }
+        },
+        'i' => if len == 2u64 && b[s + 1u64] == 'd' { ART_SVG_ATTR_PLAIN } else { ART_SVG_ATTR_NONE },
+        'w' => if len == 5u64 && art_svg_slice_eq(b, s, e, "width") { ART_SVG_ATTR_PLAIN } else { ART_SVG_ATTR_NONE },
+        'h' => {
+            if len == 6u64 && art_svg_slice_eq(b, s, e, "height") { return ART_SVG_ATTR_PLAIN }
+            if len == 4u64 && art_svg_slice_eq(b, s, e, "href") { return ART_SVG_ATTR_HREF }
+            ART_SVG_ATTR_NONE
+        },
+        'f' => {
+            if len == 4u64 && art_svg_slice_eq(b, s, e, "fill") { return ART_SVG_ATTR_PAINT }
+            if art_svg_slice_eq(b, s, e, "fx") || art_svg_slice_eq(b, s, e, "fy")
+                || art_svg_slice_eq(b, s, e, "fill-rule") || art_svg_slice_eq(b, s, e, "fill-opacity")
+                || art_svg_slice_eq(b, s, e, "font-family") || art_svg_slice_eq(b, s, e, "font-weight")
+                || art_svg_slice_eq(b, s, e, "font-size")
+            { return ART_SVG_ATTR_PLAIN }
+            ART_SVG_ATTR_NONE
+        },
+        's' => {
+            if len == 6u64 && art_svg_slice_eq(b, s, e, "stroke") { return ART_SVG_ATTR_PAINT }
+            if len == 10u64 && art_svg_slice_eq(b, s, e, "stop-color") { return ART_SVG_ATTR_PAINT }
+            if art_svg_slice_eq(b, s, e, "startOffset") || art_svg_slice_eq(b, s, e, "stroke-width")
+                || art_svg_slice_eq(b, s, e, "stroke-opacity") || art_svg_slice_eq(b, s, e, "stroke-linecap")
+                || art_svg_slice_eq(b, s, e, "stroke-linejoin") || art_svg_slice_eq(b, s, e, "stroke-dasharray")
+                || art_svg_slice_eq(b, s, e, "stroke-dashoffset") || art_svg_slice_eq(b, s, e, "stroke-miterlimit")
+                || art_svg_slice_eq(b, s, e, "stop-opacity") || art_svg_slice_eq(b, s, e, "spreadMethod")
+            { return ART_SVG_ATTR_PLAIN }
+            ART_SVG_ATTR_NONE
+        },
+        'c' => {
+            if len == 5u64 && art_svg_slice_eq(b, s, e, "color") { return ART_SVG_ATTR_PAINT }
+            if len == 9u64 && art_svg_slice_eq(b, s, e, "clip-path") { return ART_SVG_ATTR_REF }
+            if art_svg_slice_eq(b, s, e, "cx") || art_svg_slice_eq(b, s, e, "cy")
+                || art_svg_slice_eq(b, s, e, "clipPathUnits") || art_svg_slice_eq(b, s, e, "clip-rule")
+            { return ART_SVG_ATTR_PLAIN }
+            ART_SVG_ATTR_NONE
+        },
+        'd' => if art_svg_slice_eq(b, s, e, "d") || art_svg_slice_eq(b, s, e, "dx")
+            || art_svg_slice_eq(b, s, e, "dy") || art_svg_slice_eq(b, s, e, "dominant-baseline")
+        { ART_SVG_ATTR_PLAIN } else { ART_SVG_ATTR_NONE },
+        'g' => if art_svg_slice_eq(b, s, e, "gradientUnits") || art_svg_slice_eq(b, s, e, "gradientTransform")
+        { ART_SVG_ATTR_PLAIN } else { ART_SVG_ATTR_NONE },
+        'm' => {
+            if len == 4u64 && art_svg_slice_eq(b, s, e, "mask") { return ART_SVG_ATTR_REF }
+            if art_svg_slice_eq(b, s, e, "marker-start") || art_svg_slice_eq(b, s, e, "marker-mid")
+                || art_svg_slice_eq(b, s, e, "marker-end")
+            { return ART_SVG_ATTR_REF }
+            if art_svg_slice_eq(b, s, e, "maskUnits") || art_svg_slice_eq(b, s, e, "maskContentUnits")
+                || art_svg_slice_eq(b, s, e, "markerWidth") || art_svg_slice_eq(b, s, e, "markerHeight")
+                || art_svg_slice_eq(b, s, e, "markerUnits")
+            { return ART_SVG_ATTR_PLAIN }
+            ART_SVG_ATTR_NONE
+        },
+        'o' => if art_svg_slice_eq(b, s, e, "opacity") || art_svg_slice_eq(b, s, e, "offset")
+            || art_svg_slice_eq(b, s, e, "orient")
+        { ART_SVG_ATTR_PLAIN } else { ART_SVG_ATTR_NONE },
+        'p' => if art_svg_slice_eq(b, s, e, "preserveAspectRatio") || art_svg_slice_eq(b, s, e, "points")
+            || art_svg_slice_eq(b, s, e, "pathLength") || art_svg_slice_eq(b, s, e, "patternUnits")
+            || art_svg_slice_eq(b, s, e, "patternContentUnits") || art_svg_slice_eq(b, s, e, "patternTransform")
+        { ART_SVG_ATTR_PLAIN } else { ART_SVG_ATTR_NONE },
+        'r' => if art_svg_slice_eq(b, s, e, "r") || art_svg_slice_eq(b, s, e, "rx")
+            || art_svg_slice_eq(b, s, e, "ry") || art_svg_slice_eq(b, s, e, "refX")
+            || art_svg_slice_eq(b, s, e, "refY")
+        { ART_SVG_ATTR_PLAIN } else { ART_SVG_ATTR_NONE },
+        't' => if art_svg_slice_eq(b, s, e, "transform") || art_svg_slice_eq(b, s, e, "text-anchor")
+        { ART_SVG_ATTR_PLAIN } else { ART_SVG_ATTR_NONE },
+        'v' => if art_svg_slice_eq(b, s, e, "viewBox") || art_svg_slice_eq(b, s, e, "vector-effect")
+        { ART_SVG_ATTR_PLAIN } else { ART_SVG_ATTR_NONE },
+        _ => ART_SVG_ATTR_NONE,
+    }
 }
 
 priv fn art_svg_is_frag_char(c: u8) -> bool {
@@ -197,52 +311,57 @@ priv fn art_svg_is_frag_char(c: u8) -> bool {
         || c == '_' || c == '.' || c == '-'
 }
 
-priv fn art_svg_is_local_frag(val: str) -> bool {
-    if val.len() < 2u64 || val.byte(0) != '#' { return false }
-    for i in 1..val.len() {
-        if !art_svg_is_frag_char(val.byte(i)) { return false }
+priv fn art_svg_is_local_frag_b(b: [u8], s: u64, e: u64) -> bool {
+    if e - s < 2u64 || b[s] != '#' { return false }
+    for i in (s + 1u64)..e {
+        if !art_svg_is_frag_char(b[i]) { return false }
     }
     true
 }
 
-priv fn art_svg_is_url_frag(val: str) -> bool {
-    if val.len() < 7u64 || !host_starts_with(val, "url(#") || val.byte(val.len() - 1) != ')' {
+priv fn art_svg_is_url_frag_b(b: [u8], s: u64, e: u64) -> bool {
+    if e - s < 7u64 || b[e - 1u64] != ')' || !art_svg_slice_eq(b, s, s + 5u64, "url(#") {
         return false
     }
-    for i in 5..(val.len() - 1) {
-        if !art_svg_is_frag_char(val.byte(i)) { return false }
+    for i in (s + 5u64)..(e - 1u64) {
+        if !art_svg_is_frag_char(b[i]) { return false }
     }
     true
 }
 
-priv fn art_svg_is_simple_paint(val: str) -> bool {
-    if val.is_empty() { return false }
-    if val.byte(0) == '#' {
-        let n = val.len() - 1
-        if n < 3u64 || n > 8u64 { return false }
-        for i in 1..val.len() {
-            let c = val.byte(i)
+priv fn art_svg_is_simple_paint_b(b: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len == 0u64 { return false }
+    if b[s] == '#' {
+        let hex_n = len - 1u64
+        if hex_n < 3u64 || hex_n > 8u64 { return false }
+        for i in (s + 1u64)..e {
+            let c = b[i]
             let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
             if !ok { return false }
         }
         return true
     }
-    let all_alpha = for i in 0..val.len() {
-        let c = val.byte(i)
+    let all_alpha = for i in s..e {
+        let c = b[i]
         if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { break false }
     } else { true }
     if all_alpha { return true }
-    let lower = host_ascii_lower(val)
-    let prefix_len: u64 = if host_starts_with(lower, "rgba(") || host_starts_with(lower, "hsla(") {
-        5u64
-    } else if host_starts_with(lower, "rgb(") || host_starts_with(lower, "hsl(") {
+    if len <= 5u64 || b[e - 1u64] != ')' { return false }
+    let c0 = b[s] | 0x20u8
+    let c1 = b[s + 1u64] | 0x20u8
+    let c2 = b[s + 2u64] | 0x20u8
+    let is_rgb_hsl = (c0 == 'r' && c1 == 'g' && c2 == 'b') || (c0 == 'h' && c1 == 's' && c2 == 'l')
+    if !is_rgb_hsl { return false }
+    let prefix_len: u64 = if b[s + 3u64] == '(' {
         4u64
+    } else if len > 6u64 && (b[s + 3u64] | 0x20u8) == 'a' && b[s + 4u64] == '(' {
+        5u64
     } else {
         return false
     }
-    if lower.byte(lower.len() - 1) != ')' || lower.len() <= prefix_len + 1u64 { return false }
-    for i in prefix_len..(lower.len() - 1) {
-        let c = lower.byte(i)
+    for i in (s + prefix_len)..(e - 1u64) {
+        let c = b[i]
         let ok = (c >= '0' && c <= '9') || c == '.' || c == ',' || c == '%'
             || c == ' ' || c == '+' || c == '/' || c == '-'
         if !ok { return false }
@@ -250,127 +369,126 @@ priv fn art_svg_is_simple_paint(val: str) -> bool {
     true
 }
 
-priv fn art_svg_has_url_call_ci(val: str) -> bool {
-    let lower = host_ascii_lower(val)
-    let n = lower.len()
-    if n < 4u64 { return false }
-    let i: u64 = 0
-    while i + 3u64 < n {
-        if lower.byte(i) == 'u' && lower.byte(i + 1) == 'r' && lower.byte(i + 2) == 'l' {
-            let j = i + 3
-            while j < n && (lower.byte(j) == ' ' || lower.byte(j) == '\t' || lower.byte(j) == '\r' || lower.byte(j) == '\n') {
-                j += 1
+priv fn art_svg_has_url_call_ci_b(b: [u8], s: u64, e: u64) -> bool {
+    if e - s < 4u64 { return false }
+    let i = s
+    while i + 3u64 < e {
+        let c = b[i]
+        if (c | 0x20u8) == 'u' && (b[i + 1u64] | 0x20u8) == 'r' && (b[i + 2u64] | 0x20u8) == 'l' {
+            let j = i + 3u64
+            while j < e && (ART_SVG_CHAR_LUT[b[j].to_u64()] & 4u8) != 0u8 {
+                j += 1u64
             }
-            if j < n && lower.byte(j) == '(' { return true }
+            if j < e && b[j] == '(' { return true }
         }
-        i += 1
+        i += 1u64
     }
     false
 }
 
-priv fn art_svg_attr_allowed(name: str, val: str) -> bool {
-    if name == "href" {
-        return art_svg_is_local_frag(val)
+// Exact zero-false-positive AVX2 nibble LUT for XML escape bytes: `"`, `&`, `<`, `>`.
+priv const ART_SVG_ESC_LO: [u8; 16] = [0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 8u8, 0u8]
+priv const ART_SVG_ESC_HI: [u8; 16] = [0u8, 0u8, 3u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+priv fn art_svg_push_slice(mut out: std.bytes.Bytes, b: [u8], from: u64, to: u64) {
+    let count = to - from
+    if count == 0u64 { return }
+    if count <= 24u64 {
+        for k in from..to { out.push_byte(b[k]) }
+        return
     }
-    if art_svg_is_ref_attr(name) || art_svg_is_paint_attr(name) {
-        return art_svg_is_url_frag(val) || (art_svg_is_paint_attr(name) && art_svg_is_simple_paint(val))
-    }
-    if !art_svg_is_allowed_plain_attr(name) { return false }
-    for i in 0..val.len() {
-        let c = val.byte(i)
-        if c == ':' || c == '\\' || c == '/' { return false }
-    }
-    !art_svg_has_url_call_ci(val)
+    let at = out.len()
+    out.resize(at + count, 0u8)
+    out.copy_from_slice(at, b, from, count)
 }
 
-priv fn art_svg_push_escaped_xml(mut out: std.bytes.Bytes, s: str) {
-    for i in 0..s.len() {
-        let c = s.byte(i)
+priv fn art_svg_push_escaped_xml_b(mut out: std.bytes.Bytes, b: [u8], s: u64, e: u64) {
+    if e - s <= 24u64 {
+        for k in s..e {
+            let c = b[k]
+            if c == '&' { out.push_str("&amp;") }
+            else if c == '<' { out.push_str("&lt;") }
+            else if c == '>' { out.push_str("&gt;") }
+            else if c == '"' { out.push_str("&quot;") }
+            else { out.push_byte(c) }
+        }
+        return
+    }
+    let cur = s
+    while cur < e {
+        let p = std.bytes.find_stop_nibble(b, cur, e, ART_SVG_ESC_LO, ART_SVG_ESC_HI)
+        if p > cur {
+            art_svg_push_slice(mut out, b, cur, p)
+        }
+        if p >= e { break }
+        let c = b[p]
         if c == '&' { out.push_str("&amp;") }
         else if c == '<' { out.push_str("&lt;") }
         else if c == '>' { out.push_str("&gt;") }
-        else if c == '"' { out.push_str("&quot;") }
-        else { out.push_byte(c) }
+        else { out.push_str("&quot;") }
+        cur = p + 1u64
     }
 }
 
 priv fn art_svg_is_xml_ws(c: u8) -> bool {
-    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+    (ART_SVG_CHAR_LUT[c.to_u64()] & 4u8) != 0u8
 }
 
 priv fn art_svg_is_name_start(c: u8) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':'
+    (ART_SVG_CHAR_LUT[c.to_u64()] & 1u8) != 0u8
 }
 
 priv fn art_svg_is_name_char(c: u8) -> bool {
-    art_svg_is_name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.'
+    (ART_SVG_CHAR_LUT[c.to_u64()] & 2u8) != 0u8
 }
 
-priv fn art_svg_decode_xml_entities(raw: str) -> Option<str> {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let n = raw.len()
-    let i: u64 = 0
-    while i < n {
-        let c = raw.byte(i)
-        if c != '&' {
-            out.push_byte(c)
-            i += 1
-            continue
+priv fn art_svg_decode_xml_entities_into(b: [u8], s: u64, e: u64, mut dst: std.bytes.Bytes) -> bool {
+    let i = s
+    while i < e {
+        let amp = std.bytes.find_byte(b, i, e, '&')
+        if amp > i {
+            art_svg_push_slice(mut dst, b, i, amp)
         }
-        let semi = match host_str_find_byte(raw, ';', i + 1) {
-            .Some(p) => p,
-            .None => return .None,
-        }
-        let ent = host_str_slice(raw, i + 1, semi)
-        if ent == "amp" { out.push_byte('&') }
-        else if ent == "lt" { out.push_byte('<') }
-        else if ent == "gt" { out.push_byte('>') }
-        else if ent == "quot" { out.push_byte('"') }
-        else if ent == "apos" { out.push_byte('\'') }
-        else if ent.len() >= 2u64 && ent.byte(0) == '#' {
+        if amp >= e { return true }
+        let semi = std.bytes.find_byte(b, amp + 1u64, e, ';')
+        if semi >= e { return false }
+        let es = amp + 1u64
+        let elen = semi - es
+        if elen == 3u64 && art_svg_slice_eq(b, es, semi, "amp") { dst.push_byte('&') }
+        else if elen == 2u64 && art_svg_slice_eq(b, es, semi, "lt") { dst.push_byte('<') }
+        else if elen == 2u64 && art_svg_slice_eq(b, es, semi, "gt") { dst.push_byte('>') }
+        else if elen == 4u64 && art_svg_slice_eq(b, es, semi, "quot") { dst.push_byte('"') }
+        else if elen == 4u64 && art_svg_slice_eq(b, es, semi, "apos") { dst.push_byte('\'') }
+        else if elen >= 2u64 && b[es] == '#' {
             let cp: u32 = 0u32
-            if ent.byte(1) == 'x' || ent.byte(1) == 'X' {
-                if ent.len() < 3u64 || ent.len() > 8u64 { return .None }
-                for k in 2..ent.len() {
-                    let h = ent.byte(k)
+            if b[es + 1u64] == 'x' || b[es + 1u64] == 'X' {
+                if elen < 3u64 || elen > 8u64 { return false }
+                for k in (es + 2u64)..semi {
+                    let h = b[k]
                     let d: u32 = if h >= '0' && h <= '9' { (h - '0').to_u32() }
                         else if h >= 'a' && h <= 'f' { (h - 'a' + 10u8).to_u32() }
                         else if h >= 'A' && h <= 'F' { (h - 'A' + 10u8).to_u32() }
-                        else { return .None }
+                        else { return false }
                     cp = cp * 16u32 + d
                 }
             } else {
-                if ent.len() > 8u64 { return .None }
-                for k in 1..ent.len() {
-                    let h = ent.byte(k)
-                    if h < '0' || h > '9' { return .None }
+                if elen > 8u64 { return false }
+                for k in (es + 1u64)..semi {
+                    let h = b[k]
+                    if h < '0' || h > '9' { return false }
                     cp = cp * 10u32 + (h - '0').to_u32()
                 }
             }
             if cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
-                return .None
+                return false
             }
-            if cp < 0x80u32 {
-                out.push_byte(cp.to_u8())
-            } else if cp < 0x800u32 {
-                out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-            } else if cp < 0x10000u32 {
-                out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-                out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-            } else {
-                out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
-                out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-                out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-            }
+            let _ = dst.push_scalar(cp)
         } else {
-            return .None
+            return false
         }
-        i = semi + 1
+        i = semi + 1u64
     }
-    .Some(out.into_str_lossy())
+    true
 }
 
 priv fn art_svg_find_substr(s: str, needle: str, from: u64) -> Option<u64> {
@@ -382,73 +500,91 @@ priv fn art_svg_find_substr(s: str, needle: str, from: u64) -> Option<u64> {
 }
 
 /// Strict XML SVG sanitizer matching `apps/host/src/artifacts/svg.ts`.
-/// Parses well-formed XML, rejects DOCTYPE/malformed XML/multiple roots, strips
-/// disallowed tags (`<script>`, `<foreignObject>`, `<style>`, etc.) and their subtrees,
-/// strips event handlers (`on*`) and `javascript:`/`url(...)` injections, and re-serializes
-/// a clean passive SVG with `xmlns="http://www.w3.org/2000/svg"`.
+/// Single-pass attribute scan + unified attr classifier + reusable scratch buffers (O(1) allocs).
 pub fn art_svg_sanitize(bytes: [u8]) -> Result<std.bytes.Bytes, (str, str)> {
     let bad = ("expected a single well-formed SVG document", "bad_asset")
-    if !host_is_valid_utf8(bytes) { return .Err(bad) }
-    for i in 0..bytes.len {
-        if bytes[i] == 0u8 { return .Err(bad) }
-    }
-    let tb = std.bytes.Bytes.with_capacity(bytes.len)
-    tb.push_bytes(bytes)
-    let src = tb.into_str_lossy()
-    let n = src.len()
-    let pos: u64 = 0
+    let n = bytes.len
+    if (try std.bytes.validate_utf8(bytes)).is_err() { return .Err(bad) }
+    if std.bytes.find_byte(bytes, 0u64, n, 0u8) < n { return .Err(bad) }
+
+    let pos: u64 = 0u64
     // Skip optional UTF-8 BOM.
-    if n >= 3u64 && src.byte(0) == 0xEFu8 && src.byte(1) == 0xBBu8 && src.byte(2) == 0xBFu8 {
+    if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
         pos = 3u64
     }
 
-    let out = std.bytes.Bytes.with_capacity(n + 64)
-    let stack: Vec<str> = []
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    let stack: Vec<(u64, u64)> = Vec.with_capacity(16u64)
+    // Per-tag reused buffers: (name_s, name_e, val_s, val_e, cls, flags)
+    // flags: bit0=in_arena, bit1=has_esc, bit2=has_plain_bad, bit3=has_u
+    let attrs: Vec<(u64, u64, u64, u64, u8, u8)> = Vec.with_capacity(16u64)
+    let attr_arena = std.bytes.Bytes.with_capacity(256u64)
+    let txt_buf = std.bytes.Bytes.with_capacity(256u64)
     let seen_root = false
-    let skip: u64 = 0
+    let skip: u64 = 0u64
 
     while pos < n {
-        if src.byte(pos) != '<' {
-            let next_lt = host_str_find_byte(src, '<', pos) ?? n
-            let raw_txt = host_str_slice(src, pos, next_lt)
-            pos = next_lt
+        if bytes[pos] != '<' {
+            let ts = pos
+            let has_amp = false
+            let has_gt = false
+            let has_esc = false
+            let has_non_ws = false
+            while pos < n {
+                let c = bytes[pos]
+                if c == '<' { break }
+                if c == '&' { has_amp = true; has_esc = true; has_non_ws = true }
+                else if c == '>' { has_gt = true; has_esc = true; has_non_ws = true }
+                else if c == '"' { has_esc = true; has_non_ws = true }
+                else if !has_non_ws && (ART_SVG_CHAR_LUT[c.to_u64()] & 4u8) == 0u8 { has_non_ws = true }
+                pos += 1u64
+            }
             if stack.is_empty() {
-                for k in 0..raw_txt.len() {
-                    if !art_svg_is_xml_ws(raw_txt.byte(k)) { return .Err(bad) }
-                }
+                if has_non_ws { return .Err(bad) }
                 continue
             }
-            if host_str_contains_byte(raw_txt, '>') {
-                if art_svg_find_substr(raw_txt, "]]>", 0u64).is_some() { return .Err(bad) }
-            }
-            let .Some(decoded) = art_svg_decode_xml_entities(raw_txt) else { return .Err(bad) }
-            if skip == 0u64 {
-                art_svg_push_escaped_xml(mut out, decoded)
+            if has_gt && std.bytes.find(bytes, ts, pos, "]]>") < pos { return .Err(bad) }
+            if !has_amp {
+                if skip == 0u64 {
+                    if has_esc {
+                        art_svg_push_escaped_xml_b(mut out, bytes, ts, pos)
+                    } else {
+                        art_svg_push_slice(mut out, bytes, ts, pos)
+                    }
+                }
+            } else {
+                txt_buf.clear()
+                if !art_svg_decode_xml_entities_into(bytes, ts, pos, mut txt_buf) { return .Err(bad) }
+                if skip == 0u64 {
+                    let tv = txt_buf.view_of()
+                    art_svg_push_escaped_xml_b(mut out, tv, 0u64, tv.len)
+                }
             }
             continue
         }
 
         // Starts with '<'
         if pos + 1u64 >= n { return .Err(bad) }
-        let c1 = src.byte(pos + 1)
+        let c1 = bytes[pos + 1u64]
 
         // Comment: <!-- ... -->
-        if pos + 4u64 <= n && host_str_slice(src, pos, pos + 4) == "<!--" {
-            let .Some(end_c) = art_svg_find_substr(src, "-->", pos + 4) else { return .Err(bad) }
-            let body = host_str_slice(src, pos + 4, end_c)
-            if art_svg_find_substr(body, "--", 0u64).is_some() { return .Err(bad) }
-            pos = end_c + 3
+        if c1 == '!' && pos + 4u64 <= n && bytes[pos + 2u64] == '-' && bytes[pos + 3u64] == '-' {
+            let end_c = std.bytes.find(bytes, pos + 4u64, n, "-->")
+            if end_c >= n { return .Err(bad) }
+            if std.bytes.find(bytes, pos + 4u64, end_c, "--") < end_c { return .Err(bad) }
+            pos = end_c + 3u64
             continue
         }
 
         // CDATA: <![CDATA[ ... ]]>
-        if pos + 9u64 <= n && host_str_slice(src, pos, pos + 9) == "<![CDATA[" {
+        if c1 == '!' && pos + 9u64 <= n && art_svg_slice_eq(bytes, pos, pos + 9u64, "<![CDATA[") {
             if stack.is_empty() { return .Err(bad) }
-            let .Some(end_cd) = art_svg_find_substr(src, "]]>", pos + 9) else { return .Err(bad) }
+            let end_cd = std.bytes.find(bytes, pos + 9u64, n, "]]>")
+            if end_cd >= n { return .Err(bad) }
             if skip == 0u64 {
-                art_svg_push_escaped_xml(mut out, host_str_slice(src, pos + 9, end_cd))
+                art_svg_push_escaped_xml_b(mut out, bytes, pos + 9u64, end_cd)
             }
-            pos = end_cd + 3
+            pos = end_cd + 3u64
             continue
         }
 
@@ -459,133 +595,197 @@ pub fn art_svg_sanitize(bytes: [u8]) -> Result<std.bytes.Bytes, (str, str)> {
 
         // Processing instruction <?xml ...?>
         if c1 == '?' {
-            let .Some(end_pi) = art_svg_find_substr(src, "?>", pos + 2) else { return .Err(bad) }
-            pos = end_pi + 2
+            let end_pi = std.bytes.find(bytes, pos + 2u64, n, "?>")
+            if end_pi >= n { return .Err(bad) }
+            pos = end_pi + 2u64
             continue
         }
 
         // Closing tag: </name>
         if c1 == '/' {
-            pos += 2
+            pos += 2u64
             let name_start = pos
-            if pos >= n || !art_svg_is_name_start(src.byte(pos)) { return .Err(bad) }
-            while pos < n && art_svg_is_name_char(src.byte(pos)) { pos += 1 }
-            let tag_name = host_str_slice(src, name_start, pos)
-            while pos < n && art_svg_is_xml_ws(src.byte(pos)) { pos += 1 }
-            if pos >= n || src.byte(pos) != '>' { return .Err(bad) }
-            pos += 1
+            if pos >= n || !art_svg_is_name_start(bytes[pos]) { return .Err(bad) }
+            pos += 1u64
+            while pos < n && art_svg_is_name_char(bytes[pos]) { pos += 1u64 }
+            let name_end = pos
+            while pos < n && art_svg_is_xml_ws(bytes[pos]) { pos += 1u64 }
+            if pos >= n || bytes[pos] != '>' { return .Err(bad) }
+            pos += 1u64
             if stack.is_empty() { return .Err(bad) }
-            let top = stack[stack.len() - 1].clone()
+            let (top_s, top_e) = stack[stack.len() - 1u64]
             match try stack.pop() { .Ok(_) | .Err(_) => () }
-            if top != tag_name { return .Err(bad) }
+            if !art_svg_ranges_eq(bytes, top_s, top_e, name_start, name_end) { return .Err(bad) }
             if skip > 0u64 {
-                skip -= 1
+                skip -= 1u64
             } else {
                 out.push_str("</")
-                out.push_str(tag_name)
+                art_svg_push_slice(mut out, bytes, name_start, name_end)
                 out.push_byte('>')
             }
             continue
         }
 
         // Opening or self-closing tag: <name attrs... [/]>
-        pos += 1
+        pos += 1u64
         let name_start = pos
-        if pos >= n || !art_svg_is_name_start(src.byte(pos)) { return .Err(bad) }
-        while pos < n && art_svg_is_name_char(src.byte(pos)) { pos += 1 }
-        let tag_name = host_str_slice(src, name_start, pos)
+        if pos >= n || !art_svg_is_name_start(bytes[pos]) { return .Err(bad) }
+        pos += 1u64
+        while pos < n && art_svg_is_name_char(bytes[pos]) { pos += 1u64 }
+        let name_end = pos
 
-        let attrs: Vec<(str, str)> = []
-        let seen_attrs: Vec<str> = []
+        attrs.clear()
+        attr_arena.clear()
         let has_href = false
         let self_closing = false
 
         loop {
             let ws_before = false
-            while pos < n && art_svg_is_xml_ws(src.byte(pos)) {
+            while pos < n && art_svg_is_xml_ws(bytes[pos]) {
                 ws_before = true
-                pos += 1
+                pos += 1u64
             }
             if pos >= n { return .Err(bad) }
-            let ch = src.byte(pos)
+            let ch = bytes[pos]
             if ch == '>' {
-                pos += 1
+                pos += 1u64
                 break
             }
             if ch == '/' {
-                if pos + 1u64 >= n || src.byte(pos + 1) != '>' { return .Err(bad) }
+                if pos + 1u64 >= n || bytes[pos + 1u64] != '>' { return .Err(bad) }
                 self_closing = true
-                pos += 2
+                pos += 2u64
                 break
             }
             if !ws_before || !art_svg_is_name_start(ch) { return .Err(bad) }
             let a_start = pos
-            while pos < n && art_svg_is_name_char(src.byte(pos)) { pos += 1 }
-            let a_name = host_str_slice(src, a_start, pos)
-            if host_vec_contains_str(seen_attrs, a_name) { return .Err(bad) }
-            seen_attrs.push(a_name.clone())
-            while pos < n && art_svg_is_xml_ws(src.byte(pos)) { pos += 1 }
-            if pos >= n || src.byte(pos) != '=' { return .Err(bad) }
-            pos += 1
-            while pos < n && art_svg_is_xml_ws(src.byte(pos)) { pos += 1 }
+            pos += 1u64
+            while pos < n && art_svg_is_name_char(bytes[pos]) { pos += 1u64 }
+            let a_end = pos
+            for ai in 0u64..attrs.len() {
+                let (prev_s, prev_e, _, _, _, _) = attrs[ai]
+                if art_svg_ranges_eq(bytes, prev_s, prev_e, a_start, a_end) { return .Err(bad) }
+            }
+            while pos < n && art_svg_is_xml_ws(bytes[pos]) { pos += 1u64 }
+            if pos >= n || bytes[pos] != '=' { return .Err(bad) }
+            pos += 1u64
+            while pos < n && art_svg_is_xml_ws(bytes[pos]) { pos += 1u64 }
             if pos >= n { return .Err(bad) }
-            let quote = src.byte(pos)
+            let quote = bytes[pos]
             if quote != '"' && quote != '\'' { return .Err(bad) }
-            pos += 1
+            pos += 1u64
             let v_start = pos
-            while pos < n && src.byte(pos) != quote {
-                if src.byte(pos) == '<' { return .Err(bad) }
-                pos += 1
+            let has_amp = false
+            let flags: u8 = 0u8
+            while pos < n {
+                let vc = bytes[pos]
+                if vc == quote { break }
+                if vc == '<' { return .Err(bad) }
+                if vc == '&' { has_amp = true; flags = flags | 2u8 }
+                else if vc == '>' || vc == '"' { flags = flags | 2u8 }
+                else if vc == ':' || vc == '\\' || vc == '/' { flags = flags | 4u8 }
+                else if vc == 'u' || vc == 'U' { flags = flags | 8u8 }
+                pos += 1u64
             }
             if pos >= n { return .Err(bad) }
-            let raw_val = host_str_slice(src, v_start, pos)
-            pos += 1
-            let .Some(val_dec) = art_svg_decode_xml_entities(raw_val) else { return .Err(bad) }
-            if a_name == "href" { has_href = true }
-            attrs.push((a_name, val_dec))
+            let v_stop = pos
+            pos += 1u64
+            let cls = art_svg_classify_attr_b(bytes, a_start, a_end)
+            if cls == ART_SVG_ATTR_HREF { has_href = true }
+            if !has_amp {
+                attrs.push((a_start, a_end, v_start, v_stop, cls, flags))
+            } else {
+                let av_s = attr_arena.len()
+                if !art_svg_decode_xml_entities_into(bytes, v_start, v_stop, mut attr_arena) { return .Err(bad) }
+                let av_e = attr_arena.len()
+                let aflags: u8 = 1u8 | 2u8 // in_arena + escape needed
+                let av = attr_arena.view_of()
+                for k in av_s..av_e {
+                    let dc = av[k]
+                    if dc == ':' || dc == '\\' || dc == '/' { aflags = aflags | 4u8 }
+                    else if dc == 'u' || dc == 'U' { aflags = aflags | 8u8 }
+                }
+                attrs.push((a_start, a_end, av_s, av_e, cls, aflags))
+            }
         }
 
         let depth_before = stack.len()
         if depth_before == 0u64 {
-            if seen_root || tag_name != "svg" { return .Err(bad) }
+            if seen_root || !art_svg_slice_eq(bytes, name_start, name_end, "svg") { return .Err(bad) }
             seen_root = true
         }
         let depth_now = depth_before + 1u64
         if depth_now > ART_SVG_MAX_DEPTH { return .Err(bad) }
 
-        let emit_tag = skip == 0u64 && art_svg_is_allowed_element(tag_name)
+        let emit_tag = skip == 0u64 && art_svg_is_allowed_element_b(bytes, name_start, name_end)
         if !emit_tag {
             if !self_closing {
-                stack.push(tag_name)
-                skip += 1
+                stack.push((name_start, name_end))
+                skip += 1u64
             }
             continue
         }
 
         out.push_byte('<')
-        out.push_str(tag_name)
+        art_svg_push_slice(mut out, bytes, name_start, name_end)
         if depth_now == 1u64 {
             out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"")
         }
-        for ai in 0..attrs.len() {
-            let (ak, av) = attrs[ai]
-            if ak == "xlink:href" && has_href { continue }
-            let mapped = if ak == "xlink:href" { "href" } else { ak }
-            if art_svg_attr_allowed(mapped, av) {
+        let arena_view = attr_arena.view_of()
+        for ai in 0u64..attrs.len() {
+            let (as_, ae, vs, ve, cls, flags) = attrs[ai]
+            if cls == ART_SVG_ATTR_NONE { continue }
+            if cls == ART_SVG_ATTR_XLINK_HREF && has_href { continue }
+            let in_arena = (flags & 1u8) != 0u8
+            let allowed = if cls == ART_SVG_ATTR_PLAIN {
+                if (flags & 4u8) != 0u8 {
+                    false
+                } else if (flags & 8u8) == 0u8 {
+                    true
+                } else if in_arena {
+                    !art_svg_has_url_call_ci_b(arena_view, vs, ve)
+                } else {
+                    !art_svg_has_url_call_ci_b(bytes, vs, ve)
+                }
+            } else if cls == ART_SVG_ATTR_PAINT {
+                if in_arena {
+                    art_svg_is_url_frag_b(arena_view, vs, ve) || art_svg_is_simple_paint_b(arena_view, vs, ve)
+                } else {
+                    art_svg_is_url_frag_b(bytes, vs, ve) || art_svg_is_simple_paint_b(bytes, vs, ve)
+                }
+            } else if cls == ART_SVG_ATTR_REF {
+                if in_arena { art_svg_is_url_frag_b(arena_view, vs, ve) } else { art_svg_is_url_frag_b(bytes, vs, ve) }
+            } else {
+                // HREF or XLINK_HREF
+                if in_arena { art_svg_is_local_frag_b(arena_view, vs, ve) } else { art_svg_is_local_frag_b(bytes, vs, ve) }
+            }
+            if allowed {
                 out.push_byte(' ')
-                out.push_str(mapped)
+                if cls == ART_SVG_ATTR_XLINK_HREF {
+                    out.push_str("href")
+                } else {
+                    art_svg_push_slice(mut out, bytes, as_, ae)
+                }
                 out.push_str("=\"")
-                art_svg_push_escaped_xml(mut out, av)
+                if (flags & 2u8) != 0u8 {
+                    if in_arena {
+                        art_svg_push_escaped_xml_b(mut out, arena_view, vs, ve)
+                    } else {
+                        art_svg_push_escaped_xml_b(mut out, bytes, vs, ve)
+                    }
+                } else {
+                    art_svg_push_slice(mut out, bytes, vs, ve)
+                }
                 out.push_byte('"')
             }
         }
         out.push_byte('>')
         if self_closing {
             out.push_str("</")
-            out.push_str(tag_name)
+            art_svg_push_slice(mut out, bytes, name_start, name_end)
             out.push_byte('>')
         } else {
-            stack.push(tag_name)
+            stack.push((name_start, name_end))
         }
     }
 
@@ -749,9 +949,10 @@ priv fn art_replace_once(haystack: str, needle: str, repl: str) -> str {
         return haystack.clone()
     }
     let out = std.bytes.Bytes.with_capacity(haystack.len() - needle.len() + repl.len())
-    for k in 0..pos { out.push_byte(haystack.byte(k)) }
+    if pos > 0u64 { out.push_str_range(haystack, 0u64, pos) }
     out.push_str(repl)
-    for k in (pos + needle.len())..haystack.len() { out.push_byte(haystack.byte(k)) }
+    let tail = pos + needle.len()
+    if tail < haystack.len() { out.push_str_range(haystack, tail, haystack.len() - tail) }
     out.into_str_lossy()
 }
 
@@ -817,9 +1018,7 @@ pub fn domain_artifacts_load_lib_http(
                 .Ok(v) => move v,
                 .Err(_) => return .None,
             }
-            let buf = std.bytes.Bytes.with_capacity(inflated.len() + 8192u64)
-            for k in 0..inflated.len() { buf.push_byte(inflated[k]) }
-            move buf
+            std.bytes.Bytes.from_vec(move inflated)
         },
         .Err(_) => match try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, name), 33_554_432u64) {
             .Ok(b) => move b,

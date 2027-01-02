@@ -2015,3 +2015,68 @@ test "regression: art_prev_rewrite_virtual_prefixes, art_pwa_icon exact PNG pari
         assert sym_r is .Some(.Err { problem_code: .Some("bad_path"), .. })
     }
 }
+
+test "regression: TS eraser preserves ternary colons in class field initializers and strips subsequent field types" {
+    let src = "class Widget {\n  label: string = flag ? a : b;\n  fallback = cond\n    ? first\n    : second;\n  bare = 1\n  count: number = 42;\n  getValue<T>(x: T): T { return x; }\n}\n"
+    let cache = ArtScriptCache.new()
+    let .Ok(out) = art_compile_script("Widget.ts", src, [], mut cache) else {
+        assert false
+        return
+    }
+    assert out.contains("label = flag ? a : b;")
+    assert out.contains(": second;")
+    assert out.contains("count = 42;")
+    assert !out.contains(": string")
+    assert !out.contains(": number")
+    assert !out.contains("<T>")
+}
+
+test "regression: art_compile_script_chunk and cache slice do not trap on start + max_len u64 overflow" {
+    let cache = ArtScriptCache.new()
+    let src = "export default function App() { return <div>ok</div>; }"
+    let .Ok((t1, c1, _)) = art_compile_script_chunk("App.tsx", src, [], mut cache, 10u64, std.u64.MAX) else {
+        assert false
+        return
+    }
+    assert t1 > 10u64 && c1.len() == t1 - 10u64
+    let .Ok((t2, c2, _)) = art_compile_script_chunk("App.tsx", src, [], mut cache, 10u64, std.u64.MAX) else {
+        assert false
+        return
+    }
+    assert t2 == t1 && c2.len() == c1.len()
+}
+
+test "regression: art_uses_companion_scripts enforces identifier word boundaries" {
+    assert !art_uses_companion_scripts("const ok = confirm(\"./delete\"); platform(\"./x\"); my_require(\"./y\"); reimport(\"./z\");")
+    assert !art_uses_companion_scripts("fromage(\"./x\"); importMap(\"./y\"); required(\"./z\");")
+    assert art_uses_companion_scripts("import x from './a';")
+    assert art_uses_companion_scripts("import(\"./lazy\");")
+    assert art_uses_companion_scripts("const m = require(\"../b\");")
+}
+
+test "regression: art_svg_sanitize preserves strict XML/entity/XSS rules across all edge cases" {
+    let ok_svg = "\u{FEFF}<?xml version=\"1.0\"?><!-- ok --><svg viewBox=\"0 0 100 100\" onclick=\"alert(1)\"><defs><linearGradient id=\"g1\"><stop offset=\"0%\" stop-color=\"#ff0\"/></linearGradient></defs><script><rect x=\"1\"/></script><g id=\"grp\"><rect x=\"1\" y=\"2\" fill=\"url(#g1)\" stroke=\"rgb(10, 20, 30)\"/><use xlink:href=\"#g1\"/><use href=\"#g1\" xlink:href=\"#ignored\"/><text>A &amp; B &#65; &#x4E2D; <![CDATA[<raw>&]]></text></g></svg>"
+    let .Ok(out_b) = art_svg_sanitize(host_str_bytes(ok_svg).view_of()) else {
+        assert false
+        return
+    }
+    let out = out_b.into_str_lossy()
+    assert out.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">")
+    assert !out.contains("onclick") && !out.contains("<script") && !out.contains("x=\"1\"></rect></script>")
+    assert out.contains("fill=\"url(#g1)\"") && out.contains("stroke=\"rgb(10, 20, 30)\"")
+    assert out.contains("<use href=\"#g1\"></use><use href=\"#g1\"></use>")
+    assert out.contains("A &amp; B A 中 &lt;raw&gt;&amp;")
+    // Reject DOCTYPE, `--` in comment, duplicate attrs, `<` in attr, `]]>` in text, invalid entity, external url()
+    assert art_svg_sanitize(host_str_bytes("<!DOCTYPE svg><svg/>").view_of()).is_err()
+    assert art_svg_sanitize(host_str_bytes("<svg><!-- a -- b --></svg>").view_of()).is_err()
+    assert art_svg_sanitize(host_str_bytes("<svg id=\"1\" id=\"2\"/>").view_of()).is_err()
+    assert art_svg_sanitize(host_str_bytes("<svg id=\"a<b\"/>").view_of()).is_err()
+    assert art_svg_sanitize(host_str_bytes("<svg><text>x]]>y</text></svg>").view_of()).is_err()
+    assert art_svg_sanitize(host_str_bytes("<svg><text>&#xD800;</text></svg>").view_of()).is_err()
+    let .Ok(strip_url) = art_svg_sanitize(host_str_bytes("<svg><rect id=\"UrL (https://evil)\" fill=\"url(https://evil)\" href=\"https://evil\"/></svg>").view_of()) else {
+        assert false
+        return
+    }
+    let su = strip_url.into_str_lossy()
+    assert !su.contains("evil") && !su.contains("UrL")
+}
