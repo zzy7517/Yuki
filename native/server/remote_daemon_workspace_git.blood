@@ -1023,14 +1023,14 @@ priv fn rws_parse_linked_review(raw_url: str) -> Option<(str, str, str, i64, boo
     let rest = host_str_slice(clean, 8u64, clean.len())
     let .Some(slash) = host_str_find_byte(rest, '/', 0u64) else { return .None }
     let host = host_str_slice(rest, 0u64, slash)
-    if host.is_empty() || host_str_contains_byte(host, '@') { return .None }
+    if !dws_is_valid_review_host(host) { return .None }
     let is_lab = dws_contains_substr(clean, "/-/merge_requests/")
     if (is_lab && host == "github.com") || (!is_lab && host == "gitlab.com") { return .None }
     let marker = if is_lab { "/-/merge_requests/" } else { "/pull/" }
     let .Some(mp) = dws_find_substr(rest, marker, slash) else { return .None }
     let project = host_str_slice(rest, slash + 1u64, mp)
     let id_str = host_str_slice(rest, mp + marker.len(), rest.len())
-    if project.is_empty() || id_str.is_empty() || id_str.byte(0) == '0' { return .None }
+    if !dws_is_valid_review_project(project, is_lab) || id_str.is_empty() || id_str.byte(0) == '0' { return .None }
     let .Some(num) = dws_parse_i64(id_str) else { return .None }
     if num <= 0 { return .None }
     let canonical = "https://$host/$project$marker$num"
@@ -1689,7 +1689,7 @@ priv fn rws_handle_pull_request_details(
 
     let raw_opt = if is_lab {
         let glab_args: Vec<str> = ["mr", "view", branch.clone(), "--output", "json"]
-        if repo_opt is .Some(rp) && !rp.is_empty() {
+        if repo_opt is .Some(rp) && !rp.is_empty() && !rp.starts_with("-") {
             glab_args.push("--repo")
             glab_args.push(rp.clone())
         }
@@ -1703,7 +1703,7 @@ priv fn rws_handle_pull_request_details(
         )
     } else {
         let gh_args: Vec<str> = ["pr", "view", branch.clone()]
-        if repo_opt is .Some(rp) && !rp.is_empty() {
+        if repo_opt is .Some(rp) && !rp.is_empty() && !rp.starts_with("-") {
             gh_args.push("--repo")
             gh_args.push(rp.clone())
         }

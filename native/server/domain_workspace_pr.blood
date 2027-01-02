@@ -182,6 +182,58 @@ priv fn dws_parse_pr_number_from_url(url: str) -> Option<i64> {
     dws_parse_i64(host_str_slice(rest, 0, end))
 }
 
+priv fn dws_is_valid_review_host(host: str) -> bool {
+    let n = host.len()
+    if n == 0u64 || n > 253u64 { return false }
+    let host_end = host_str_find_byte(host, ':', 0u64) ?? n
+    if host_end == 0u64 { return false }
+    if host_end < n {
+        let port_len = n - host_end - 1u64
+        if port_len == 0u64 || port_len > 5u64 { return false }
+        for i in (host_end + 1u64)..n {
+            if !host_is_ascii_digit(host.byte(i)) { return false }
+        }
+    }
+    if host.byte(0) == '-' || host.byte(0) == '.' || host.byte(host_end - 1u64) == '-' || host.byte(host_end - 1u64) == '.' {
+        return false
+    }
+    let prev: u8 = 0u8
+    for i in 0..host_end {
+        let b = host.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-'
+        if !ok || (b == '.' && prev == '.') { return false }
+        prev = b
+    }
+    true
+}
+
+priv fn dws_is_valid_review_project(project: str, is_lab: bool) -> bool {
+    let n = project.len()
+    if n == 0u64 || n > 512u64 { return false }
+    let seg_count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= n {
+        let end = host_str_find_byte(project, '/', pos) ?? n
+        let slen = end - pos
+        if slen == 0u64 { return false }
+        let b0 = project.byte(pos)
+        if b0 == '-' { return false }
+        if (slen == 1u64 && b0 == '.') || (slen == 2u64 && b0 == '.' && project.byte(pos + 1u64) == '.') {
+            return false
+        }
+        for i in pos..end {
+            let b = project.byte(i)
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+                || b == '.' || b == '-' || b == '_'
+            if !ok { return false }
+        }
+        seg_count += 1u64
+        if end == n { break }
+        pos = end + 1u64
+    }
+    if is_lab { seg_count >= 2u64 } else { seg_count == 2u64 }
+}
+
 priv fn dws_parse_review_link(raw: str) -> Option<(str, str, i64, bool, str)> {
     if raw.len() > 4096u64 { return .None }
     let s = host_ascii_lower(raw.trim())
@@ -196,6 +248,8 @@ priv fn dws_parse_review_link(raw: str) -> Option<(str, str, i64, bool, str)> {
     let host_repo = host_str_slice(clean, 8u64, mp)
     let .Some(sp) = host_str_find_byte(host_repo, '/', 0) else { return .None }
     let host = host_str_slice(host_repo, 0, sp)
+    let project = host_str_slice(host_repo, sp + 1u64, host_repo.len())
+    if !dws_is_valid_review_host(host) || !dws_is_valid_review_project(project, lab) { return .None }
     if (lab && host == "github.com") || (!lab && host == "gitlab.com") { return .None }
     let num_s = host_str_slice(clean, mp + marker.len(), clean.len())
     let .Some(num) = dws_parse_i64(num_s) else { return .None }

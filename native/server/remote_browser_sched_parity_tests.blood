@@ -468,8 +468,8 @@ test "Gap 4: non-blocking sleeping CLI schedules stay responsive and forward str
         rbsp_poll_until_idle(mut state, mut sched, 5_000u64)
         assert !remote_sched_has_in_flight(sched)
         let cx_argv = std.sys.Fs.read_text(codex_argv_log)?
-        assert cx_argv.contains("exec\ncheck diff\n")
-        assert cx_argv.contains("--skip-git-repo-check\n")
+        assert cx_argv.contains("exec\n--skip-git-repo-check\n")
+        assert cx_argv.contains("--\ncheck diff\n")
         assert cx_argv.contains("-m\no3\n")
         assert cx_argv.contains("model_reasoning_effort=\"medium\"\n")
         assert !cx_argv.contains("codex:o3")

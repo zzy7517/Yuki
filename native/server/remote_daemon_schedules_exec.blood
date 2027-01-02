@@ -588,6 +588,26 @@ priv fn remote_sched_spawn_cli_child(
     aug_env_map.insert("PATH", remote_rt_augment_path(aug_env_map.lookup("PATH") ?? "", home))
     let child_env_pairs = remote_rt_map_to_pairs(aug_env_map)
     let bare_model = remote_sched_strip_model_prefix(spec.model)
+    if bare_model is .Some(m) {
+        if m.starts_with("-") || !dws_is_safe_git_ref_arg(m) {
+            return .Err("Invalid schedule model identifier: '$m'")
+        }
+    }
+    let safe_thinking: Option<str> = match spec.thinking_level {
+        .Some(raw_t) => {
+            let norm_t = host_ascii_lower(raw_t.trim())
+            if norm_t.is_empty() {
+                .None
+            } else if norm_t == "none" || norm_t == "minimal" || norm_t == "low"
+                || norm_t == "medium" || norm_t == "high" || norm_t == "xhigh" || norm_t == "max"
+            {
+                .Some(norm_t)
+            } else {
+                return .Err("Invalid schedule thinkingLevel: '$raw_t'")
+            }
+        },
+        .None => .None,
+    }
     let cli_args: Vec<str> = []
     let acp_mode = false
 
@@ -604,13 +624,12 @@ priv fn remote_sched_spawn_cli_child(
             cli_args.push("--model")
             cli_args.push(m)
         }
-        if spec.thinking_level is .Some(t) {
+        if safe_thinking is .Some(t) {
             cli_args.push("--effort")
             cli_args.push(t.clone())
         }
     } else if spec.runtime_id == "codex" {
         cli_args.push("exec")
-        cli_args.push(spec.prompt.clone())
         cli_args.push("--skip-git-repo-check")
         cli_args.push("--full-auto")
         cli_args.push("--color")
@@ -619,10 +638,12 @@ priv fn remote_sched_spawn_cli_child(
             cli_args.push("-m")
             cli_args.push(m)
         }
-        if spec.thinking_level is .Some(t) {
+        if safe_thinking is .Some(t) {
             cli_args.push("-c")
             cli_args.push("model_reasoning_effort=\"$t\"")
         }
+        cli_args.push("--")
+        cli_args.push(spec.prompt.clone())
     } else if is_custom {
         acp_mode = true
         if cfg_opt is .Some(cfg) {

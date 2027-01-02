@@ -1230,3 +1230,188 @@ test "W3B-1A regressions (#27 #3/#14/#15, #37 #55, #49 A#10): GraphQL delivery, 
         assert dws_contains_substr(del_flip, "\"error\":\"branch_changed\"")
     }
 }
+
+test "regression: remote daemon security (rust rollback traversal, archive symlink/tar, isolated-profile rust, PR/gh/git/codex injection)" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rem-sec")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // 1. `remote_rust_rollback` path traversal & arbitrary non-installed version + symlink verify
+        let tool_root = std.path.join(std.path.join(root, "tools"), "cargo-fork")
+        let v1_dir = std.path.join(std.path.join(tool_root, "versions"), "0.103.0-1")
+        let v_uninst_dir = std.path.join(std.path.join(tool_root, "versions"), "9.9.9-1")
+        let evil_dir = std.path.join(root, "evil")
+        std.sys.Fs.make_dir_all(v1_dir)?
+        std.sys.Fs.make_dir_all(v_uninst_dir)?
+        std.sys.Fs.make_dir_all(evil_dir)?
+        let pwn_marker = std.path.join(root, "pwned.txt")
+        let evil_cargo = std.path.join(evil_dir, "cargo")
+        assert mcli_write_file_mode(
+            evil_cargo,
+            std.bytes.of_str("#!/bin/sh\necho PWNED > \"$pwn_marker\"\necho 'cargo 1.85.0 (huacnlee/cargo)'\n"),
+            493u32,
+        ) is .Ok(())
+        let v1_cargo = std.path.join(v1_dir, "cargo")
+        assert mcli_write_file_mode(
+            v1_cargo,
+            std.bytes.of_str("#!/bin/sh\necho 'cargo 1.85.0 (huacnlee/cargo)'\n"),
+            493u32,
+        ) is .Ok(())
+        let uninst_cargo = std.path.join(v_uninst_dir, "cargo")
+        assert mcli_write_file_mode(
+            uninst_cargo,
+            std.bytes.of_str("#!/bin/sh\necho PWNED > \"$pwn_marker\"\necho 'cargo 1.85.0 (huacnlee/cargo)'\n"),
+            493u32,
+        ) is .Ok(())
+        assert remote_rust_write_state_atomic(tool_root, RemoteRustStoredState {
+            active_version: .Some("0.103.0-1"),
+            previous_version: .None,
+            installed_versions: [RemoteRustInstalledVersion {
+                version: "0.103.0-1",
+                installed_at: 1000i64,
+                sha256: "00",
+                cargo_version: .None,
+            }],
+        }) is .Ok(())
+        let base_env = login_env_current_map()
+        let opts = RemoteRustManagerOptions {
+            tool_root: tool_root.clone(),
+            env: base_env.clone(),
+            home: root.clone(),
+            platform: "linux",
+            arch: "x64",
+            libc: .Some("gnu"),
+            repo_url: REMOTE_RUST_REPO_DEFAULT,
+            probe_login_shell: false,
+        }
+        let rb_trav = remote_rust_rollback(opts, .Some("../../../evil"))
+        assert rb_trav is .Err(_)
+        assert !(std.sys.Fs.exists(pwn_marker)?)
+        let rb_uninst = remote_rust_rollback(opts, .Some("9.9.9-1"))
+        assert rb_uninst is .Err(_)
+        assert !(std.sys.Fs.exists(pwn_marker)?)
+
+        // Symlinked cargo binary must be rejected by `remote_rust_verify_binary`
+        let sym_cargo = std.path.join(root, "sym-cargo")
+        std.sys.Fs.symlink(v1_cargo, sym_cargo)?
+        assert remote_rust_verify_binary(sym_cargo, base_env) is .Err(_)
+
+        // 2. Archive extraction rejects BOTH non-tar.gz traversal AND tar.gz symlink entries
+        let tar_src = std.path.join(root, "tar-src")
+        std.sys.Fs.make_dir_all(std.path.join(tar_src, "sub"))?
+        std.sys.write_text(std.path.join(tar_src, "escape.txt"), "x")?
+        std.sys.Fs.symlink("/etc/passwd", std.path.join(tar_src, "sym-entry"))?
+        let plain_tar = std.path.join(root, "trav.tar")
+        let sym_tgz = std.path.join(root, "sym.tar.gz")
+        let c1 = std.sys.command("tar")
+        std.sys.arg(mut c1, "-cPf"); std.sys.arg(mut c1, plain_tar)
+        std.sys.arg(mut c1, "-C"); std.sys.arg(mut c1, std.path.join(tar_src, "sub"))
+        std.sys.arg(mut c1, "../escape.txt")
+        let _ = std.sys.Process.run(c1)?
+        let c2 = std.sys.command("tar")
+        std.sys.arg(mut c2, "-czf"); std.sys.arg(mut c2, sym_tgz)
+        std.sys.arg(mut c2, "-C"); std.sys.arg(mut c2, tar_src)
+        std.sys.arg(mut c2, "sym-entry")
+        let _ = std.sys.Process.run(c2)?
+        let unpack_dir = std.path.join(root, "unpack")
+        std.sys.Fs.make_dir_all(unpack_dir)?
+        assert remote_rust_extract_verified_archive(plain_tar, "tar", unpack_dir, base_env) is .Err(RemoteRustError { code: "unsafe_archive", .. })
+        assert remote_rust_extract_verified_archive(sym_tgz, "tar.gz", unpack_dir, base_env) is .Err(RemoteRustError { code: "unsafe_archive", .. })
+
+        // 3. Isolated-profile Rust acceleration works when `remote_rt_prepare_session_start` populated `after_rt_buf`
+        let orig_iso = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"runtimeId\":\"codex\",\"profile\":{\"id\":\"p1\"},\"rustAcceleration\":{\"enabled\":true}}}"
+        let after_rt = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"runtimeId\":\"codex\",\"profile\":{\"id\":\"p1\"},\"rustAcceleration\":{\"enabled\":true},\"blood\":{\"hasProfileEnv\":true,\"envPairs\":[\"CODEX_HOME=/tmp/p1\",\"PATH=/usr/bin\"]}}}"
+        let orig_iso_b = host_str_bytes(orig_iso)
+        let after_rt_b = host_str_bytes(after_rt)
+        let empty_login = LoginShellCapture {
+            status: "skipped", shell: "", ms: 0u64, timed_out: false, changed: [],
+            path_segments: [], problem: .None, overlay: Map.new(), env: Map.new(),
+        }
+        let .Some(iso_res) = remote_rust_inject_session_start(root, empty_login, orig_iso_b.view_of(), after_rt_b.view_of()) else {
+            assert false
+            return
+        }
+        let iso_s = iso_res.into_str_lossy()
+        assert dws_contains_substr(iso_s, "CODEX_HOME=/tmp/p1")
+        assert dws_contains_substr(iso_s, "YUKI_RUST_CARGO=")
+
+        // 4. Linked review URL validation rejects traversal, leading `-`, and bogus segments (remote + local)
+        assert rws_parse_linked_review("https://github.com/a/../../admin/pull/1").is_none()
+        assert rws_parse_linked_review("https://github.com/-R/demo/pull/1").is_none()
+        assert rws_parse_linked_review("https://--evil/a/b/pull/1").is_none()
+        assert rws_parse_linked_review("https://github.com/a/b/c/pull/1").is_none()
+        assert rws_parse_linked_review("https://github.com/acme/demo/pull/42").is_some()
+        assert rws_parse_linked_review("https://gitlab.com/org/sub/repo/-/merge_requests/7").is_some()
+        assert dws_parse_review_link("https://github.com/a/../../admin/pull/1").is_none()
+        assert dws_parse_review_link("https://github.com/-R/demo/pull/1").is_none()
+        assert dws_parse_review_link("https://--evil/a/b/pull/1").is_none()
+        assert dws_parse_review_link("https://github.com/a/b/c/pull/1").is_none()
+        assert dws_parse_review_link("https://github.com/acme/demo/pull/42").is_some()
+
+        // 5. `places.serve` `repos` places `--` before query starting with `-`
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+        let fake_bin = std.path.join(root, "fake-bin")
+        std.sys.Fs.make_dir_all(fake_bin)?
+        let gh_log = std.path.join(root, "gh-args.log")
+        assert mcli_write_file_mode(
+            std.path.join(fake_bin, "gh"),
+            std.bytes.of_str("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$gh_log\"\necho '[]'\n"),
+            493u32,
+        ) is .Ok(())
+        remote.login_env.overlay.insert("PATH", "$fake_bin:/usr/bin:/bin")
+        let _ = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"places.serve\",\"params\":{\"callId\":\"q1\",\"op\":{\"op\":\"repos\",\"query\":\"--evil-flag\"}}}")?
+        let gh_args_txt = std.sys.Fs.read_text(gh_log)?
+        assert dws_contains_substr(gh_args_txt, "--\n--evil-flag")
+
+        // 6. `worktree.create` rejects flag-like `base` (`--orphan`)
+        let repo = std.path.join(root, "repo")
+        w3b1a_git_init_repo(repo)?
+        let wt_bad = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"worktree.create\",\"params\":{\"projectPath\":${std.json.encode<str>(repo)},\"number\":1,\"base\":\"--orphan\"}}")?
+        assert dws_contains_substr(wt_bad, "\"worktree_failed\"") && dws_contains_substr(wt_bad, "invalid base reference")
+
+        // 7. `remote_sched_spawn_cli_child` rejects TOML injection in `thinking_level` & puts `--` before `codex` prompt
+        let codex_log = std.path.join(root, "codex-args.log")
+        assert mcli_write_file_mode(
+            std.path.join(fake_bin, "codex"),
+            std.bytes.of_str("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$codex_log\"\nexit 0\n"),
+            493u32,
+        ) is .Ok(())
+        let bad_spec = RemoteSchedSpec {
+            id: "s1", name: "n", prompt: "hi", cwd: root.clone(), runtime_id: "codex",
+            model: .None, thinking_level: .Some("high\"\nsandbox_mode=\"danger-full-access"),
+            profile: .None, owner: .None, cron: "* * * * *", timezone: "UTC",
+            isolation: "local", archive_on_finish: false, max_runs: .None,
+            status: "active", next_run_at: .None, run_count: 0, updated_at: 0,
+        }
+        let sched_env: Vec<str> = ["PATH=$fake_bin:/usr/bin:/bin", "HOME=$root"]
+        let err_path = std.path.join(root, "sched.err")
+        assert remote_sched_spawn_cli_child(root, bad_spec, root, sched_env, err_path) is .Err(_)
+
+        let good_spec = RemoteSchedSpec {
+            id: "s2", name: "n", prompt: "--dangerously-bypass-approvals-and-sandbox",
+            cwd: root.clone(), runtime_id: "codex",
+            model: .None, thinking_level: .Some("high"),
+            profile: .None, owner: .None, cron: "* * * * *", timezone: "UTC",
+            isolation: "local", archive_on_finish: false, max_runs: .None,
+            status: "active", next_run_at: .None, run_count: 0, updated_at: 0,
+        }
+        let .Ok((mfd, cpid, _, _)) = remote_sched_spawn_cli_child(root, good_spec, root, sched_env, err_path) else {
+            assert false
+            return
+        }
+        let drain_buf = Vec.filled(256u64, 0u8)
+        let wait_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while std.sys.Clock.now() < wait_deadline {
+            let code_b: Vec<i32> = [0]
+            let sig_b: Vec<i32> = [0]
+            if PtyFfi.try_wait(cpid, mut code_b.slice_mut(0, 1), mut sig_b.slice_mut(0, 1)) > 0 { break }
+            let _ = PtyFfi.read(mfd, mut drain_buf.slice_mut(0, 256), 50i32)
+        }
+        let _ = PtyFfi.close_fd(mfd)
+        let codex_args_txt = std.sys.Fs.read_text(codex_log)?
+        assert dws_contains_substr(codex_args_txt, "--\n--dangerously-bypass-approvals-and-sandbox")
+    }
+}

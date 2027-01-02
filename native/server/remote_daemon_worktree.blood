@@ -217,11 +217,12 @@ priv fn rwt_resolve_default_start(
 ) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let .Some(db_raw) = default_branch_opt else { return .None }
     let db = db_raw.trim()
-    if db.is_empty() { return .None }
+    if db.is_empty() || !dws_is_safe_git_ref_arg(db) { return .None }
     let remote = match remote_name_opt {
         .Some(r) if !r.trim().is_empty() => r.trim().clone(),
         _ => "origin",
     }
+    if !dws_is_safe_git_ref_arg(remote) { return .None }
     let cands: Vec<str> = []
     if !db.contains("/") {
         cands.push("refs/remotes/$remote/$db")
@@ -295,19 +296,55 @@ priv fn rwt_handle_create(
     }
     let wt_root = rwt_root_of(params, daemon_root)
     let base_opt: Option<str> = match acp_json_opt_str(params, "base") {
-        .Some(b) if !b.trim().is_empty() => .Some(b.trim().clone()),
+        .Some(b) if !b.trim().is_empty() => {
+            let trimmed = b.trim().clone()
+            if !dws_is_safe_git_ref_arg(trimmed) {
+                return .Err(.Ok(rwt_fail(
+                    "The worktree could not be made: invalid base reference.",
+                    "invalid base reference: $trimmed",
+                )))
+            }
+            .Some(trimmed)
+        },
         _ => .None,
     }
     let default_branch_opt: Option<str> = match acp_json_opt_str(params, "defaultBranch") {
-        .Some(b) if !b.trim().is_empty() => .Some(b.trim().clone()),
+        .Some(b) if !b.trim().is_empty() => {
+            let trimmed = b.trim().clone()
+            if !dws_is_safe_git_ref_arg(trimmed) {
+                return .Err(.Ok(rwt_fail(
+                    "The worktree could not be made: invalid default branch.",
+                    "invalid defaultBranch: $trimmed",
+                )))
+            }
+            .Some(trimmed)
+        },
         _ => .None,
     }
     let remote_name_opt: Option<str> = match acp_json_opt_str(params, "remoteName") {
-        .Some(r) if !r.trim().is_empty() => .Some(r.trim().clone()),
+        .Some(r) if !r.trim().is_empty() => {
+            let trimmed = r.trim().clone()
+            if !dws_is_safe_git_ref_arg(trimmed) {
+                return .Err(.Ok(rwt_fail(
+                    "The worktree could not be made: invalid remote name.",
+                    "invalid remoteName: $trimmed",
+                )))
+            }
+            .Some(trimmed)
+        },
         _ => .None,
     }
     let known_opt: Option<str> = match acp_json_opt_str(params, "known") {
-        .Some(k) if !k.trim().is_empty() => .Some(k.trim().clone()),
+        .Some(k) if !k.trim().is_empty() => {
+            let trimmed = k.trim().clone()
+            if !dws_is_safe_git_ref_arg(trimmed) {
+                return .Err(.Ok(rwt_fail(
+                    "The worktree could not be made: invalid known branch.",
+                    "invalid known branch: $trimmed",
+                )))
+            }
+            .Some(trimmed)
+        },
         _ => .None,
     }
     let primary = acp_json_bool_or(params, "primary", true)
@@ -584,9 +621,9 @@ priv fn rwt_handle_create(
             }
         }
         let args: Vec<str> = if exists {
-            ["worktree", "add", wt_path.clone(), br.clone()]
+            ["worktree", "add", "--", wt_path.clone(), br.clone()]
         } else {
-            let a: Vec<str> = ["worktree", "add", "--no-track", "-b", br.clone(), wt_path.clone()]
+            let a: Vec<str> = ["worktree", "add", "--no-track", "-b", br.clone(), "--", wt_path.clone()]
             if eff_base is .Some(b) && !b.is_empty() {
                 a.push(if base_task_num.is_some() && !b.starts_with("refs/") { "refs/heads/$b" } else { b.clone() })
             }
@@ -704,7 +741,7 @@ priv fn rwt_handle_remove(
         other => return rwt_encode_take_reply(other, delete_branch),
     }
 
-    let rm_args: Vec<str> = ["-c", "status.showUntrackedFiles=normal", "worktree", "remove"]
+    let rm_args: Vec<str> = ["-c", "status.showUntrackedFiles=all", "worktree", "remove"]
     if discard_changes { rm_args.push("--force") }
     rm_args.push("--")
     rm_args.push(wt_path.clone())
@@ -718,9 +755,13 @@ priv fn rwt_handle_remove(
     let branch_status = "none"
     if checkout is .Some(co) && branch_opt is .Some(br) && !br.starts_with("-") && ws_is_valid_branch_ref(br) {
         let base_ref = base_opt ?? "HEAD"
-        let base_commit = match try ws_git_run(co, ["rev-parse", "--verify", "--quiet", "$base_ref^{commit}"], RWT_WORKTREE_GIT_MS) {
-            .Ok(r) if r.ok => r.stdout.into_str_lossy().trim().clone(),
-            _ => "",
+        let base_commit = if dws_is_safe_git_ref_arg(base_ref) {
+            match try ws_git_run(co, ["rev-parse", "--verify", "--quiet", "$base_ref^{commit}"], RWT_WORKTREE_GIT_MS) {
+                .Ok(r) if r.ok => r.stdout.into_str_lossy().trim().clone(),
+                _ => "",
+            }
+        } else {
+            ""
         }
         let ahead_zero = if !base_commit.is_empty() {
             match try ws_git_run(co, ["rev-list", "--count", "$base_commit..refs/heads/$br"], RWT_WORKTREE_GIT_MS) {
@@ -846,7 +887,7 @@ priv fn rwt_inspect_worktree_facts(
             .Some(base_str)
         }
         match base_ref {
-            .Some(br) => {
+            .Some(br) if dws_is_safe_git_ref_arg(br) => {
                 let ref_cwd = checkout ?? wt_path.clone()
                 match try ws_git_run(ref_cwd, ["rev-parse", "--verify", "--quiet", "$br^{commit}"], RWT_WORKTREE_GIT_MS) {
                     .Ok(bc) if bc.ok => {
@@ -873,7 +914,7 @@ priv fn rwt_inspect_worktree_facts(
                     _ => .None,
                 }
             },
-            .None => .None,
+            _ => .None,
         }
     }
     let at_risk_opt: Option<WsAtRiskFiles> = match try ws_at_risk_ignored_files(wt_path, checkout, RWT_WORKTREE_GIT_MS) {

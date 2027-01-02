@@ -1610,7 +1610,7 @@ priv fn rws_serve_places_sync(
         let args: Vec<str> = if query.is_empty() {
             ["repo", "list", "--limit", "30", "--json", "nameWithOwner,description,updatedAt,url"]
         } else {
-            ["search", "repos", query.clone(), "--limit", "30", "--json", "fullName,description,updatedAt,url"]
+            ["search", "repos", "--limit", "30", "--json", "fullName,description,updatedAt,url", "--", query.clone()]
         }
         let .Some(raw) = rws_run_cli_json("gh", args, home, remote.login_env, 20_000u64, 1_048_576u64) else {
             return .Ok(rws_place_ok("{\"available\":false,\"reason\":\"gh_signed_out\"}"))

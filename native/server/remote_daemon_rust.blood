@@ -819,30 +819,49 @@ priv fn remote_rust_fetch_latest(opts: RemoteRustManagerOptions) -> Result<str, 
     .Ok(version)
 }
 
+priv fn remote_rust_tar_verbose_has_unsafe_type(verbose_listing: str) -> bool {
+    let lines = verbose_listing.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let kind = line.byte(0)
+        // Only permit regular files ('-') and directories ('d'); reject symlinks ('l'),
+        // hardlinks ('h'), device nodes ('b'/'c'), FIFOs ('p'), or unexpected entries.
+        if kind != '-' && kind != 'd' {
+            return true
+        }
+    }
+    false
+}
+
 priv fn remote_rust_extract_verified_archive(
     archive_path: str,
     ext: str,
     dest_dir: str,
     env: Map<str, str>,
 ) -> Result<(), RemoteRustError> needs { std.sys.Process, std.sys.Clock } {
-    if ext == "tar.gz" {
-        let list = remote_rust_run_cmd("tar", ["-tzf", archive_path.clone()], env, 30_000u64, 4_194_304u64)
-        if list.missing {
-            return .Err(RemoteRustError { code: "download_failed", message: "Required command `tar` is missing on this machine." })
-        }
-        if list.code != .Some(0) {
-            return .Err(RemoteRustError { code: "unsafe_archive", message: "Failed to inspect archive: ${list.stderr.trim()}" })
-        }
-        if remote_rust_has_unsafe_archive_entry(list.stdout.into_str_lossy()) {
-            return .Err(RemoteRustError { code: "unsafe_archive", message: "Release archive contains an unsafe path." })
-        }
-        let unpack = remote_rust_run_cmd("tar", ["-xzf", archive_path.clone(), "-C", dest_dir.clone()], env, 30_000u64, 1_048_576u64)
-        if unpack.code != .Some(0) {
-            return .Err(RemoteRustError { code: "unsafe_archive", message: "Failed to extract archive: ${unpack.stderr.trim()}" })
-        }
-        return .Ok(())
+    let list_flag = if ext == "tar.gz" { "-tzf" } else { "-tf" }
+    let vlist_flag = if ext == "tar.gz" { "-tvzf" } else { "-tvf" }
+    let unpack_flag = if ext == "tar.gz" { "-xzf" } else { "-xf" }
+
+    let list = remote_rust_run_cmd("tar", [list_flag, archive_path.clone()], env, 30_000u64, 4_194_304u64)
+    if list.missing {
+        return .Err(RemoteRustError { code: "download_failed", message: "Required command `tar` is missing on this machine." })
     }
-    let unpack = remote_rust_run_cmd("tar", ["-xf", archive_path.clone(), "-C", dest_dir.clone()], env, 30_000u64, 1_048_576u64)
+    if list.code != .Some(0) {
+        return .Err(RemoteRustError { code: "unsafe_archive", message: "Failed to inspect archive: ${list.stderr.trim()}" })
+    }
+    if remote_rust_has_unsafe_archive_entry(list.stdout.into_str_lossy()) {
+        return .Err(RemoteRustError { code: "unsafe_archive", message: "Release archive contains an unsafe path." })
+    }
+    let vlist = remote_rust_run_cmd("tar", [vlist_flag, archive_path.clone()], env, 30_000u64, 4_194_304u64)
+    if vlist.code != .Some(0) {
+        return .Err(RemoteRustError { code: "unsafe_archive", message: "Failed to inspect archive entry types: ${vlist.stderr.trim()}" })
+    }
+    if remote_rust_tar_verbose_has_unsafe_type(vlist.stdout.into_str_lossy()) {
+        return .Err(RemoteRustError { code: "unsafe_archive", message: "Release archive contains a symlink, hardlink, or special file." })
+    }
+    let unpack = remote_rust_run_cmd("tar", [unpack_flag, archive_path.clone(), "-C", dest_dir.clone()], env, 30_000u64, 1_048_576u64)
     if unpack.code != .Some(0) {
         return .Err(RemoteRustError { code: "unsafe_archive", message: "Failed to extract archive: ${unpack.stderr.trim()}" })
     }
@@ -853,10 +872,14 @@ priv fn remote_rust_verify_binary(
     binary_path: str,
     env: Map<str, str>,
 ) -> Result<str, RemoteRustError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !places_is_exec_file(binary_path) {
+    let is_regular_exec = match try std.sys.Fs.lstat(binary_path) {
+        .Ok(st) => st.kind == .File && (st.mode & 73u16) != 0u16,
+        .Err(_) => false,
+    }
+    if !is_regular_exec {
         return .Err(RemoteRustError {
             code: "invalid_binary",
-            message: "Cargo binary is missing or not executable at $binary_path.",
+            message: "Cargo binary is missing, not a regular file, or not executable at $binary_path.",
         })
     }
     let ver = remote_rust_read_version_line(.Some(binary_path.clone()), ["-V"], env)
@@ -1184,7 +1207,17 @@ pub fn remote_rust_rollback(
     let target_opt: Option<str> = match requested_version {
         .Some(rv) => {
             let clean = remote_rust_strip_v(rv)
-            if !clean.is_empty() { .Some(clean) } else { .None }
+            if !clean.is_empty() {
+                if !remote_rust_is_valid_version(clean) {
+                    return .Err(RemoteRustError {
+                        code: "invalid_version",
+                        message: "Invalid huacnlee/cargo rollback version: $rv",
+                    })
+                }
+                .Some(clean)
+            } else {
+                .None
+            }
         },
         .None => .None,
     }
@@ -1205,7 +1238,16 @@ pub fn remote_rust_rollback(
             message: "No previous huacnlee/cargo version is available to roll back to.",
         })
     }
-    if Option.Some(target.clone()) == st.active_version {
+    if !remote_rust_is_valid_version(target) {
+        return .Err(RemoteRustError {
+            code: "invalid_version",
+            message: "Invalid huacnlee/cargo rollback version: $target",
+        })
+    }
+    let is_installed = for i in 0..st.installed_versions.len() {
+        if st.installed_versions[i].version == target { break true }
+    } else { false }
+    if !is_installed || Option.Some(target.clone()) == st.active_version {
         return .Err(RemoteRustError {
             code: "rollback_unavailable",
             message: "No previous huacnlee/cargo version is available to roll back to.",
@@ -1505,7 +1547,35 @@ pub fn remote_rust_inject_session_start(
             }
         }
     }
-    if is_isolated_profile && caller_pair_count == 0 {
+    // Read base `blood.envPairs` from `current_payload` (after `remote_rt_prepare_session_start` / `login_env`).
+    let cur = std.json.Cursor.new(current_payload)
+    let .Some(cur_params) = acp_json_opt_field(cur, "params") else { return .None }
+    let base_pairs: Vec<str> = []
+    let cur_path_opt: Option<str> = .None
+    let cur_has_profile_env = false
+    if acp_json_opt_field(cur_params, "blood") is .Some(cbopts) {
+        if acp_json_bool_or(cbopts, "hasProfileEnv", false) {
+            cur_has_profile_env = true
+        }
+        if acp_json_opt_field(cbopts, "envPairs") is .Some(cep) {
+            let cit = cep
+            let is_arr = try { cit.kind()? is .Array } catch { std.json.Bad { .. } => false }
+            if !is_arr { return .None }
+            loop {
+                let .Some(el) = acp_json_next_elem(mut cit) else { break }
+                let .Some(pair) = acp_json_as_str_opt(el) else { return .None }
+                if host_str_find_byte(pair, '=', 0u64) is .Some(eq) && eq > 0 {
+                    let k = host_str_slice(pair, 0u64, eq)
+                    if k == "PATH" {
+                        cur_path_opt = .Some(host_str_slice(pair, eq + 1u64, pair.len()))
+                    }
+                }
+                base_pairs.push(pair)
+            }
+        }
+    }
+    // Fail-closed for isolated profiles unless caller OR `remote_rt_prepare_session_start` populated `envPairs`.
+    if is_isolated_profile && caller_pair_count == 0 && !(cur_has_profile_env && !base_pairs.is_empty()) {
         return .None
     }
 
@@ -1535,29 +1605,6 @@ pub fn remote_rust_inject_session_start(
             (env, dws_dirname(binary_path), note)
         },
         .Missing { .. } => return .None,
-    }
-
-    // Read base `blood.envPairs` from `current_payload` (after `login_env_inject_acp_session_start`).
-    let cur = std.json.Cursor.new(current_payload)
-    let .Some(cur_params) = acp_json_opt_field(cur, "params") else { return .None }
-    let base_pairs: Vec<str> = []
-    let cur_path_opt: Option<str> = .None
-    if acp_json_opt_field(cur_params, "blood") is .Some(cbopts) {
-        if acp_json_opt_field(cbopts, "envPairs") is .Some(cep) {
-            let cit = cep
-            loop {
-                let .Some(el) = acp_json_next_elem(mut cit) else { break }
-                if acp_json_as_str_opt(el) is .Some(pair) {
-                    if host_str_find_byte(pair, '=', 0u64) is .Some(eq) && eq > 0 {
-                        let k = host_str_slice(pair, 0u64, eq)
-                        if k == "PATH" {
-                            cur_path_opt = .Some(host_str_slice(pair, eq + 1u64, pair.len()))
-                        }
-                    }
-                    base_pairs.push(pair)
-                }
-            }
-        }
     }
 
     // Precedence: `{ ...login.overlay, ...rust.env, ...given.env }`
