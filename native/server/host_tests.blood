@@ -1073,3 +1073,94 @@ test "host_validate_checkout_dir and host_validate_worktrees_dir accept symlinke
         assert wt_rej
     }
 }
+
+test "host_wire_decode_chunked_stream rejects bad CRLF and preserves pipelined bytes after terminal 0-chunk" {
+    // 1. Malformed terminator after chunk payload MUST return .Err (never stall forever with Ok((0, false))).
+    let out1 = std.bytes.Bytes.new()
+    assert host_wire_decode_chunked_stream(host_str_bytes("5\r\nhelloXX").view_of(), mut out1, 1024u64) is .Err(_)
+    let out2 = std.bytes.Bytes.new()
+    assert host_wire_decode_chunked_stream(host_str_bytes("5\r\nhello\rX").view_of(), mut out2, 1024u64) is .Err(_)
+
+    // 2. Incomplete terminal 0-chunk (missing final CRLF) MUST NOT claim EOF yet.
+    let out3 = std.bytes.Bytes.new()
+    assert host_wire_decode_chunked_stream(host_str_bytes("0\r\n").view_of(), mut out3, 1024u64) == .Ok((0u64, false))
+    let out4 = std.bytes.Bytes.new()
+    assert host_wire_decode_chunked_stream(host_str_bytes("0\r\n\r").view_of(), mut out4, 1024u64) == .Ok((0u64, false))
+
+    // 3. Complete 0-chunk with trailers stops at the exact terminating blank line, leaving pipelined bytes untouched.
+    let raw = host_str_bytes("5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\nNEXT")
+    let out5 = std.bytes.Bytes.new()
+    let .Ok((consumed, eof)) = host_wire_decode_chunked_stream(raw.view_of(), mut out5, 1024u64) else {
+        assert false
+        return
+    }
+    assert eof
+    assert out5.into_str_lossy() == "hello"
+    assert consumed == raw.len() - 4u64
+}
+
+test "host_try_handle_http upgrades WebSocket with >64 KiB pipelined WS frame without 413" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ws-pipe")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let meta = HostHttpMeta {
+            pid: 1u32,
+            port: 8788u16,
+            is_loopback: true,
+            bind_host: "127.0.0.1",
+            display_host: "127.0.0.1",
+            web_dir: .None,
+            worktrees_dir: tmp.path(),
+            allow_origins: [],
+            lock_path: std.path.join(tmp.path(), "host.lock"),
+            sqlite_version: "3.50.0",
+            schema_migrations: 85u64,
+            latest_migration_id: "0085-blood-native-tables",
+            latest_migration_sha256: "00",
+            probe_token: "probe",
+            auth_token: .None,
+            checkout_dir: "",
+            running_commit: .None,
+            ws_max_frame_bytes: 1_048_576u64,
+            ws_max_outbox_bytes: 4_194_304u64,
+        }
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let devbox_tunnels: Vec<HostDevboxTunnel> = []
+        defer host_devbox_tunnels_shutdown(mut poll, move devbox_tunnels)
+        let conn = host_http_conn_new(1u64, 1000u64)
+        conn.inbox.push_str(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        // Append 70 KiB partial masked WS frame bytes right behind the HTTP upgrade headers
+        // (total inbox > HOST_HTTP_MAX_REQ_BYTES = 65536, while headers are ~160 bytes).
+        conn.inbox.push_byte(0x81u8)
+        conn.inbox.push_byte(0xfeu8)
+        conn.inbox.push_byte(0xffu8)
+        conn.inbox.push_byte(0xffu8)
+        for _ in 0..70_000 { conn.inbox.push_byte('a') }
+        let out_events: Vec<HostWireOutboundEvent> = []
+        let out_dirty: Vec<str> = []
+        let step = host_try_handle_http(
+            db, mut rt, meta, 99i32, 1000u64, mut poll, mut devbox_tunnels, mut conn, mut out_events, mut out_dirty,
+        )
+        assert step == .Keep
+        assert conn.mode == .WebSocket
+        let resp = conn.outbox.into_str_lossy()
+        assert resp.starts_with("HTTP/1.1 101 Switching Protocols")
+
+        // Oversized HTTP headers (> 64 KiB before \r\n\r\n) MUST still return 413.
+        let conn_big = host_http_conn_new(2u64, 1000u64)
+        conn_big.inbox.push_str("GET /health HTTP/1.1\r\nX-Pad: ")
+        for _ in 0..70_000 { conn_big.inbox.push_byte('z') }
+        let _ = host_try_handle_http(
+            db, mut rt, meta, 100i32, 1000u64, mut poll, mut devbox_tunnels, mut conn_big, mut out_events, mut out_dirty,
+        )
+        assert conn_big.outbox.into_str_lossy().starts_with("HTTP/1.1 413 Payload Too Large")
+    }
+}

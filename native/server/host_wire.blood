@@ -1247,13 +1247,47 @@ pub fn host_wire_decode_chunked_stream(
         }
         let data_start = nl + 1u64
         if chunk_len == 0u64 {
-            hit_eof = true
-            pos = if data_start + 1u64 < n && raw[data_start] == '\r' && raw[data_start + 1u64] == '\n' {
-                data_start + 2u64
-            } else if data_start < n && raw[data_start] == '\n' {
-                data_start + 1u64
-            } else {
-                n
+            // RFC 9112 §7.1: terminal 0-chunk is followed by optional trailer-section lines
+            // and a final empty line (`\r\n` or `\n`). Never claim EOF on an incomplete
+            // trailer/CRLF and never consume pipelined bytes past the terminating blank line.
+            if data_start >= n {
+                break
+            }
+            if raw[data_start] == '\n' {
+                hit_eof = true
+                pos = data_start + 1u64
+                break
+            }
+            if raw[data_start] == '\r' {
+                if data_start + 1u64 >= n {
+                    break
+                }
+                if raw[data_start + 1u64] != '\n' {
+                    return .Err("malformed final chunk CRLF")
+                }
+                hit_eof = true
+                pos = data_start + 2u64
+                break
+            }
+            // Scan optional trailer lines until an empty terminating line.
+            let tpos = data_start
+            let found_end = false
+            while tpos < n {
+                let tnl = std.bytes.find_byte(raw, tpos, n, '\n')
+                if tnl >= n {
+                    break
+                }
+                let tstart = tpos
+                let tle = if tnl > tstart && raw[tnl - 1u64] == '\r' { tnl - 1u64 } else { tnl }
+                tpos = tnl + 1u64
+                if tle == tstart {
+                    found_end = true
+                    break
+                }
+            }
+            if found_end {
+                hit_eof = true
+                pos = tpos
             }
             break
         }
@@ -1264,12 +1298,21 @@ pub fn host_wire_decode_chunked_stream(
             break
         }
         let data_end = data_start + chunk_len
-        let after = if data_end + 1u64 < n && raw[data_end] == '\r' && raw[data_end + 1u64] == '\n' {
+        if data_end >= n {
+            break
+        }
+        let after = if raw[data_end] == '\r' {
+            if data_end + 1u64 >= n {
+                break
+            }
+            if raw[data_end + 1u64] != '\n' {
+                return .Err("malformed chunk terminator")
+            }
             data_end + 2u64
-        } else if data_end < n && raw[data_end] == '\n' {
+        } else if raw[data_end] == '\n' {
             data_end + 1u64
         } else {
-            break
+            return .Err("missing chunk CRLF")
         }
         out.push_bytes(raw[data_start..data_end])
         pos = after

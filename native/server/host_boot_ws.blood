@@ -829,21 +829,36 @@ priv fn host_try_handle_http(
     if conn.handled {
         return .Keep
     }
-    if conn.inbox.len() > HOST_HTTP_MAX_REQ_BYTES {
-        host_write_http_response(
-            mut conn.outbox,
-            413u16,
-            "Payload Too Large",
-            "application/json; charset=utf-8",
-            host_json_error("request_too_large"),
-            .None,
-        )
-        conn.handled = true
-        return .Keep
-    }
     let hdr_end = match host_find_header_end(conn.inbox) {
-        .None => return .Keep,
-        .Some(pos) => pos,
+        .None => {
+            if conn.inbox.len() > HOST_HTTP_MAX_REQ_BYTES {
+                host_write_http_response(
+                    mut conn.outbox,
+                    413u16,
+                    "Payload Too Large",
+                    "application/json; charset=utf-8",
+                    host_json_error("request_too_large"),
+                    .None,
+                )
+                conn.handled = true
+            }
+            return .Keep
+        },
+        .Some(pos) => {
+            if pos + 4u64 > HOST_HTTP_MAX_REQ_BYTES {
+                host_write_http_response(
+                    mut conn.outbox,
+                    413u16,
+                    "Payload Too Large",
+                    "application/json; charset=utf-8",
+                    host_json_error("request_too_large"),
+                    .None,
+                )
+                conn.handled = true
+                return .Keep
+            }
+            pos
+        },
     }
     let body_start = hdr_end + 4
     let hdr_bytes = std.bytes.Bytes.with_capacity(hdr_end)
@@ -1127,7 +1142,10 @@ priv fn host_try_handle_http(
         conn.handled = true
         return .Keep
     }
-    if content_len > HOST_HTTP_MAX_REQ_BYTES || body_start > HOST_HTTP_MAX_REQ_BYTES - content_len {
+    if conn.inbox.len() > HOST_HTTP_MAX_REQ_BYTES
+        || content_len > HOST_HTTP_MAX_REQ_BYTES
+        || body_start > HOST_HTTP_MAX_REQ_BYTES - content_len
+    {
         host_write_http_response(
             mut conn.outbox,
             413u16,

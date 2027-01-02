@@ -589,14 +589,22 @@ priv fn devbox_try_handle_http(
     if conn.handled || conn.waiting_ctl {
         return true
     }
-    if conn.inbox.len() > HOST_DEVBOX_MAX_HTTP_BYTES {
-        devbox_write_http(mut conn.outbox, 413u16, "Payload Too Large", "text/plain", "request too large\n")
-        conn.handled = true
-        return true
-    }
     let hdr_end = match devbox_find_hdr_end(conn.inbox) {
-        .None => return true,
-        .Some(pos) => pos,
+        .None => {
+            if conn.inbox.len() > HOST_DEVBOX_MAX_HTTP_BYTES {
+                devbox_write_http(mut conn.outbox, 413u16, "Payload Too Large", "text/plain", "request too large\n")
+                conn.handled = true
+            }
+            return true
+        },
+        .Some(pos) => {
+            if pos + 4u64 > HOST_DEVBOX_MAX_HTTP_BYTES {
+                devbox_write_http(mut conn.outbox, 413u16, "Payload Too Large", "text/plain", "request too large\n")
+                conn.handled = true
+                return true
+            }
+            pos
+        },
     }
     let body_start = hdr_end + 4
     let hb = std.bytes.Bytes.with_capacity(hdr_end)
@@ -752,6 +760,11 @@ priv fn devbox_try_handle_http(
 
     // 3. Devbox local control HTTP routes (`GET /devices`, `POST /pair`, `POST /devices/revoke`,
     //    `POST /invites`, `POST /invites/redeem`, `POST /phone`, `POST /relay`).
+    if conn.inbox.len() > HOST_DEVBOX_MAX_HTTP_BYTES {
+        devbox_write_http(mut conn.outbox, 413u16, "Payload Too Large", "text/plain", "request too large\n")
+        conn.handled = true
+        return true
+    }
     if method == "GET" && path == "/devices" {
         if !host_auth_check(headers_text, config.auth_token, path) {
             devbox_write_http(mut conn.outbox, 401u16, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}")
