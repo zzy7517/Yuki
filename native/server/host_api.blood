@@ -922,6 +922,62 @@ priv fn host_api_session_send_steer(
     }
 }
 
+/// True iff a Broker/Remote `session.control` JSON reply was accepted (not rejected/error).
+pub fn host_api_control_reply_accepted(raw: str) -> bool {
+    let kind = ext_str(std.json.Cursor.new(raw), "kind")
+    !kind.is_empty() && kind != "rejected" && kind != "error"
+}
+
+/// Single authoritative Broker/Remote `session.control` helper.
+/// Stamps `connGen` on remote calls, refreshes once via `api_remote_refresh_conn_gen`
+/// on `stale_owner`, stashes side events, and returns `.None` for `.Local` / `.Closed`.
+pub fn host_api_session_control_live(
+    mut sess: HostLiveSession,
+    op: str,
+    args_json: str,
+    timeout_ms: u64,
+) -> Option<Result<str, str>> needs { std.sys.Process, std.sys.Clock } {
+    let eff_args = if args_json.trim().is_empty() { "{}" } else { args_json }
+    let sid = sess.session_id.clone()
+    let provider = sess.provider.clone()
+    let b = std.mem.replace(mut sess.backend, .Closed)
+    match move b {
+        .Closed => .None,
+        .Local { client } => {
+            api_restore_backend(mut sess, .Local { client: move client })
+            .None
+        },
+        .Broker { conn, gen_fp, native_id, capabilities } => {
+            let side: Vec<DriverEvent> = []
+            let res = host_broker_session_control(mut conn, HostBrokerControlReq {
+                native_id: native_id.clone(), host_id: sid, op: op.clone(), args_json: eff_args.clone(),
+            }, timeout_ms, mut side)
+            for ev in move side { conn.pending_events.push(move ev) }
+            api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
+            .Some(res)
+        },
+        .Remote { bridge } => {
+            let side_evs: Vec<DriverEvent> = []
+            let res: Result<str, str> = loop (refreshed: bool = false) {
+                let params = api_remote_build_control_params(bridge, sid, op, eff_args)
+                match api_remote_rpc_call(mut bridge, "session.control", params, sid, timeout_ms, mut side_evs) {
+                    .Ok(ack) if !refreshed && api_remote_is_stale_owner(ack) => {
+                        if api_remote_refresh_conn_gen(mut bridge, sid, provider, false, mut side_evs) is .Err(_) {
+                            break .Ok(ack)
+                        }
+                        continue(true)
+                    },
+                    .Ok(ack) => break .Ok(ack),
+                    .Err((_, msg, _)) => break .Err(msg),
+                }
+            }
+            api_remote_stash_events(mut bridge, move side_evs)
+            api_restore_backend(mut sess, .Remote { bridge: move bridge })
+            .Some(res)
+        },
+    }
+}
+
 pub fn host_api_session_answer_approval(
     mut sess: HostLiveSession,
     conn_gen: u64,
@@ -1158,7 +1214,15 @@ priv fn api_open_live_session(
         extra_env_strs.push("$lk=$lv")
     }
     let disallowed = session_disallowed_tools_for(SessionToolPolicy { is_leader: is_restricted_role, is_bug_review }, row.runtime)
-    let kept_on_resume = row.native_id.is_some() && session_kept_on_resume(row.runtime)
+    let restriction_opt: Option<str> = if is_bug_review {
+        .Some("bug_review")
+    } else if is_restricted_role {
+        .Some("leader")
+    } else {
+        .None
+    }
+    let effective_resume_id = host_session_resume_native_id(db, row.id, row.native_id, profile_id, restriction_opt)
+    let kept_on_resume = effective_resume_id.is_some() && session_kept_on_resume(row.runtime)
     let effective_instructions: Option<str> = if kept_on_resume { .None } else { instructions.clone() }
     let (open_req, program, args) = if !leader && rt.default_acp_cmd is .Some(program) {
         let env = match profile_id {
@@ -1189,7 +1253,7 @@ priv fn api_open_live_session(
         let req = DriverOpenRequest {
             host_id: row.id.clone(), runtime_id: row.runtime.clone(), cwd: row.cwd.clone(),
             additional_directories: fork_dirs.clone(), model: launch_model.clone(), effort: effort.clone(), open_options: fork_opts_json,
-            resume_native_id: row.native_id.clone(), append_system_prompt: effective_instructions.clone(),
+            resume_native_id: effective_resume_id.clone(), append_system_prompt: effective_instructions.clone(),
             user_questions: true, goals: false, end_turn_processes_on_abort: true,
             has_profile_env: profile_id.is_some(), has_injected_env: !extra_env_strs.is_empty(), has_given_env: false,
             restricted: is_restricted_role || !disallowed.is_empty(), env_pairs: env,
@@ -1200,15 +1264,17 @@ priv fn api_open_live_session(
         request.model = launch_model.clone()
         request.effort = effort.clone()
         request.system_prompt = effective_instructions.clone()
-        request.resume_native_id = row.native_id.clone()
+        request.resume_native_id = effective_resume_id.clone()
         request.fork_native_id = fork_session_opt.clone()
         request.fork_turn_id = fork_anchor_opt.clone()
-        request.launch_kind = if row.native_id.is_some() { .Reconnect } else if schedule_id.is_some() {
+        request.launch_kind = if effective_resume_id.is_some() { .Reconnect } else if schedule_id.is_some() {
             .Schedule
         } else if task_run_id.is_some() { .Task } else { .Chat }
         if is_restricted_role {
             request.role = .RestrictedLeader
-            if row.runtime == "antigravity" {
+            if row.runtime == "claude" {
+                request.leader_session_uuid = .Some(leader_resolve_claude_session_id("")?)
+            } else if row.runtime == "antigravity" {
                 request.leader_verified_override = true
             }
         }
@@ -1393,7 +1459,7 @@ priv fn api_open_live_session(
                     move c
                 },
                 .Err(err) => {
-                    if active_row.native_id.is_some() && session_is_unlisted_resume_error(err.format()) {
+                    if effective_resume_id.is_some() && session_is_unlisted_resume_error(err.format()) {
                         let rep_id = api_next_id(mut rt, "sess-rep", now_ms)
                         active_row = match try host_db_replace_session(db, active_row, rep_id, now_ms) {
                             .Ok(r) => r,
@@ -1404,10 +1470,13 @@ priv fn api_open_live_session(
                         let fresh_req = direct_req.clone_req()
                         fresh_req.host_id = active_row.id.clone()
                         fresh_req.resume_native_id = .None
+                        fresh_req.append_system_prompt = instructions.clone()
                         let sp2 = try AcpClient.spawn(mut rt.driver_registry, fresh_req, program, args, 10_000u64)
                         match move sp2 {
                             .Ok((c2, init_evs2)) => {
                                 local_init_events = move init_evs2
+                                kept_on_resume = false
+                                effective_instructions = instructions.clone()
                                 move c2
                             },
                             .Err(e2) => { if active_row.conversation_id is .Some(cid) { let _ = rt.retirement.end_open(cid, true) }; fail e2 },
@@ -1442,6 +1511,8 @@ priv fn api_open_live_session(
     let launch_obj_json = host_api_build_launch_context_sources_json(HostLaunchContextSourcesInput {
         runtime: active_row.runtime.clone(),
         supports_breakdown: driver_caps.context_breakdown || active_row.runtime == "claude",
+        supports_resume: driver_caps.resume,
+        profile_id: profile_id.clone(),
         instructions_chars: inst_chars,
         instructions_mode: inst_mode,
         has_project_style,
@@ -1449,7 +1520,7 @@ priv fn api_open_live_session(
         mcp_servers: launch_mcp_names,
         additional_directories: open_req.additional_directories.clone(),
         disallowed_tools: disallowed,
-        restriction: if is_bug_review { .Some("bug_review") } else if is_restricted_role { .Some("leader") } else { .None },
+        restriction: restriction_opt,
         observed_at: now_ms,
     })
     let model_name = match launch_model {
@@ -1853,22 +1924,7 @@ pub fn host_api_reattach_remote_dispatches(
     let live_ids: Set<str> = Set.new()
     for i in 0..rt.sessions.len() { live_ids.insert(rt.sessions[i].session_id.clone()) }
     if (try session_native_child_recover_on_boot(db, live_ids, now_ms)) is .Err(_) { () }
-    if (try host_plan_interrupted_continuations(db, now_ms)) is .Ok((chat_conts, task_conts)) {
-        for (cid, cont_id) in chat_conts {
-            rt.recovered_events.push(HostWireOutboundEvent {
-                target: "conversations.$cid", name: "chat:continuation_planned",
-                data_json: "{\"continuationId\":${std.json.encode<str>(cont_id)},\"text\":\"continue\"}",
-                at_ms: now_ms,
-            })
-        }
-        for (tid, cont_id) in task_conts {
-            rt.recovered_events.push(HostWireOutboundEvent {
-                target: "tasks.$tid", name: "task:continuation_planned",
-                data_json: "{\"continuationId\":${std.json.encode<str>(cont_id)},\"text\":\"continue\"}",
-                at_ms: now_ms,
-            })
-        }
-    }
+    if (try host_materialize_interrupted_continuations(db, mut rt, now_ms)) is .Err(_) { () }
 }
 
 /// Gracefully cancels and reaps all live in-process ACP child process groups, PTY process groups,

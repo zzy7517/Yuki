@@ -245,6 +245,7 @@ pub struct AdapterLaunchRequest {
     pub verify_node_version: bool
     pub allow_leader_asks: bool
     pub leader_verified_override: bool
+    pub leader_session_uuid: Option<str> = .None
 }
 
 /// Unified Blood launch config output ready for `DriverOpenRequest` and `AcpClient.spawn`.

@@ -20,53 +20,8 @@ priv const DOMAIN_SESS_MAX_DETAIL_ITEMS: u64 = 32
 priv const DOMAIN_SESS_MAX_ITEM_NAME_CHARS: u64 = 200
 
 // ============================================================================
-// Shared Live Broker / Remote Control RPC Helper
+// Shared Live Broker / Remote Non-Control RPC Helper
 // ============================================================================
-
-/// Sends a `session.control` RPC to a `.Broker` or `.Remote` backend, returning `.None` for `.Local`/`.Closed`.
-priv fn domain_sess_send_broker_or_remote_control(
-    mut rt: HostRuntimeState,
-    idx: u64,
-    sid: str,
-    op: str,
-    args_json: str,
-    timeout_ms: u64,
-) -> Option<Result<str, str>> needs { std.sys.Process, std.sys.Clock } {
-    let eff_args = if args_json.is_empty() { "{}" } else { args_json }
-    let b = std.mem.replace(mut rt.sessions[idx].backend, .Closed)
-    match move b {
-        .Closed => .None,
-        .Local { client } => {
-            api_restore_backend(mut rt.sessions[idx], .Local { client: move client })
-            .None
-        },
-        .Broker { conn, gen_fp, native_id, capabilities } => {
-            let side: Vec<DriverEvent> = []
-            let res = host_broker_session_control(mut conn, HostBrokerControlReq {
-                native_id: native_id.clone(), host_id: sid.clone(), op: op.clone(), args_json: eff_args.clone(),
-            }, timeout_ms, mut side)
-            for ev in move side { conn.pending_events.push(move ev) }
-            api_restore_backend(mut rt.sessions[idx], .Broker { conn: move conn, gen_fp, native_id, capabilities })
-            .Some(res)
-        },
-        .Remote { bridge } => {
-            let pw = std.json.Writer.with_capacity(128 + eff_args.len())
-            pw.begin_object()
-            pw.field_str("sessionId", bridge.remote_native_id)
-            pw.field_str("op", op)
-            pw.field_raw("args", eff_args) ?? pw.field_raw("args", "{}") ?? ()
-            pw.end_object()
-            let side: Vec<DriverEvent> = []
-            let res: Result<str, str> = match api_remote_rpc_call(mut bridge, "session.control", pw.finish(), sid, timeout_ms, mut side) {
-                .Ok(r) => .Ok(r),
-                .Err((_, msg, _)) => .Err(msg),
-            }
-            api_remote_stash_events(mut bridge, move side)
-            api_restore_backend(mut rt.sessions[idx], .Remote { bridge: move bridge })
-            .Some(res)
-        },
-    }
-}
 
 /// Sends a session-scoped Broker/Remote RPC (`session.contextBreakdown`, `machine.resources`, `session.nativeUsage`).
 priv fn domain_sess_send_broker_or_remote_rpc(
@@ -932,8 +887,8 @@ priv fn domain_sess_handle_stop_task(
     aw.end_object()
     let args_json = aw.finish()
 
-    let driver_stopped = match domain_sess_send_broker_or_remote_control(mut rt, idx, sid, "stopTask", args_json, 5_000u64) {
-        .Some(.Ok(res)) => ext_str(std.json.Cursor.new(res), "kind") == "accepted",
+    let driver_stopped = match host_api_session_control_live(mut rt.sessions[idx], "stopTask", args_json, 5_000u64) {
+        .Some(.Ok(res)) => host_api_control_reply_accepted(res),
         .Some(.Err(_)) => false,
         .None => {
             let ok = false
@@ -1059,10 +1014,58 @@ priv fn domain_sess_handle_image(
 // `sessions.setGoal` & `sessions.clearGoal` (M-051: 0085 session_goal + live control)
 // ============================================================================
 
-priv fn domain_sess_forward_live_goal(
-    mut rt: HostRuntimeState,
-    idx: u64,
+/// Loads a persisted `session_goal` row if present.
+pub fn domain_sess_load_goal(
+    db: SqliteDb,
     sid: str,
+) -> Option<(str, str, Option<i64>)> needs { SqliteFfi } fails { ServerError } {
+    if !host_sql_has_table(db, "session_goal") { return .None }
+    let stmt = db.prepare(
+        "SELECT objective, status, token_budget FROM session_goal WHERE session_id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, sid)?
+    match stmt.step()? {
+        .Row => .Some((stmt.column_text(0)?, stmt.column_text(1)?, stmt.column_i64_opt(2)?)),
+        .Done => .None,
+    }
+}
+
+/// Persists a `session_goal` row (shared by `sessions.setGoal` and `/goal` slash commands).
+pub fn domain_sess_persist_goal(
+    db: SqliteDb,
+    sid: str,
+    objective: str,
+    status: str,
+    budget: Option<i64>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO session_goal (session_id, objective, status, token_budget, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (session_id) DO UPDATE SET
+           objective = excluded.objective, status = excluded.status,
+           token_budget = excluded.token_budget, updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, sid)?
+    stmt.bind_text(2, objective)?
+    stmt.bind_text(3, status)?
+    stmt.bind_opt_i64(4, budget)?
+    stmt.bind_i64(5, now_ms)?
+    let _ = stmt.step()?
+}
+
+/// Deletes a `session_goal` row, returning true if a row existed.
+pub fn domain_sess_delete_goal(db: SqliteDb, sid: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    host_sql_exec_1_text(db, "DELETE FROM session_goal WHERE session_id = ?1;", sid)?
+    db.query_i64("SELECT changes();")? > 0i64
+}
+
+/// Forwards a goal set/clear control to a live session backend (Local ACP, Broker, or Remote)
+/// and updates `sess.engine.goal*` on acceptance.
+pub fn host_api_session_forward_goal(
+    mut sess: HostLiveSession,
     is_set: bool,
     objective: str,
     status: str,
@@ -1080,15 +1083,12 @@ priv fn domain_sess_forward_live_goal(
         aw.end_object()
     }
     aw.end_object()
-    let accepted = match domain_sess_send_broker_or_remote_control(mut rt, idx, sid, op_name, aw.finish(), 5_000u64) {
-        .Some(.Ok(res)) => {
-            let kind = ext_str(std.json.Cursor.new(res), "kind")
-            kind != "rejected" && kind != "error"
-        },
+    let accepted = match host_api_session_control_live(mut sess, op_name, aw.finish(), 5_000u64) {
+        .Some(.Ok(res)) => host_api_control_reply_accepted(res),
         .Some(.Err(_)) => false,
         .None => {
-            let active_turn = rt.sessions[idx].active_turn_id.clone()
-            let b = std.mem.replace(mut rt.sessions[idx].backend, .Closed)
+            let active_turn = sess.active_turn_id.clone()
+            let b = std.mem.replace(mut sess.backend, .Closed)
             match move b {
                 .Local { client } => {
                     let need_key = if is_set { "controlActions.set" } else { "controlActions.clear" }
@@ -1105,11 +1105,11 @@ priv fn domain_sess_forward_live_goal(
                         lw.end_object()
                         (try client.control("goal", std.json.Cursor.new(lw.finish()))).is_ok()
                     } else { false }
-                    api_restore_backend(mut rt.sessions[idx], .Local { client: move client })
+                    api_restore_backend(mut sess, .Local { client: move client })
                     local_ok
                 },
                 other => {
-                    api_restore_backend(mut rt.sessions[idx], move other)
+                    api_restore_backend(mut sess, move other)
                     false
                 },
             }
@@ -1117,13 +1117,13 @@ priv fn domain_sess_forward_live_goal(
     }
     if accepted {
         if is_set {
-            rt.sessions[idx].engine.goal = .Some(objective.clone())
-            rt.sessions[idx].engine.goal_status = .Some(status.clone())
-            rt.sessions[idx].engine.goal_token_budget = budget
+            sess.engine.goal = .Some(objective.clone())
+            sess.engine.goal_status = .Some(status.clone())
+            sess.engine.goal_token_budget = budget
         } else {
-            rt.sessions[idx].engine.goal = .None
-            rt.sessions[idx].engine.goal_status = .None
-            rt.sessions[idx].engine.goal_token_budget = .None
+            sess.engine.goal = .None
+            sess.engine.goal_status = .None
+            sess.engine.goal_token_budget = .None
         }
     }
     accepted
@@ -1159,30 +1159,11 @@ priv fn domain_sess_handle_set_goal(
     let .Some(idx) = domain_sess_find_live(rt, sid) else {
         return .Ok { result_json: "{\"set\":false}", events: [] }
     }
-    if !domain_sess_forward_live_goal(mut rt, idx, sid, true, objective, status, budget) {
+    if !host_api_session_forward_goal(mut rt.sessions[idx], true, objective, status, budget) {
         return .Ok { result_json: "{\"set\":false}", events: [] }
     }
     let goal_json = domain_sess_encode_goal_json(objective, status, budget)
-    let upsert_res: Result<(), ServerError> = try {
-        let stmt = db.prepare(
-            "INSERT INTO session_goal (session_id, objective, status, token_budget, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (session_id) DO UPDATE SET
-               objective = excluded.objective, status = excluded.status,
-               token_budget = excluded.token_budget, updated_at = excluded.updated_at;",
-        )?
-        defer stmt.finalize_quiet()
-        stmt.bind_text(1, sid)?
-        stmt.bind_text(2, objective)?
-        stmt.bind_text(3, status)?
-        stmt.bind_opt_i64(4, budget)?
-        stmt.bind_i64(5, now_ms)?
-        let _ = stmt.step()?
-        .Ok(())
-    } catch {
-        err => .Err(err),
-    }
-    if upsert_res is .Err(err) {
+    if (try domain_sess_persist_goal(db, sid, objective, status, budget, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
     .Ok {
@@ -1214,12 +1195,9 @@ priv fn domain_sess_handle_clear_goal(
     let had_live_goal = false
     if domain_sess_find_live(rt, sid) is .Some(idx) {
         had_live_goal = rt.sessions[idx].engine.goal.is_some()
-        domain_sess_forward_live_goal(mut rt, idx, sid, false, "", "", .None)
+        let _ = host_api_session_forward_goal(mut rt.sessions[idx], false, "", "", .None)
     }
-    let db_cleared = match try {
-        host_sql_exec_1_text(db, "DELETE FROM session_goal WHERE session_id = ?1;", sid)?
-        db.query_i64("SELECT changes();")? > 0i64
-    } {
+    let db_cleared = match try domain_sess_delete_goal(db, sid) {
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }

@@ -1684,3 +1684,134 @@ test "Swarm regressions: Swarm task stop (no nested tx), removed collabRequest, 
         assert batch_list == single_buf.into_str_lossy()
     }
 }
+
+test "PM 268: project group mention wake non-member, safe rewind busy/mentions/empty, and answerAsk inbox:updated" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm268-conv")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let now = 5000i64
+        let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path()), "linux", now)?
+        let pmid = host_db_primary_machine_id(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, now)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at)
+               VALUES ('ssh-other', 'ssh', 'OtherBox', 'online', $now);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('ag-alpha', 'Alpha', 'claude', '$pmid', $now, $now),
+                      ('ag-beta', 'Beta', 'claude', '$pmid', $now, $now),
+                      ('ag-remote', 'RemoteBot', 'claude', 'ssh-other', $now, $now);
+             INSERT INTO project (id, name, kind, machine_id, project_mode, archived, created_at, updated_at)
+               VALUES ('proj-pm268', 'PM268Proj', 'project', '$pmid', 'local', 0, $now, $now);
+             INSERT INTO conversation (id, project_id, kind, name, name_source, goal, decided, steward_id, direct_agent_id, archived, read_seq, last_seq, scope, own_context, created_at, updated_at)
+               VALUES ('conv-grp', 'proj-pm268', 'group', 'GroupChat', 'user', '', '', 'ag-alpha', NULL, 0, 0, 2, 'project', 1, $now, $now);
+             INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+               VALUES ('conv-grp', 'ag-alpha', NULL, 0, $now);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+               VALUES ('m-u1', 'conv-grp', 1, 'message', 'user', NULL, 'Start work', 'done', '[]', 'm-u1', NULL, '{}', $now, $now),
+                      ('m-a1', 'conv-grp', 2, 'message', 'agent', 'ag-alpha', '@Beta please review\n@RemoteBot ignore', 'done', '[]', 'm-u1', 'm-u1', '{}', $now, $now);",
+        )?
+
+        // 1. P1 #5: Project group chat `@Beta` wakes project-eligible non-member `ag-beta`, but NOT off-machine `ag-remote`.
+        let woken = domain_conv_mentions_wake(db, "m-a1", now + 1i64)?
+        assert woken.len() == 1u64
+        assert db.query_i64("SELECT COUNT(*) FROM participant WHERE conversation_id = 'conv-grp' AND agent_id = 'ag-beta';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM participant WHERE conversation_id = 'conv-grp' AND agent_id = 'ag-remote';")? == 0i64
+        assert db.query_text("SELECT agent_id FROM message WHERE id = '${woken[0]}';")? == "ag-beta"
+
+        // 2. P1 #6: `conversations.rewind` refuses when a turn is actively running (`working`), refuses blank text,
+        //    and on idle edit recomputes `@mentions`, `data.woke`, and clears `data.joined`.
+        db.exec("UPDATE message SET status = 'working' WHERE id = '${woken[0]}';")?
+        let rw_busy = domain_conversations_dispatch(
+            db, mut rt, "conversations", "rewind",
+            "{\"conversationId\":\"conv-grp\",\"messageId\":\"m-u1\",\"text\":\"@Beta updated\"}",
+            caller, now + 5i64,
+        )
+        assert rw_busy is .Some(.Err { problem_code: .Some("busy"), .. })
+
+        db.exec("UPDATE message SET status = 'done' WHERE id = '${woken[0]}';")?
+        let rw_empty = domain_conversations_dispatch(
+            db, mut rt, "conversations", "rewind",
+            "{\"conversationId\":\"conv-grp\",\"messageId\":\"m-u1\",\"text\":\"   \"}",
+            caller, now + 6i64,
+        )
+        assert rw_empty is .Some(.Err { problem_code: .Some("empty"), .. })
+
+        db.exec("UPDATE message SET data = '{\"woke\":[\"ag-alpha\"],\"joined\":[\"ag-alpha\"]}', mentions = '[\"ag-alpha\"]' WHERE id = 'm-u1';")?
+        let rw_ok = domain_conversations_dispatch(
+            db, mut rt, "conversations", "rewind",
+            "{\"conversationId\":\"conv-grp\",\"messageId\":\"m-u1\",\"text\":\"@Beta take over from here\"}",
+            caller, now + 7i64,
+        )
+        assert rw_ok is .Some(.Ok { .. })
+        assert db.query_text("SELECT mentions FROM message WHERE id = 'm-u1';")? == "[\"ag-beta\"]"
+        assert db.query_text("SELECT json_extract(data, '$.woke[0]') FROM message WHERE id = 'm-u1';")? == "ag-beta"
+        assert db.query_text("SELECT json_extract(data, '$.joined') FROM message WHERE id = 'm-u1';")? == "[]"
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-grp' AND author = 'agent' AND agent_id = 'ag-beta' AND status = 'queued';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-grp' AND author = 'agent' AND agent_id = 'ag-alpha' AND status = 'queued';")? == 0i64
+
+        // 3. P2 #10: `conversations.answerAsk` emits `inbox:updated` alongside `conversations.<cid>` `ask:answered`.
+        let ask_acp = w3b4_mock_acp_script(tmp.path(), "ask_inbox_ev", "echo_subagent")?
+        rt.default_acp_cmd = .Some(ask_acp)
+        let ask_row = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-ask-ev", agent_id: .Some("ag-alpha"), conversation_id: .Some("conv-grp"),
+            project_id: .Some("proj-pm268"), task_id: .None, runtime: "claude", cwd: tmp.path(),
+            model: "", purpose: "chat", at: now + 10i64,
+        })?
+        let ask_sess = api_open_live_session(db, mut rt, ask_row, .Chat, .None, .None, .None, now + 10i64)?
+        let ask_gen = ask_sess.conn_gen
+        ask_sess.active_turn_id = .Some("m-ask-1")
+        ask_sess.engine.phase = .Running
+        ask_sess.engine.active_turn_id = .Some("m-ask-1")
+        assert ask_sess.engine.register_approval("rq-pm268", "input_form", "Proceed?", now + 10i64)
+        match move std.mem.replace(mut ask_sess.backend, .Closed) {
+            .Local { client } => {
+                client.machine.form_gate.set_conn_gen(ask_gen)
+                let _ = client.machine.form_gate.begin_turn("m-ask-1")
+                assert client.machine.form_gate.register(DriverFormRegistration {
+                    request_id: "rq-pm268",
+                    rpc_id_raw: "\"rpc-pm268\"",
+                    call_id: "tc-pm268",
+                    schema_json: r#"{"requestedSchema":{"type":"object","properties":{"q1":{"type":"string"}}}}"#,
+                    deadline_ms: 0u64,
+                })
+                client.machine.forms.insert("rq-pm268", r#"{"requestedSchema":{"type":"object","properties":{"q1":{"type":"string"}}}}"#)
+                api_restore_backend(mut ask_sess, .Local { client: move client })
+            },
+            other => {
+                api_restore_backend(mut ask_sess, move other)
+                assert false
+            },
+        }
+        rt.sessions.push(move ask_sess)
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+               VALUES ('m-ask-1', 'conv-grp', 10, 'message', 'agent', 'ag-alpha', '', 'working', '[]', 'm-u1', 'm-u1', '{}', $now, $now);",
+        )?
+        assert conv_observe_native_ask(
+            db,
+            "conv-grp",
+            "m-ask-1",
+            .Some("{\"requestId\":\"rq-pm268\",\"requestKind\":\"input_form\",\"sessionId\":\"sess-ask-ev\",\"turnId\":\"m-ask-1\",\"connGen\":${ask_gen},\"questions\":[{\"id\":\"q1\",\"question\":\"Proceed?\"}]}"),
+            now + 11i64,
+        )?
+        let ans_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "answerAsk",
+            "{\"conversationId\":\"conv-grp\",\"messageId\":\"m-ask-1\",\"requestId\":\"rq-pm268\",\"connGen\":${ask_gen},\"sessionId\":\"sess-ask-ev\",\"turnId\":\"m-ask-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"yes\"}}}}",
+            caller, now + 12i64,
+        )
+        let .Some(.Ok { result_json: ans_j, events: ans_evs }) = ans_res else {
+            assert false; return
+        }
+        assert ans_j.contains("\"answered\":true")
+        let saw_inbox_ev = for ev in ans_evs {
+            if ev.target == "inbox" && ev.name == "inbox:updated" { break true }
+        } else { false }
+        assert saw_inbox_ev
+    }
+}

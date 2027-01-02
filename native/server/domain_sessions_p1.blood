@@ -1412,7 +1412,7 @@ priv fn domain_sess_handle_subagent_close_or_stop(
     // `stop`: interrupt active child turn if running (reaping if needed) and mark DB `idle`.
     if domain_sess_find_live(rt, sub_sid) is .Some(sidx) {
         if rt.sessions[sidx].active_turn_id.is_some() {
-            let _ = domain_sess_send_broker_or_remote_control(mut rt, sidx, sub_sid, "abort", "{}", 2_000u64)
+            let _ = host_api_session_control_live(mut rt.sessions[sidx], "abort", "{}", 2_000u64)
             let b = std.mem.replace(mut rt.sessions[sidx].backend, .Closed)
             match move b {
                 .Local { client } => {
@@ -1596,7 +1596,7 @@ pub fn domain_sess_live_compact(
     now_ms: i64,
 ) -> Result<bool, str> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let .Some(idx) = domain_sess_find_live(rt, session_id) else { return .Ok(false) }
-    let compacted = match domain_sess_send_broker_or_remote_control(mut rt, idx, session_id, "compact", "{}", 5_000u64) {
+    let compacted = match host_api_session_control_live(mut rt.sessions[idx], "compact", "{}", 5_000u64) {
         .Some(.Ok(res)) => if ext_str(std.json.Cursor.new(res), "kind") == "compacted" {
             let _ = rt.sessions[idx].engine.context.compact_now(now_ms)
             true
@@ -1630,7 +1630,7 @@ pub fn domain_sess_live_enqueue_hold(
     aw.field_str("input", text)
     aw.key("options"); aw.begin_object(); aw.field_str("inputId", hold_id); aw.end_object()
     aw.end_object()
-    let ok = match domain_sess_send_broker_or_remote_control(mut rt, idx, session_id, "queue", aw.finish(), 5_000u64) {
+    let ok = match host_api_session_control_live(mut rt.sessions[idx], "queue", aw.finish(), 5_000u64) {
         .Some(.Ok(res)) => if ext_str(std.json.Cursor.new(res), "kind") == "accepted" {
             let _ = rt.sessions[idx].engine.enqueue_hold(hold_id, text, now_ms)
             true
@@ -1651,7 +1651,7 @@ pub fn domain_sess_live_withdraw_hold(
     let .Some(idx) = domain_sess_find_live(rt, session_id) else { return false }
     let aw = std.json.Writer.with_capacity(64 + hold_id.len())
     aw.begin_object(); aw.field_str("value", hold_id); aw.end_object()
-    match domain_sess_send_broker_or_remote_control(mut rt, idx, session_id, "withdraw", aw.finish(), 5_000u64) {
+    match host_api_session_control_live(mut rt.sessions[idx], "withdraw", aw.finish(), 5_000u64) {
         .Some(.Ok(res)) => if ext_str(std.json.Cursor.new(res), "kind") == "accepted" {
             let _ = rt.sessions[idx].engine.withdraw_hold(hold_id)
             true
@@ -1672,7 +1672,7 @@ pub fn domain_sess_live_send_held(
     let .Some(idx) = domain_sess_find_live(rt, session_id) else { return "rejected" }
     let aw = std.json.Writer.with_capacity(64 + hold_id.len())
     aw.begin_object(); aw.field_str("value", hold_id); aw.end_object()
-    match domain_sess_send_broker_or_remote_control(mut rt, idx, session_id, "sendHeld", aw.finish(), 5_000u64) {
+    match host_api_session_control_live(mut rt.sessions[idx], "sendHeld", aw.finish(), 5_000u64) {
         .Some(.Ok(res)) => {
             let l = ext_str(std.json.Cursor.new(res), "landed")
             if l == "steered" { let _ = rt.sessions[idx].engine.withdraw_hold(hold_id) }

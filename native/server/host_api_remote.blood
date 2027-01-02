@@ -870,6 +870,44 @@ priv fn api_remote_build_steer_params(bridge: HostRemoteBridge, turn_id: str, te
     w.finish()
 }
 
+/// Builds a `session.control` RPC payload for a remote bridge, preserving every
+/// field in `args_json` and stamping the live `bridge.remote_conn_gen`.
+pub fn api_remote_build_control_params(
+    bridge: HostRemoteBridge,
+    fallback_sid: str,
+    op: str,
+    args_json: str,
+) -> str {
+    let rem_sid = if !bridge.remote_native_id.is_empty() {
+        bridge.remote_native_id.clone()
+    } else {
+        fallback_sid.clone()
+    }
+    let eff_args = if args_json.trim().is_empty() { "{}" } else { args_json.trim() }
+    let w = std.json.Writer.with_capacity(160 + eff_args.len())
+    w.begin_object()
+    w.field_str("sessionId", rem_sid)
+    w.field_str("op", op)
+    w.key("args")
+    w.begin_object()
+    w.field_u64("connGen", bridge.remote_conn_gen)
+    let ab = host_str_bytes(eff_args)
+    let ac = std.json.Cursor.new(ab.view_of())
+    if (try ac.next_doc()) is .Ok(.Some(adoc)) && acp_json_kind_or_null(adoc) == .Object {
+        let it = adoc
+        loop {
+            let .Some(f) = (it.next_field() ?? .None) else { break }
+            let k = f.key_str() ?? ""
+            if !k.is_empty() && k != "connGen" {
+                w.field_raw(k, ext_raw(f.value)) ?? ()
+            }
+        }
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
 priv fn api_remote_build_approval_params(bridge: HostRemoteBridge, reply: DriverApprovalReply) -> str {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
@@ -1216,6 +1254,99 @@ priv fn api_remote_sync_adapter_bundle(
     .Ok(())
 }
 
+priv struct RemoteSessionStartParams {
+    host_id: str,
+    runtime_id: str,
+    profile_id: Option<str>,
+    dispatch_key: str,
+    run_token: str,
+    host_owner: str,
+    cwd: str,
+    model: Option<str>,
+    effort: Option<str>,
+    append_system_prompt: Option<str>,
+    additional_directories: Vec<str>,
+    fork_native_id: Option<str>,
+    fork_turn_id: Option<str>,
+    catalog_mcp_servers: Vec<LibDomMcpSessionSpec>,
+    resume_native_id: Option<str>,
+    purpose: SessionPurpose,
+    restricted: bool,
+    acp_command: Option<str>,
+    acp_args: Vec<str>,
+    rust_accel_desired: bool,
+    has_profile_env: bool,
+    env_pairs: Vec<str>,
+    mount_yuki_mcp: bool,
+}
+
+priv fn api_remote_build_session_start_params(p: RemoteSessionStartParams) -> str {
+    let sw = std.json.Writer.with_capacity(512)
+    sw.begin_object()
+    sw.field_str("hostId", p.host_id)
+    sw.field_str("runtimeId", p.runtime_id)
+    if p.profile_id is .Some(pid) { sw.field_str("profileId", pid) }
+    if !p.dispatch_key.is_empty() { sw.field_str("dispatchKey", p.dispatch_key) }
+    if !p.run_token.is_empty() { sw.field_str("runToken", p.run_token) }
+    sw.field_str("hostOwner", p.host_owner)
+    sw.key("options")
+    sw.begin_object()
+    sw.field_str("cwd", p.cwd)
+    if p.model is .Some(m) && !m.is_empty() { sw.field_str("model", m) }
+    if p.effort is .Some(ef) && !ef.is_empty() { sw.field_str("effort", ef) }
+    if p.append_system_prompt is .Some(sp) && !sp.is_empty() { sw.field_str("appendSystemPrompt", sp) }
+    if !p.additional_directories.is_empty() { host_json_write_str_array(mut sw, "additionalDirectories", p.additional_directories) }
+    if p.fork_native_id.is_some() || p.fork_turn_id.is_some() {
+        let fw = std.json.Writer.with_capacity(128)
+        fw.begin_object()
+        if p.fork_native_id is .Some(fs) && !fs.is_empty() { fw.field_str("forkNativeId", fs) }
+        if p.fork_turn_id is .Some(fa) && !fa.is_empty() { fw.field_str("forkTurnId", fa) }
+        fw.end_object()
+        sw.field_str("openOptions", fw.finish())
+    }
+    if !p.catalog_mcp_servers.is_empty() {
+        let encoded_mcp = host_encode_broker_mcp_servers_json(p.catalog_mcp_servers)
+        if encoded_mcp != "[]" {
+            sw.field_raw("mcpServers", encoded_mcp) ?? ()
+        }
+    }
+    if p.resume_native_id is .Some(rn) && !rn.is_empty() { sw.field_str("resumeNativeId", rn) }
+    sw.field_str("purpose", if p.purpose == .Task { "task" } else { "chat" })
+    sw.field_str("driverProtocol", "acp")
+    if p.restricted { sw.field_bool("restricted", true) }
+    if p.acp_command is .Some(cmd) {
+        sw.field_str("acpCommand", cmd)
+        host_json_write_str_array(mut sw, "acpArgs", p.acp_args)
+    }
+    sw.field_u64("timeoutMs", 10_000u64)
+    sw.end_object()
+    if p.rust_accel_desired {
+        sw.key("rustAcceleration")
+        sw.begin_object()
+        sw.field_bool("enabled", true)
+        sw.field_bool("includePromptHint", true)
+        sw.end_object()
+    }
+    if !p.env_pairs.is_empty() || p.has_profile_env {
+        sw.key("blood")
+        sw.begin_object()
+        if p.has_profile_env { sw.field_bool("hasProfileEnv", true) }
+        if !p.env_pairs.is_empty() { host_json_write_str_array(mut sw, "envPairs", p.env_pairs) }
+        sw.end_object()
+    }
+    if p.mount_yuki_mcp {
+        sw.key("mcpBridges")
+        sw.begin_array()
+        sw.begin_object()
+        sw.field_str("bridgeId", "mcp-${p.host_id}")
+        sw.field_str("name", "yuki")
+        sw.end_object()
+        sw.end_array()
+    }
+    sw.end_object()
+    sw.finish()
+}
+
 priv fn api_open_remote_session(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1299,7 +1430,15 @@ priv fn api_open_remote_session(
         _ => RustProjectResolution { desired: false, signature: "off", binary_path: .None, env_pairs: [], prompt_note: .None },
     }
     let disallowed = session_disallowed_tools_for(SessionToolPolicy { is_leader: is_restricted_role, is_bug_review }, row.runtime)
-    let kept_on_resume = row.native_id.is_some() && session_kept_on_resume(row.runtime)
+    let restriction_opt: Option<str> = if is_bug_review {
+        .Some("bug_review")
+    } else if is_restricted_role {
+        .Some("leader")
+    } else {
+        .None
+    }
+    let effective_resume_id = host_session_resume_native_id(db, row.id, row.native_id, profile_id, restriction_opt)
+    let kept_on_resume = effective_resume_id.is_some() && session_kept_on_resume(row.runtime)
     let effective_instructions: Option<str> = if kept_on_resume { .None } else { instructions.clone() }
 
     let launch_plan = if !leader && rt.default_acp_cmd is .Some(program) {
@@ -1312,7 +1451,12 @@ priv fn api_open_remote_session(
         }
     } else {
         let cfg = mcli_load_config(db, remote.machine_id, row.runtime)?
-        match api_resolve_remote_launch(row.runtime, cfg, spec, profile_id, is_restricted_role, row.id) {
+        let leader_sid = if is_restricted_role && row.runtime == "claude" {
+            leader_resolve_claude_session_id("")?
+        } else {
+            row.id.clone()
+        }
+        match api_resolve_remote_launch(row.runtime, cfg, spec, profile_id, is_restricted_role, leader_sid) {
             .Ok(plan) => plan,
             .Err(detail) => fail ServerError.InvalidArg { detail },
         }
@@ -1504,39 +1648,6 @@ priv fn api_open_remote_session(
         pending_final_batch_seq = .None
         pending_final_turn_id = .None
         pending_final_to_seq = -1i64
-        let sw = std.json.Writer.with_capacity(512)
-        sw.begin_object()
-        sw.field_str("hostId", row.id)
-        sw.field_str("runtimeId", row.runtime)
-        if profile_id is .Some(pid) { sw.field_str("profileId", pid) }
-        if !dispatch_key.is_empty() { sw.field_str("dispatchKey", dispatch_key) }
-        if !run_token.is_empty() { sw.field_str("runToken", run_token) }
-        sw.field_str("hostOwner", remote.owner_host_id)
-        sw.key("options")
-        sw.begin_object()
-        sw.field_str("cwd", row.cwd)
-        if launch_model is .Some(m) && !m.is_empty() { sw.field_str("model", m) }
-        if effort is .Some(ef) && !ef.is_empty() { sw.field_str("effort", ef) }
-        if effective_instructions is .Some(sp) && !sp.is_empty() { sw.field_str("appendSystemPrompt", sp) }
-        if !fork_dirs.is_empty() { host_json_write_str_array(mut sw, "additionalDirectories", fork_dirs) }
-        if fork_session_opt.is_some() || fork_anchor_opt.is_some() {
-            let fw = std.json.Writer.with_capacity(128)
-            fw.begin_object()
-            if fork_session_opt is .Some(fs) && !fs.is_empty() { fw.field_str("forkNativeId", fs) }
-            if fork_anchor_opt is .Some(fa) && !fa.is_empty() { fw.field_str("forkTurnId", fa) }
-            fw.end_object()
-            sw.field_str("openOptions", fw.finish())
-        }
-        if !catalog_mcp_servers.is_empty() {
-            let encoded_mcp = host_encode_broker_mcp_servers_json(catalog_mcp_servers.clone())
-            if encoded_mcp != "[]" {
-                sw.field_raw("mcpServers", encoded_mcp) ?? ()
-            }
-        }
-        if row.native_id is .Some(rn) && !rn.is_empty() { sw.field_str("resumeNativeId", rn) }
-        sw.field_str("purpose", if purpose == .Task { "task" } else { "chat" })
-        sw.field_str("driverProtocol", "acp")
-        if restricted { sw.field_bool("restricted", true) }
         let (effective_acp_cmd, effective_acp_args): (Option<str>, Vec<str>) = match acp_cmd {
             .Some(cmd) => (.Some(cmd), acp_args.clone()),
             .None => if !has_remote_resolver {
@@ -1551,37 +1662,32 @@ priv fn api_open_remote_session(
                 (.None, [])
             },
         }
-        if effective_acp_cmd is .Some(cmd) {
-            sw.field_str("acpCommand", cmd)
-            host_json_write_str_array(mut sw, "acpArgs", effective_acp_args)
+        let start_params = RemoteSessionStartParams {
+            host_id: row.id.clone(),
+            runtime_id: row.runtime.clone(),
+            profile_id: profile_id.clone(),
+            dispatch_key: dispatch_key.clone(),
+            run_token: run_token.clone(),
+            host_owner: remote.owner_host_id.clone(),
+            cwd: row.cwd.clone(),
+            model: launch_model.clone(),
+            effort: effort.clone(),
+            append_system_prompt: effective_instructions.clone(),
+            additional_directories: fork_dirs.clone(),
+            fork_native_id: fork_session_opt.clone(),
+            fork_turn_id: fork_anchor_opt.clone(),
+            catalog_mcp_servers: catalog_mcp_servers.clone(),
+            resume_native_id: effective_resume_id.clone(),
+            purpose,
+            restricted,
+            acp_command: effective_acp_cmd.clone(),
+            acp_args: effective_acp_args.clone(),
+            rust_accel_desired: rust_res.desired,
+            has_profile_env,
+            env_pairs: env_pairs.clone(),
+            mount_yuki_mcp,
         }
-        sw.field_u64("timeoutMs", 10_000u64)
-        sw.end_object()
-        if rust_res.desired {
-            sw.key("rustAcceleration")
-            sw.begin_object()
-            sw.field_bool("enabled", true)
-            sw.field_bool("includePromptHint", true)
-            sw.end_object()
-        }
-        if !env_pairs.is_empty() || has_profile_env {
-            sw.key("blood")
-            sw.begin_object()
-            if has_profile_env { sw.field_bool("hasProfileEnv", true) }
-            if !env_pairs.is_empty() { host_json_write_str_array(mut sw, "envPairs", env_pairs) }
-            sw.end_object()
-        }
-        if mount_yuki_mcp {
-            sw.key("mcpBridges")
-            sw.begin_array()
-            sw.begin_object()
-            sw.field_str("bridgeId", "mcp-${row.id}")
-            sw.field_str("name", "yuki")
-            sw.end_object()
-            sw.end_array()
-        }
-        sw.end_object()
-        match client.rpc_call("session.start", sw.finish(), 15_000u64) {
+        match client.rpc_call("session.start", api_remote_build_session_start_params(start_params), 15_000u64) {
             .Ok(start_raw) => {
                 let start_notifs = client.poll_notifications(0u64)
                 api_remote_dispatch_client_notifs(
@@ -1671,6 +1777,34 @@ priv fn api_open_remote_session(
                         }
                     }
                 }
+                if !recovered && effective_resume_id.is_some() && session_is_unlisted_resume_error(err.message) {
+                    // Runtime refused resume (e.g. non-resumable Leader or evicted native session): retry fresh once.
+                    start_params.resume_native_id = .None
+                    start_params.fork_native_id = .None
+                    start_params.fork_turn_id = .None
+                    start_params.append_system_prompt = instructions.clone()
+                    if client.rpc_call("session.start", api_remote_build_session_start_params(start_params), 15_000u64) is .Ok(fresh_raw) {
+                        let fresh_notifs = client.poll_notifications(0u64)
+                        api_remote_dispatch_client_notifs(
+                            db, mut client, mut session_map, mut mcp_bridge, move fresh_notifs, row.id,
+                            mut last_remote_seq, mut pending_final_batch_seq, mut pending_final_turn_id, mut pending_final_to_seq,
+                            mut init_events, mut init_mcp_writes, mut init_mcp_closes,
+                            mut init_schedule_notifs, mut init_machine_resources, now_ms,
+                        )
+                        let fb = host_str_bytes(if fresh_raw.is_empty() { "{}" } else { fresh_raw })
+                        let fcur = std.json.Cursor.new(fb.view_of())
+                        if (try fcur.next_doc()) is .Ok(.Some(fdoc)) {
+                            native_id = acp_json_opt_str(fdoc, "sessionId") ?? ""
+                            remote_caps_parsed = api_remote_parse_caps(fdoc)
+                            if !native_id.is_empty() {
+                                let _ = client.adopt_session(mut session_map, native_id, row.id, false, .None)
+                                kept_on_resume = false
+                                effective_instructions = instructions.clone()
+                                recovered = true
+                            }
+                        }
+                    }
+                }
                 if !recovered {
                     mcp_bridge.forget_session(row.id)
                     client.close()
@@ -1730,6 +1864,8 @@ priv fn api_open_remote_session(
     let launch_obj_json = host_api_build_launch_context_sources_json(HostLaunchContextSourcesInput {
         runtime: row.runtime.clone(),
         supports_breakdown: bridge.capabilities.context_breakdown || row.runtime == "claude",
+        supports_resume: bridge.capabilities.resume,
+        profile_id: profile_id.clone(),
         instructions_chars: inst_chars,
         instructions_mode: inst_mode,
         has_project_style,
@@ -1737,7 +1873,7 @@ priv fn api_open_remote_session(
         mcp_servers: launch_mcp_names,
         additional_directories: fork_dirs.clone(),
         disallowed_tools: disallowed,
-        restriction: if is_bug_review { .Some("bug_review") } else if is_restricted_role { .Some("leader") } else { .None },
+        restriction: restriction_opt,
         observed_at: now_ms,
     })
     let _ = domain_sess_save_context_sources(db, row.id, .Some(launch_obj_json), .None)

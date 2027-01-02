@@ -1219,39 +1219,92 @@ priv fn api_start_acp_turn(
     if session_parse_goal_command(prompt_text) is .Some(gact) {
         match gact {
             .Invalid { message } => {
+                if (try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms)) is .Err(_) { () }
                 rt_put_session(mut rt, move sess)
                 return .Err { message: message.clone(), problem_code: .Some("invalid_goal") }
             },
             .Clear => {
+                let _ = host_api_session_forward_goal(mut sess, false, "", "", .None)
                 sess.engine.goal = .None
                 sess.engine.goal_status = .None
                 sess.engine.goal_token_budget = .None
-                if sess.conversation_id is .Some(_) {
+                if (try domain_sess_delete_goal(db, sess.session_id)) is .Err(_) { () }
+                let evs: Vec<HostWireOutboundEvent> = [
+                    HostWireOutboundEvent {
+                        target: "sessions.${sess.session_id}",
+                        name: "session:goal",
+                        data_json: "null",
+                        at_ms: now_ms,
+                    },
+                ]
+                if sess.conversation_id is .Some(cid) {
                     if (try host_db_finish_reply(db, turn_id, "done", "Goal cleared", now_ms)) is .Err(_) { () }
+                    evs.push(HostWireOutboundEvent {
+                        target: "conversations.$cid",
+                        name: "message:done",
+                        data_json: "{\"messageId\":${std.json.encode<str>(turn_id)},\"status\":\"done\"}",
+                        at_ms: now_ms,
+                    })
                 }
                 if (try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms)) is .Err(_) { () }
+                for ev in evs { rt.recovered_events.push(ev.clone()) }
                 rt_put_session(mut rt, move sess)
-                return .Ok { result_json: "{\"controlText\":\"Goal cleared\"}", events: [] }
+                return .Ok { result_json: "{\"controlText\":\"Goal cleared\"}", events: move evs }
             },
             .Show | .SetStatus { .. } => {
-                if gact is .SetStatus { status: gst } && sess.engine.goal.is_some() {
+                if sess.engine.goal.is_none() {
+                    if (try domain_sess_load_goal(db, sess.session_id)) is .Ok(.Some((obj, st, bg))) {
+                        sess.engine.goal = .Some(obj)
+                        sess.engine.goal_status = .Some(st)
+                        sess.engine.goal_token_budget = bg
+                    }
+                }
+                let evs: Vec<HostWireOutboundEvent> = []
+                if gact is .SetStatus { status: gst } && sess.engine.goal is .Some(obj) {
+                    let gobj = obj.clone()
+                    let gbudget = sess.engine.goal_token_budget
+                    let _ = host_api_session_forward_goal(mut sess, true, gobj, gst, gbudget)
                     sess.engine.goal_status = .Some(gst.clone())
+                    if (try domain_sess_persist_goal(db, sess.session_id, gobj, gst, gbudget, now_ms)) is .Err(_) { () }
+                    let gjson = domain_sess_encode_goal_json(gobj, gst, gbudget)
+                    evs.push(HostWireOutboundEvent {
+                        target: "sessions.${sess.session_id}",
+                        name: "session:goal",
+                        data_json: gjson,
+                        at_ms: now_ms,
+                    })
                 }
                 let txt = match sess.engine.goal {
                     .Some(obj) => "$obj",
                     .None => "No goal set",
                 }
-                if sess.conversation_id is .Some(_) {
+                if sess.conversation_id is .Some(cid) {
                     if (try host_db_finish_reply(db, turn_id, "done", txt, now_ms)) is .Err(_) { () }
+                    evs.push(HostWireOutboundEvent {
+                        target: "conversations.$cid",
+                        name: "message:done",
+                        data_json: "{\"messageId\":${std.json.encode<str>(turn_id)},\"status\":\"done\"}",
+                        at_ms: now_ms,
+                    })
                 }
                 if (try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms)) is .Err(_) { () }
+                for ev in evs { rt.recovered_events.push(ev.clone()) }
                 rt_put_session(mut rt, move sess)
-                return .Ok { result_json: "{\"controlText\":${std.json.encode<str>(txt)}}", events: [] }
+                return .Ok { result_json: "{\"controlText\":${std.json.encode<str>(txt)}}", events: move evs }
             },
             .SetObjective { objective, token_budget } => {
+                let _ = host_api_session_forward_goal(mut sess, true, objective, "active", token_budget)
                 sess.engine.goal = .Some(objective.clone())
                 sess.engine.goal_status = .Some("active")
                 sess.engine.goal_token_budget = token_budget
+                if (try domain_sess_persist_goal(db, sess.session_id, objective, "active", token_budget, now_ms)) is .Err(_) { () }
+                let gjson = domain_sess_encode_goal_json(objective, "active", token_budget)
+                rt.recovered_events.push(HostWireOutboundEvent {
+                    target: "sessions.${sess.session_id}",
+                    name: "session:goal",
+                    data_json: gjson,
+                    at_ms: now_ms,
+                })
                 effective_prompt = objective.clone()
             },
         }
@@ -1984,12 +2037,17 @@ priv fn api_run_reply_with_mem(
     } else if part_sid.is_some() && !own_context {
         if (try host_db_get_session(db, sid)) is .Ok(.Some(ex)) && ex.conversation_id.is_none() { session_conv_id = .None }
     }
+    if rt_session_is_busy(rt, sid) || host_api_has_active_chat_turn(rt, cid, aid) {
+        if !host_vec_contains_str(rt.pending_replies, id) {
+            rt.pending_replies.push(id.clone())
+        }
+        return .Ok { result_json: "{}", events: [] }
+    }
     let session = match api_prepare_session(db, mut rt, HostEnsureSessionInput {
         session_id: sid.clone(), agent_id: .Some(aid.clone()), conversation_id: session_conv_id,
         project_id: q.column_text_opt(4)?, task_id: .None, runtime: runtime.clone(),
         cwd: resolved_cwd.clone(), model: model.clone(), purpose: "chat", at,
     }) { .Ok(row) => row, .Err(err) => return err }
-    if host_api_has_active_chat_turn(rt, cid, aid) { return .Ok { result_json: "{}", events: [] } }
     session.conversation_id = .Some(cid.clone())
     let run_ref = RunRef { session_id: sid.clone(), source: .Reply { reply_id: id.clone() }, turn_id: id.clone() }
     let config_ref = RuntimeConfigRef { machine_id: owner_machine.clone(), agent_id: aid.clone(), runtime_id: runtime, profile_id, model, role, config_version }
@@ -2195,10 +2253,65 @@ priv fn api_run_task_with_mem(
     let profile_id = q.column_text_opt(14)?
     let agent_updated = q.column_i64_opt(15)? ?? 1i64
     let config_version = if agent_updated > 0i64 { agent_updated.to_u64() } else { 1u64 }
-    let run_ref = RunRef { session_id: sid.clone(), source: .Task { task_run_id: run.clone() }, turn_id: run.clone() }
     let config_ref = RuntimeConfigRef { machine_id: owner_machine.clone(), agent_id: aid.clone(), runtime_id: runtime.clone(), profile_id, model: model.clone(), role: run_role.clone(), config_version }
-    let session = db.with_transaction() {
+    let reserved_reply_conv: Option<str> = .None
+    let (session, run_ref) = db.with_transaction() {
         let exec_cid = host_ensure_task_execution_chat(db, tid, proj_id_opt.clone(), task_title, aid, at)?
+        let turn_id = match exec_cid {
+            .Some(ecid) if !ecid.is_empty() => {
+                let rid = "reply-$run"
+                let existing_msg = host_sql_exists_1(db, "SELECT 1 FROM message WHERE id = ?1 LIMIT 1;", rid)?
+                if !existing_msg {
+                    let next_seq = (host_sql_query_opt_i64_1(
+                        db,
+                        "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;",
+                        ecid,
+                    )? ?? 1i64)
+                    let (reply_to, root_id): (Option<str>, Option<str>) = {
+                        let tq = db.prepare(
+                            "SELECT id, root_message_id FROM message
+                             WHERE conversation_id = ?1 AND author IN ('user', 'system')
+                             ORDER BY seq DESC LIMIT 1;",
+                        )?
+                        defer tq.finalize_quiet()
+                        tq.bind_text(1, ecid)?
+                        if tq.step()? is .Row {
+                            let tid_m = tq.column_text(0)?
+                            let r_m = tq.column_text_opt(1)? ?? tid_m.clone()
+                            (.Some(tid_m), .Some(r_m))
+                        } else {
+                            (.None, .Some(rid.clone()))
+                        }
+                    }
+                    let rdata = "{\"taskRunId\":${std.json.encode<str>(run)}}"
+                    let ins_r = db.prepare(
+                        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                                              status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 'message', 'agent', ?4, '', '', 'working', 1, '[]', ?5, ?6, ?7, ?8, ?8);",
+                    )?
+                    defer ins_r.finalize_quiet()
+                    ins_r.bind_text(1, rid)?
+                    ins_r.bind_text(2, ecid)?
+                    ins_r.bind_i64(3, next_seq)?
+                    ins_r.bind_text(4, aid)?
+                    ins_r.bind_opt_text(5, root_id)?
+                    ins_r.bind_opt_text(6, reply_to)?
+                    ins_r.bind_text(7, rdata)?
+                    ins_r.bind_i64(8, at)?
+                    let _ = ins_r.step()?
+                    let uc = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
+                    defer uc.finalize_quiet()
+                    uc.bind_i64(1, next_seq)?
+                    uc.bind_i64(2, at)?
+                    uc.bind_text(3, ecid)?
+                    let _ = uc.step()?
+                }
+                reserved_reply_conv = .Some(ecid.clone())
+                rid
+            },
+            _ => run.clone(),
+        }
+        let rref = RunRef { session_id: sid.clone(), source: .Task { task_run_id: run.clone() }, turn_id }
         let row = host_db_ensure_session(db, HostEnsureSessionInput {
             session_id: sid.clone(), agent_id: .Some(aid.clone()), task_id: .Some(tid.clone()),
             project_id: proj_id_opt.clone(), conversation_id: exec_cid.clone(), runtime: runtime.clone(),
@@ -2233,9 +2346,17 @@ priv fn api_run_task_with_mem(
             upd.bind_i64(2, at)?
             let _ = upd.step()?
         }
-        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
-        row
+        let _ = host_db_dispatch_put_pending_tx(db, rref, config_ref, rt.writer_epoch, at)?
+        (row, rref)
     }?
+    if reserved_reply_conv is .Some(rcid) {
+        rt.recovered_events.push(HostWireOutboundEvent {
+            target: "conversations.$rcid",
+            name: "message:created",
+            data_json: "{\"messageId\":${std.json.encode<str>(run_ref.turn_id)},\"taskRunId\":${std.json.encode<str>(run)}}",
+            at_ms: at,
+        })
+    }
     let task_extras = HostTurnLaunchExtras {
         asked_rust_sig: task_rust_sig,
     }

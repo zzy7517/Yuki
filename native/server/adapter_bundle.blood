@@ -690,7 +690,15 @@ pub fn adapter_build_launch_config(
                 .RestrictedLeader,
                 .Some(cli_path.clone()),
             )?
-            let argv: Vec<str> = ["leader-acp", req.runtime_id.clone(), cli_path.clone(), req.session_id.clone()]
+            let leader_sid = if req.runtime_id == "claude" {
+                match req.leader_session_uuid {
+                    .Some(u) if !u.trim().is_empty() => u.trim(),
+                    _ => req.session_id.clone(),
+                }
+            } else {
+                req.session_id.clone()
+            }
+            let argv: Vec<str> = ["leader-acp", req.runtime_id.clone(), cli_path.clone(), leader_sid]
             let leader_args = if req.runtime_id == "codex" {
                 adapter_leader_codex_args()
             } else {

@@ -543,20 +543,26 @@ test "W3A-3 M-010 project-shared contexts, session_seen, handoff, and interrupte
              INSERT INTO task_run (id, task_id, role, session_id, status, error, reported, created_at, finished_at)
                VALUES ('run-int-1', 'task-int-1', 'executor', 'sess-x1', 'interrupted', 'host_restarted', 0, 4400, 4450);",
         )?
-        let (chat_plans, task_plans) = host_plan_interrupted_continuations(db, 4500i64)?
-        assert chat_plans.len() == 1u64
-        let saw_conv_a = false
-        let saw_conv_cap = false
-        let saw_nonrestart = false
-        for (cid, _) in chat_plans {
-            if cid == "conv-a" { saw_conv_a = true }
-            if cid == "conv-cap" { saw_conv_cap = true }
-            if cid == "conv-nonrestart" { saw_nonrestart = true }
-        }
-        assert saw_conv_a
-        assert !saw_conv_cap
-        assert !saw_nonrestart
-        assert task_plans.len() >= 1u64
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let (chat_conts, task_conts) = host_materialize_interrupted_continuations(db, mut rt, 4500i64)?
+        assert chat_conts == 1u64
+        assert task_conts >= 1u64
+        // Materialized chat continuation inserted system trigger + queued reply and enqueued onto `rt.pending_replies`.
+        let cont_sys_id = session_continuation_id("msg-int-1")
+        let cont_rep_id = "reply-$cont_sys_id"
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE id = '$cont_sys_id' AND conversation_id = 'conv-a' AND author = 'system' AND text = 'continue';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE id = '$cont_rep_id' AND conversation_id = 'conv-a' AND author = 'agent' AND status = 'queued' AND reply_to_id = '$cont_sys_id';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-cap' AND id LIKE 'yuki-continue-%';")? == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-nonrestart' AND id LIKE 'yuki-continue-%';")? == 0i64
+        assert host_vec_contains_str(rt.pending_replies, cont_rep_id)
+        // Materialized task continuation queued a continuation `task_run` with `continues_run_id = 'run-int-1'`.
+        let task_cont_id = session_continuation_id("run-int-1")
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE id = '$task_cont_id' AND task_id = 'task-int-1' AND status = 'queued' AND continues_run_id = 'run-int-1';")? == 1i64
+        // Second call is strictly idempotent (zero duplicate continuations).
+        let (chat_conts_2, task_conts_2) = host_materialize_interrupted_continuations(db, mut rt, 4501i64)?
+        assert chat_conts_2 == 0u64
+        assert task_conts_2 == 0u64
     }
 }
 

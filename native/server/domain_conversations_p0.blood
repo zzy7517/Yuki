@@ -391,6 +391,7 @@ priv fn domain_conv_handle_answer_ask(
     }
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "conversations.$cid", name: "ask:answered", data_json: "{\"messageId\":${std.json.encode<str>(mid)},\"requestId\":${std.json.encode<str>(req_id)}}", at_ms: now_ms },
+        HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms },
     ]
     if domain_swarms_on_native_ask_answered(db, mut rt, cid, now_ms) {
         if ds_find_active_index_by_conv(rt.subs.swarms, cid) is .Some(sidx) {
@@ -615,8 +616,22 @@ priv fn domain_conv_handle_rewind(
     if domain_conv_is_task_or_swarm(conv) {
         return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
     }
-    if host_api_has_pending_commit_for_conversation(rt, cid) {
-        return .Err { message: "Conversation has a pending commit", problem_code: .Some("busy") }
+    let active_running = match try {
+        let has_running = host_sql_exists_1(
+            db,
+            "SELECT 1 FROM message WHERE conversation_id = ?1 AND author = 'agent' AND status IN ('working', 'waiting_for_input', 'stopping') LIMIT 1;",
+            cid,
+        )?
+        host_api_has_active_turn_for_conversation(rt, cid)
+            || host_api_has_pending_commit_for_conversation(rt, cid)
+            || has_running
+            || domain_conv_has_active_background_children(db, cid)?
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if active_running {
+        return .Err { message: "a reply is still running here; stop it before rewinding", problem_code: .Some("busy") }
     }
     let msg_opt = match try domain_conv_load_message(db, mid) {
         .Ok(m) => m,
@@ -628,14 +643,23 @@ priv fn domain_conv_handle_rewind(
     if target_msg.conversation_id != cid || target_msg.author != "user" {
         return .Err { message: "messageId must be a user message of this conversation", problem_code: .Some("not_user_message") }
     }
+    let final_text = match new_text_opt {
+        .Some(nt) => nt.trim(),
+        .None => target_msg.text.trim(),
+    }
+    let carried_atts = domain_conv_extract_attachment_ids_from_data(target_msg.data_json)
+    if final_text.is_empty() && carried_atts.is_empty() {
+        return .Err { message: "there is nothing in the message to send", problem_code: .Some("empty") }
+    }
 
+    let explicit_mentions = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "mentions"))
     let _ = host_api_reap_sessions_for_conversation(mut rt, cid, "rewind")
 
     let cancelled_asks = false
     let res_json = match try {
         db.exec("BEGIN IMMEDIATE")?
         errdefer { db.exec("ROLLBACK") ?? () }
-        // Collect messages being discarded so we also cancel orphaned `ask:<msgId>:*` inbox items.
+        // Collect messages being discarded so we cancel orphaned asks and pending queued replies.
         let discarded_ids: Vec<str> = []
         {
             let qd = db.prepare("SELECT id FROM message WHERE conversation_id = ?1 AND seq > ?2;")?
@@ -647,6 +671,8 @@ priv fn domain_conv_handle_rewind(
             }
         }
         for i in 0..discarded_ids.len() {
+            host_tx_vec_remove(mut rt.pending_replies, discarded_ids[i])
+            rt.cancelled_turns.insert(discarded_ids[i].clone())
             let prefix = "ask:${host_escape_like_literal(discarded_ids[i])}:%"
             let di = db.prepare("UPDATE inbox_item SET archived = 1, unread = 0, status = 'canceled' WHERE id LIKE ?1 ESCAPE '\\' AND archived = 0;")?
             defer di.finalize_quiet()
@@ -662,14 +688,73 @@ priv fn domain_conv_handle_rewind(
         del.bind_i64(2, target_msg.seq)?
         let _ = del.step()?
 
-        if new_text_opt is .Some(nt) {
+        // Recompute mentions & wake targets using the same mention resolver as `send`/`mentions_wake`.
+        let named_mentions: Vec<str> = []
+        let is_direct_chat = conv.direct_agent_id.is_some() || conv.scope == "free"
+        if !explicit_mentions.is_empty() {
+            for ei in 0..explicit_mentions.len() {
+                let aid = explicit_mentions[ei]
+                if host_sql_exists_1(db, "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", aid)? {
+                    named_mentions.push(aid.clone())
+                }
+            }
+        } else if new_text_opt.is_some() {
+            if !is_direct_chat {
+                let eligible = domain_conv_eligible_mention_members(db, conv)?
+                named_mentions = conv_named_in(final_text, eligible, "")
+            }
+        } else if !target_msg.mentions_json.is_empty() && target_msg.mentions_json != "[]" {
+            let mb = host_str_bytes(target_msg.mentions_json)
+            let mc = std.json.Cursor.new(mb.view_of())
+            if (try mc.next_doc()) is .Ok(.Some(marr)) && acp_json_kind_or_null(marr) == .Array {
+                let it = marr
+                while acp_json_next_elem(mut it) is .Some(el) {
+                    if (try el.as_str()) is .Ok(raw_aid) {
+                        let aid = raw_aid.trim()
+                        if !aid.is_empty()
+                            && !host_vec_contains_str(named_mentions, aid)
+                            && host_sql_exists_1(db, "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", aid)?
+                        {
+                            named_mentions.push(aid.clone())
+                        }
+                    }
+                }
+            }
+        }
+
+        let wake_targets: Vec<str> = []
+        for ni in 0..named_mentions.len() {
+            wake_targets.push(named_mentions[ni].clone())
+        }
+        if wake_targets.is_empty() {
+            if domain_conv_leader_of(conv) is .Some(aid)
+                && !aid.is_empty()
+                && host_sql_exists_1(db, "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", aid)?
+            {
+                wake_targets.push(aid)
+            }
+        }
+
+        let mentions_json = host_json_encode_str_array(named_mentions)
+        let woke_json = host_json_encode_str_array(wake_targets)
+        {
             let ut = db.prepare(
-                "UPDATE message SET text = ?1, revision = revision + 1, text_revision = text_revision + 1, updated_at = ?2 WHERE id = ?3;",
+                "UPDATE message
+                 SET text = ?1,
+                     mentions = ?2,
+                     data = json_set(COALESCE(NULLIF(data, ''), '{}'), '$.woke', json(?3), '$.joined', json('[]')),
+                     revision = revision + 1,
+                     text_revision = CASE WHEN ?4 = 1 THEN text_revision + 1 ELSE text_revision END,
+                     updated_at = ?5
+                 WHERE id = ?6;",
             )?
             defer ut.finalize_quiet()
-            ut.bind_text(1, nt.trim())?
-            ut.bind_i64(2, now_ms)?
-            ut.bind_text(3, mid)?
+            ut.bind_text(1, final_text)?
+            ut.bind_text(2, mentions_json)?
+            ut.bind_text(3, woke_json)?
+            ut.bind_bool(4, final_text != target_msg.text)?
+            ut.bind_i64(5, now_ms)?
+            ut.bind_text(6, mid)?
             let _ = ut.step()?
         }
 
@@ -685,39 +770,11 @@ priv fn domain_conv_handle_rewind(
         rst_p.bind_text(1, cid)?
         let _ = rst_p.step()?
 
-        // Queue fresh reply for mentioned group agents (or leader/participant fallback).
+        // Queue fresh reply for resolved wake targets.
         let dl_leases = db.prepare("DELETE FROM _conv_queued_edit_leases WHERE conversation_id = ?1;")?
         defer dl_leases.finalize_quiet()
         dl_leases.bind_text(1, cid)?
         let _ = dl_leases.step()?
-
-        let wake_targets: Vec<str> = []
-        if !target_msg.mentions_json.is_empty() && target_msg.mentions_json != "[]" {
-            let mb = host_str_bytes(target_msg.mentions_json)
-            let mc = std.json.Cursor.new(mb.view_of())
-            if (try mc.next_doc()) is .Ok(.Some(marr)) && acp_json_kind_or_null(marr) == .Array {
-                let it = marr
-                while acp_json_next_elem(mut it) is .Some(el) {
-                    if (try el.as_str()) is .Ok(raw_aid) {
-                        let aid = raw_aid.trim()
-                        if !aid.is_empty()
-                            && !host_vec_contains_str(wake_targets, aid)
-                            && host_sql_exists_1(db, "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", aid)?
-                        {
-                            wake_targets.push(aid)
-                        }
-                    }
-                }
-            }
-        }
-        if wake_targets.is_empty() {
-            if domain_conv_leader_of(conv) is .Some(aid)
-                && !aid.is_empty()
-                && host_sql_exists_1(db, "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", aid)?
-            {
-                wake_targets.push(aid)
-            }
-        }
         let last_seq = target_msg.seq
         let replies: Vec<DomainMessageRow> = []
         for wi in 0..wake_targets.len() {

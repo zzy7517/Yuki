@@ -1732,6 +1732,55 @@ pub fn conv_named_in(text: str, members: Vec<(str, str)>, self_id: str) -> Vec<s
     ids
 }
 
+/// Resolves eligible `(agent_id, name)` candidates for `@Name` mention routing:
+/// for `scope == "project"` group chats, includes every non-deleted, non-system agent
+/// that can work in that project (`whoWorksIn(project)`); otherwise uses current participants.
+pub fn domain_conv_eligible_mention_members(
+    db: SqliteDb,
+    conv: DomainConvRow,
+) -> Vec<(str, str)> needs { SqliteFfi } fails { ServerError } {
+    let members: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    if conv.scope == "project" && !conv.project_id.is_empty() {
+        let primary_mid = host_sql_primary_machine_id(db)?
+        let ps = db.prepare("SELECT COALESCE(machine_id, 'primary'), COALESCE(project_mode, 'local') FROM project WHERE id = ?1 LIMIT 1;")?
+        defer ps.finalize_quiet()
+        ps.bind_text(1, conv.project_id)?
+        if ps.step()? is .Row {
+            let proj_mid = ps.column_text(0)?
+            let proj_mode = ps.column_text(1)?
+            let aq = db.prepare(
+                "SELECT id, name, COALESCE(machine_id, 'primary')
+                 FROM agent
+                 WHERE deleted_at IS NULL AND system_role IS NULL
+                 ORDER BY created_at ASC, id ASC;",
+            )?
+            defer aq.finalize_quiet()
+            while aq.step()? is .Row {
+                let aid = aq.column_text(0)?
+                let aname = aq.column_text(1)?
+                let amid = aq.column_text(2)?
+                if proj_mode == "git" || api_same_machine(amid, proj_mid, primary_mid) {
+                    if !seen.contains(aid) {
+                        seen.insert(aid.clone())
+                        members.push((aid, aname))
+                    }
+                }
+            }
+        }
+    }
+    let parts = domain_conv_participants(db, conv)?
+    for i in 0..parts.len() {
+        if !seen.contains(parts[i].agent_id) {
+            if domain_conv_get_agent(db, parts[i].agent_id)? is .Some(ag) {
+                seen.insert(ag.id.clone())
+                members.push((ag.id, ag.name))
+            }
+        }
+    }
+    members
+}
+
 /// Wakes `@Name`-mentioned peer agents after a completed reply up to `WAKE_BUDGET = 5` per root user message.
 /// Never wakes a reply superseded by a newer user message (`reply.seq < latest_user_seq`) or already processed.
 /// Appends queued replies + `conversation_input` and emits a `wake_budget` notice on the 5th wake-up (`mentions.ts`).
@@ -1768,14 +1817,8 @@ pub fn domain_conv_mentions_wake(
     )?
     if already_woke { return [] }
 
-    // Collect eligible members (`id`, `name`).
-    let members: Vec<(str, str)> = []
-    let parts = domain_conv_participants(db, conv)?
-    for i in 0..parts.len() {
-        if domain_conv_get_agent(db, parts[i].agent_id)? is .Some(ag) {
-            members.push((ag.id, ag.name))
-        }
-    }
+    // Collect eligible members (`id`, `name`), including non-member project agents for project group chats.
+    let members = domain_conv_eligible_mention_members(db, conv)?
     let named = conv_named_in(reply.text, members, self_id)
     if named.is_empty() { return [] }
 

@@ -1469,6 +1469,66 @@ pub fn host_db_sweep_orphaned_runs(
             let _ = tu.step()?
         }
 
+        {
+            // Sweep reserved task-chat reply messages whose local task_run was just interrupted
+            // and archive any mirrored `ask:<reply_id>:*` inbox items.
+            let swept_msg_ids: Vec<str> = []
+            let tq = db.prepare(
+                "SELECT id FROM message
+                 WHERE author = 'agent' AND status IN ('stopping', 'working', 'waiting_for_input')
+                   AND conversation_id IN (SELECT id FROM conversation WHERE scope = 'task')
+                   AND json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.taskRunId') IN (
+                       SELECT r.id FROM task_run r
+                       WHERE r.status = 'interrupted' AND r.finished_at = ?1
+                         AND COALESCE(r.machine_id, (SELECT machine_id FROM task WHERE id = r.task_id), 'primary') IN ('primary', ?2)
+                   );",
+            )?
+            defer tq.finalize_quiet()
+            tq.bind_i64(1, at)?
+            tq.bind_text(2, primary_mid)?
+            while tq.step()? is .Row {
+                swept_msg_ids.push(tq.column_text(0)?)
+            }
+            if !swept_msg_ids.is_empty() {
+                let tmsg = db.prepare(
+                    "UPDATE message
+                     SET status = CASE WHEN status = 'stopping' THEN 'stopped' ELSE 'failed' END,
+                         text = CASE WHEN status = 'stopping' THEN text ELSE COALESCE(NULLIF(text, ''), ?3) END,
+                         data = CASE WHEN status = 'stopping'
+                             THEN json_remove(COALESCE(NULLIF(data, ''), '{}'), '$.ask')
+                             ELSE json_set(json_remove(COALESCE(NULLIF(data, ''), '{}'), '$.ask'), '$.code', 'restart')
+                         END,
+                         revision = revision + 1,
+                         text_revision = CASE WHEN status = 'stopping' THEN text_revision ELSE text_revision + 1 END,
+                         updated_at = ?1
+                     WHERE author = 'agent' AND status IN ('stopping', 'working', 'waiting_for_input')
+                       AND conversation_id IN (SELECT id FROM conversation WHERE scope = 'task')
+                       AND json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.taskRunId') IN (
+                           SELECT r.id FROM task_run r
+                           WHERE r.status = 'interrupted' AND r.finished_at = ?1
+                             AND COALESCE(r.machine_id, (SELECT machine_id FROM task WHERE id = r.task_id), 'primary') IN ('primary', ?2)
+                       );",
+                )?
+                defer tmsg.finalize_quiet()
+                tmsg.bind_i64(1, at)?
+                tmsg.bind_text(2, primary_mid)?
+                tmsg.bind_text(3, HOST_RESTART_TEXT)?
+                let _ = tmsg.step()?
+                if host_sql_has_table(db, "inbox_item") {
+                    for mi in 0..swept_msg_ids.len() {
+                        let prefix = "ask:${host_escape_like_literal(swept_msg_ids[mi])}:%"
+                        let ai = db.prepare(
+                            "UPDATE inbox_item SET archived = 1, unread = 0, status = 'canceled'
+                             WHERE id LIKE ?1 ESCAPE '\\' AND archived = 0;",
+                        )?
+                        defer ai.finalize_quiet()
+                        ai.bind_text(1, prefix)?
+                        let _ = ai.step()?
+                    }
+                }
+            }
+        }
+
         // Sweep orphaned local (`machine.kind == 'primary'` or `'primary'`) `Claimed`/`Delivered`
         // dispatch ledger rows via indexed SQL UPDATE while preserving `Pending` local rows and ALL remote rows (PM 208).
         let ds = db.prepare(

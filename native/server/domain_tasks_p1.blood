@@ -52,6 +52,7 @@ priv fn dt_handle_interrupt(
             ru.bind_i64(1, now_ms)?
             ru.bind_text(2, run_id)?
             let _ = ru.step()?
+            dt_settle_task_run_reply_tx(db, run_id, "stopped", "Interrupted by user", now_ms)?
             let _ = domain_tasks_log_activity(db, tid, .Some(run_id.clone()), "run_interrupted", "system", .None, .Some("Interrupted by user"), "{}", .None, now_ms)?
         }
         let detail = domain_tasks_encode_detail(db, tid)? ?? "{}"
@@ -123,6 +124,7 @@ priv fn dt_handle_stop(
             ru.bind_i64(1, now_ms)?
             ru.bind_text(2, rid)?
             let _ = ru.step()?
+            dt_settle_task_run_reply_tx(db, rid, "stopped", "Stopped by user", now_ms)?
             let _ = domain_tasks_log_activity(db, tid, .Some(rid.clone()), "run_interrupted", "system", .None, .Some("Stopped by user"), "{}", .None, now_ms)?
         }
         domain_tasks_encode_detail(db, tid)? ?? "{}"
@@ -494,6 +496,9 @@ priv fn dt_handle_archive(
                     ru.bind_i64(1, now_ms)?
                     ru.bind_text(2, sid)?
                     let _ = ru.step()?
+                    for r in 0..stopped_run_ids.len() {
+                        dt_settle_task_run_reply_tx(db, stopped_run_ids[r], "stopped", "Task archived", now_ms)?
+                    }
                 }
             }
             let ua = db.prepare("UPDATE task SET archived_at = ?1, archived_by = 'user', pinned = 0 WHERE id = ?2;")?
