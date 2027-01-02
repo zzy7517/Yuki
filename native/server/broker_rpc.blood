@@ -883,6 +883,33 @@ priv fn broker_flush_pending_closed(mut state: BrokerState, mut client: BrokerCl
     progress
 }
 
+priv fn broker_emit_session_gap(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    move session: BrokerSession,
+    sid: str,
+    sent: i64,
+) {
+    let _ = client.attached.remove(sid)
+    let data = broker_gap_data_json(sid, sent, session.ring.first_seq, session.ring.last_seq)
+    let gap_err = BrokerRpcError {
+        code: BROKER_ERR_GAP,
+        message: "The session advanced past the replay window. Attach again from the available records.",
+        data_json: .Some(data.clone()),
+    }
+    session.gaps.insert(
+        client.id,
+        BrokerRpcError {
+            code: gap_err.code,
+            message: gap_err.message.clone(),
+            data_json: gap_err.data_json.clone(),
+        },
+    )
+    state.sessions.insert(sid.clone(), move session)
+    broker_send_notify(mut state, mut client, "session.gap", data)
+    let _ = broker_flush_deferred(mut state, mut client, .Some((sid.clone(), gap_err)))
+}
+
 /// Pumps retained `session.record` frames to one client while honoring its independent
 /// `BROKER_CLIENT_WRITE_HIGH_WATER` (2 MiB) and `ack_window` backpressure limits.
 /// A slow or stalled client NEVER blocks sibling clients or sessions (Contract A.6).
@@ -920,31 +947,17 @@ pub fn broker_pump_client(
                     continue
                 }
                 if !session.ring.has(sent) {
-                    let _ = client.attached.remove(sid)
-                    let data = broker_gap_data_json(sid, sent, session.ring.first_seq, session.ring.last_seq)
-                    let gap_err = BrokerRpcError {
-                        code: BROKER_ERR_GAP,
-                        message: "The session advanced past the replay window. Attach again from the available records.",
-                        data_json: .Some(data.clone()),
-                    }
-                    session.gaps.insert(
-                        client.id,
-                        BrokerRpcError {
-                            code: gap_err.code,
-                            message: gap_err.message.clone(),
-                            data_json: gap_err.data_json.clone(),
-                        },
-                    )
-                    state.sessions.insert(sid.clone(), move session)
-                    broker_send_notify(mut state, mut client, "session.gap", data)
-                    let _ = broker_flush_deferred(mut state, mut client, .Some((sid.clone(), gap_err)))
+                    broker_emit_session_gap(mut state, mut client, move session, sid, sent)
                     progress = true
                     continue
                 }
                 let next_rec = session.ring.next(sent)
                 match next_rec {
                     .None => {
-                        state.sessions.insert(sid.clone(), move session)
+                        // `sent + 1 <= last_seq` yet `next(sent)` returned `.None` (missing/corrupt
+                        // evicted WAL segment): emit `session.gap` instead of hanging forever.
+                        broker_emit_session_gap(mut state, mut client, move session, sid, sent)
+                        progress = true
                         continue
                     },
                     .Some(rec) => {

@@ -1611,3 +1611,97 @@ test "Wave 2 regression: BrokerRing keeps active WAL FD open across appends/rota
         assert r.active_seg_file.is_empty()
     }
 }
+
+test "BrokerRing.next and broker_pump_client emit session.gap instead of silently skipping or hanging when an evicted WAL segment is lost or corrupt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-corrupt-seg")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "broker")
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let now_ms = 1000i64
+        let state = BrokerState.new(
+            BrokerConfig.default_for(root, "fp-corrupt"), move paths, std.os.current_pid(), now_ms, std.sys.Clock.now(),
+        )
+        let r = BrokerRing.new(512, .Some(state.paths.journal_dir.clone()), 16_384, 1024)
+        let pad = std.bytes.Bytes.with_capacity(280)
+        for _ in 0..280 { pad.push_byte('x') }
+        let chunk = pad.into_str_lossy()
+        for seq in 0..20 {
+            let s = seq.to_i64()
+            let _ = r.push(s, test_json_record("s-loss", s, chunk))
+        }
+        assert r.first_seq < r.memory_first_seq
+        assert r.segments.len() >= 2u64
+        let lost_after = r.first_seq - 1
+        // Delete the oldest evicted disk WAL segment file on disk.
+        std.sys.Fs.remove(r.segments[0].file)?
+        // 1. Direct `BrokerRing.next` MUST return `.None` (never silently jump to hot memory) and advance `first_seq`.
+        let r_copy_check = r.next(lost_after)
+        assert r_copy_check is .None
+        assert r.first_seq > lost_after + 1
+        r.forget()
+
+        // 2. End-to-end through `broker_pump_client`: corrupt evicted segment emits `session.gap`,
+        //    detaches the session, and never silently skips evicted records or hangs.
+        let r2 = BrokerRing.new(512, .Some(state.paths.journal_dir.clone()), 16_384, 1024)
+        for seq in 0..20 {
+            let s = seq.to_i64()
+            let _ = r2.push(s, test_json_record("s-pump-loss", s, chunk))
+        }
+        assert r2.first_seq < r2.memory_first_seq
+        let pump_after = r2.first_seq - 1
+        // Truncate/corrupt oldest disk WAL segment to invalid bytes.
+        std.sys.Fs.write(r2.segments[0].file, [0xffu8, 0xfeu8, 0xfdu8])?
+        let sess = BrokerSession {
+            session_id: "s-pump-loss",
+            host_id: "h-loss",
+            runtime_id: "blood-echo",
+            driver_kind: .Acp,
+            cwd: .Some(tmp.path()),
+            profile_id: .None,
+            restricted: false,
+            additional_directories: [],
+            rust_signature: "off",
+            started_at_ms: now_ms,
+            next_seq: 20i64,
+            next_req_seq: 1u64,
+            ring: move r2,
+            ops: [],
+            pending_requests: Map.new(),
+            gaps: Map.new(),
+            running: true,
+            goal: .None,
+            dead: false,
+            died_at_ms: .None,
+            reason: .None,
+            quiet_since_ms: .None,
+            read_to: 0i64,
+            acp_child: .None,
+            engine: .None,
+            pending_final_end: .None,
+            in_flight_final: false,
+        }
+        state.sessions.insert("s-pump-loss", move sess)
+        let cli = BrokerClient.new(1u64, 100i32, now_ms)
+        cli.attached.insert("s-pump-loss", pump_after)
+        broker_pump_client(mut state, mut cli)
+        assert !cli.attached.contains("s-pump-loss")
+        let frames_out: Vec<str> = []
+        loop {
+            match try decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES) {
+                .Ok(.Ready { frame, consumed }) => {
+                    cli.outbox.consume(consumed)
+                    frames_out.push(frame.payload.into_str_lossy())
+                },
+                _ => break,
+            }
+        }
+        assert !frames_out.is_empty()
+        assert frames_out[0].contains("\"method\":\"session.gap\"")
+        assert !frames_out[0].contains("\"method\":\"session.record\"")
+        if state.sessions.remove("s-pump-loss") is .Some(s_end) {
+            s_end.ring.forget()
+        }
+    }
+}

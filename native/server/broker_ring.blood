@@ -488,12 +488,13 @@ priv fn broker_parse_record_seq(line: str) -> i64 {
     }
 }
 
-priv fn broker_load_segment(file: str) -> Vec<BrokerRecord> needs { std.sys.Fs } {
+priv fn broker_load_segment(file: str) -> Result<Vec<BrokerRecord>, str> needs { std.sys.Fs } {
     let out: Vec<BrokerRecord> = []
     let text = try {
         std.sys.Fs.read_text(file)?
     } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return out,
+        std.sys.IoError { kind, .. } => return .Err(kind.message()),
+        std.Malformed { .. } => return .Err("corrupt utf-8 in broker WAL segment"),
     }
     let start: u64 = 0
     for i in 0..text.len() {
@@ -517,11 +518,47 @@ priv fn broker_load_segment(file: str) -> Vec<BrokerRecord> needs { std.sys.Fs }
             out.push(BrokerRecord { seq, json: line, size: sz })
         }
     }
-    out
+    .Ok(out)
+}
+
+priv fn broker_drop_corrupt_disk_prefix(mut ring: BrokerRing, drop_through_idx: Option<u64>) needs { std.sys.Fs } {
+    ring.cached_seg_file = ""
+    ring.cached_seg_records = []
+    match drop_through_idx {
+        .Some(idx) if idx + 1u64 < ring.segments.len() => {
+            let next_segs: Vec<BrokerDiskSegment> = Vec.with_capacity(ring.segments.len() - (idx + 1u64))
+            let new_disk_bytes: u64 = 0u64
+            for i in (idx + 1u64)..ring.segments.len() {
+                if ring.segments[i].file == ring.active_seg_file {
+                    // Keep active FD open when only an older rotated segment was lost.
+                    ()
+                }
+                new_disk_bytes += ring.segments[i].bytes
+                next_segs.push(BrokerDiskSegment {
+                    file: ring.segments[i].file.clone(),
+                    first_seq: ring.segments[i].first_seq,
+                    last_seq: ring.segments[i].last_seq,
+                    bytes: ring.segments[i].bytes,
+                })
+            }
+            ring.segments = move next_segs
+            ring.disk_bytes = new_disk_bytes
+            let next_first = ring.segments[0].first_seq
+            ring.first_seq = if next_first < ring.memory_first_seq { next_first } else { ring.memory_first_seq }
+        },
+        _ => {
+            broker_close_active_fd(mut ring)
+            ring.segments = []
+            ring.disk_bytes = 0u64
+            ring.first_seq = ring.memory_first_seq
+        },
+    }
 }
 
 /// Returns the first retained record with `seq > after_seq`, consulting hot memory first and
 /// falling back to a cached binary-searched disk WAL segment when evicted from memory.
+/// Never skips silently over a missing or corrupt disk segment to hot memory: instead advances
+/// `ring.first_seq` past the lost segment and returns `.None` so callers emit `session.gap`.
 pub fn BrokerRing.next(mut ring: BrokerRing, after_seq: i64) -> Option<BrokerRecord> needs { std.sys.Fs } {
     if ring.last_seq < 0 || after_seq >= ring.last_seq {
         return .None
@@ -532,23 +569,38 @@ pub fn BrokerRing.next(mut ring: BrokerRing, after_seq: i64) -> Option<BrokerRec
     if ring.journal_dir is .None || after_seq + 1 < ring.first_seq {
         return .None
     }
-    let seg_file_opt: Option<str> = .None
+    let seg_match: Option<(u64, str)> = .None
     for i in 0..ring.segments.len() {
         if ring.segments[i].last_seq > after_seq && ring.segments[i].first_seq <= ring.last_seq {
-            seg_file_opt = .Some(ring.segments[i].file.clone())
+            seg_match = .Some((i, ring.segments[i].file.clone()))
             break
         }
     }
-    if seg_file_opt is .Some(seg_file) {
-        if ring.cached_seg_file != seg_file {
-            ring.cached_seg_records = broker_load_segment(seg_file)
-            ring.cached_seg_file = seg_file
+    let .Some((seg_idx, seg_file)) = seg_match else {
+        broker_drop_corrupt_disk_prefix(mut ring, .None)
+        return .None
+    }
+    if ring.cached_seg_file != seg_file {
+        match broker_load_segment(seg_file) {
+            .Ok(recs) => {
+                ring.cached_seg_records = move recs
+                ring.cached_seg_file = seg_file
+            },
+            .Err(_) => {
+                broker_drop_corrupt_disk_prefix(mut ring, .Some(seg_idx))
+                return .None
+            },
         }
-        if broker_find_first_after_in_vec(ring.cached_seg_records, 0, after_seq) is .Some(rec) {
+    }
+    if broker_find_first_after_in_vec(ring.cached_seg_records, 0, after_seq) is .Some(rec) {
+        if rec.seq == after_seq + 1 {
             return .Some(rec)
         }
     }
-    broker_find_first_after_in_vec(ring.records, ring.head, after_seq)
+    // Segment on disk was truncated/corrupted and no longer holds `after_seq + 1`:
+    // fail closed as a gap rather than skipping evicted records to hot memory.
+    broker_drop_corrupt_disk_prefix(mut ring, .Some(seg_idx))
+    .None
 }
 
 /// Returns every retained record in `seq` order (disk segments preceding hot memory, then hot memory).
@@ -558,7 +610,7 @@ pub fn BrokerRing.all(ring: BrokerRing) -> Vec<BrokerRecord> needs { std.sys.Fs 
         if ring.segments[i].first_seq >= ring.memory_first_seq {
             break
         }
-        let recs = broker_load_segment(ring.segments[i].file)
+        let .Ok(recs) = broker_load_segment(ring.segments[i].file) else { continue }
         for j in 0..recs.len() {
             if recs[j].seq < ring.memory_first_seq {
                 out.push(BrokerRecord {
