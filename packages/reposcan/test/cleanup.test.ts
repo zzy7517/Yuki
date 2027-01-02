@@ -7,6 +7,7 @@
  */
 import { execFile, execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -484,6 +485,35 @@ describe("the ignored files a removal would lose", () => {
         projectPath: project,
       }),
     ).toMatchObject({ atRisk: { count: 1, samplePaths: [".env"] } });
+  });
+
+  it("marks unreadable ignored file comparisons as unknown (complete: false) instead of falsely complete", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) {
+      return;
+    }
+    const dir = scratch();
+    const { project, work } = projectWithWorktree(dir);
+    // Same byte length in checkout and worktree so fileVerdict attempts to read both.
+    const body = "TOKEN=identical-bytes\n";
+    writeFileSync(join(project, ".env"), body);
+    const workEnv = join(work, ".env");
+    writeFileSync(workEnv, body);
+    chmodSync(workEnv, 0o000);
+    try {
+      const facts = await inspectWorktree(runnerOf("host"), {
+        path: work,
+        projectPath: project,
+      });
+      // Read failure must report unknown / incomplete (never falsely claim complete: true).
+      expect(facts.atRisk).toEqual({
+        count: 0,
+        samplePaths: [],
+        complete: false,
+      });
+      expect(keptForIgnoredFiles(facts.atRisk)).toBe(true);
+    } finally {
+      chmodSync(workEnv, 0o644);
+    }
   });
 
   it("are not known when the listing did not end, and that keeps the worktree", async () => {

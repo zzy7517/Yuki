@@ -4,7 +4,7 @@ import {
   rankAtRiskPaths,
 } from "@yuki/native";
 import { lstat, opendir, readFile, realpath, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { type GitRunner } from "./worktree-types";
 
 /** Ignored files that are nowhere else: how many, a few names, and whether that is all of them. */
@@ -192,6 +192,14 @@ async function directoryVerdict(
   }
 }
 
+function isInsideDirectory(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
+}
+
 async function fileVerdict(
   file: string,
   size: number,
@@ -208,7 +216,7 @@ async function fileVerdict(
     return code === "ENOENT" || code === "ENOTDIR" ? "unsaved" : "unknown";
   }
   // A link of the checkout's into this worktree is no copy: the removal deletes what it names.
-  if (copy === budget.real || copy.startsWith(`${budget.real}/`)) {
+  if (isInsideDirectory(budget.real, copy)) {
     return "unsaved";
   }
   try {
@@ -221,33 +229,47 @@ async function fileVerdict(
     }
     budget.bytes -= size * 2;
     const [here, there] = await Promise.all([
-      within(readFile(file), budget),
-      within(readFile(copy), budget),
+      readWithin(file, budget),
+      readWithin(copy, budget),
     ]);
-    return here !== null && there !== null && here.equals(there)
-      ? "saved"
-      : "unsaved";
+    if (here === null || there === null) {
+      return "unknown";
+    }
+    return here.equals(there) ? "saved" : "unsaved";
   } catch {
     return "unknown";
   }
 }
 
-/** What a read gave, or null when the time for reading ran out first. */
-async function within(
-  reading: Promise<Buffer>,
-  budget: Budget,
+async function readSafe(
+  path: string,
+  signal: AbortSignal,
 ): Promise<Buffer | null> {
-  const timeout = Promise.withResolvers<null>();
-  const timer = setTimeout(
-    () => {
-      timeout.resolve(null);
-    },
-    Math.max(0, budget.until - Date.now()),
-  );
   try {
-    return await Promise.race([reading, timeout.promise]);
+    return await readFile(path, { signal });
   } catch {
     return null;
+  }
+}
+
+/** What a read gave, or null when the read fails or the time for reading runs out first. */
+async function readWithin(
+  path: string,
+  budget: Budget,
+): Promise<Buffer | null> {
+  const remaining = budget.until - Date.now();
+  if (remaining <= 0) {
+    return null;
+  }
+  const controller = new AbortController();
+  const reading = readSafe(path, controller.signal);
+  const timeout = Promise.withResolvers<null>();
+  const timer = setTimeout(() => {
+    controller.abort();
+    timeout.resolve(null);
+  }, remaining);
+  try {
+    return await Promise.race([reading, timeout.promise]);
   } finally {
     clearTimeout(timer);
   }
